@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/players/track.rs and crates/gottwoapples-game/src/ped.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/players/track.rs and crates/gottwoapples-game/src/ped.rs, by TideOPL, GPL-3.0-or-later.
 
 //! Rising-edge take-off sync for jumps, climbs and vaults, mid-air XY follow,
 //! standing-jump velocity fallback, and Euphoria ragdoll triggers.
@@ -53,6 +53,11 @@ pub const RAGDOLL_BUSY_EXTEND_MS: f64 = 100.0;
 
 /// `GIVE_PED_NM_MESSAGE(CPed*, *const NmRagdollParams) -> u8` RVA on this build.
 pub const RVA_GIVE_PED_NM_MESSAGE: usize = 0x04BE_4600;
+/// First 16 entry bytes of `GIVE_PED_NM_MESSAGE` (`title+0x04BE4600`) on this
+/// build, checked via `pool::matches_code` before transmuting/calling.
+pub const GIVE_PED_NM_MESSAGE_BYTES: [u8; 16] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xB8,
+];
 /// `CTaskNMRelax` task hash.
 pub const HASH_NM_RELAX_TASK: u32 = 0x1D38_1118;
 
@@ -254,20 +259,6 @@ impl SenderThrottle {
             .is_none_or(|at| now.saturating_duration_since(at) >= self.interval)
     }
 
-    /// Whether `candidate` carries a take-off rising edge that should bypass
-    /// the periodic send throttle.
-    #[inline]
-    pub fn should_bypass(&self, candidate: &PlayerState) -> bool {
-        self.last_state
-            .as_ref()
-            .is_some_and(|prev| is_takeoff_rising_edge(prev, candidate))
-    }
-
-    /// Returns `true` if `candidate` should be sent at `now`.
-    pub fn should_send(&self, now: Instant, candidate: &PlayerState) -> bool {
-        self.interval_due(now) || self.should_bypass(candidate)
-    }
-
     /// Records a sent state. Regular ticks preserve average send cadence;
     /// throttle-bypassed take-off sends anchor from `now` so the next regular
     /// tick follows `interval` later.
@@ -286,29 +277,21 @@ impl SenderThrottle {
     }
 }
 
-/// Lightweight per-tick probe of the local player ped between periodic 20 Hz
-/// snapshots: returns `true` if a rising-edge Jump, Climb, Vault or standing
-/// jump just started and should bypass `SEND_EVERY`.
-pub fn probe_local_takeoff_bypass(m: &Mod, last_sent: Option<&PlayerState>, dead: bool) -> bool {
-    let Some(prev) = last_sent else { return false };
-    if dead {
-        return false;
-    }
-    let Some(player) = game::player_ped(m) else {
-        return false;
-    };
-    if game::in_any_vehicle(m, player) != Some(false) {
-        return false;
-    }
-    let jumping = world::is_jumping(m, player);
-    let climbing = world::is_climbing(m, player);
-    let vaulting = world::is_vaulting(m, player);
-    let in_air = world::is_in_air(m, player);
-    if !jumping && !climbing && !vaulting && !in_air {
-        return false;
-    }
-    if world::is_ragdoll(m, player) {
-        return false;
+/// Pure probe builder from the local ped's movement/air native reads: builds
+/// the minimal [`PlayerState`] that [`probe_local_takeoff_bypass`] compares
+/// against `last_sent`, or returns `None` when the ped cannot start an on-foot
+/// take-off (grounded, ragdolled, or swimming on the upward-velocity fallback).
+pub fn build_local_takeoff_probe(
+    jumping: bool,
+    climbing: bool,
+    vaulting: bool,
+    in_air: bool,
+    ragdoll: bool,
+    velocity: [f32; 3],
+    swimming: bool,
+) -> Option<PlayerState> {
+    if ragdoll || (!jumping && !climbing && !vaulting && !in_air) {
+        return None;
     }
     let mut probe = PlayerState::default();
     if jumping {
@@ -324,14 +307,106 @@ pub fn probe_local_takeoff_bypass(m: &Mod, last_sent: Option<&PlayerState>, dead
         probe.flags |= flags::IN_AIR;
     }
     if !jumping && !climbing && !vaulting && in_air {
-        let vel = world::velocity(m, player);
-        probe.velocity = [vel.x, vel.y, vel.z];
+        if swimming {
+            return None;
+        }
+        probe.velocity = velocity;
         if probe.velocity[2] > INFERRED_JUMP_MIN_VZ_MPS {
-            let swimming = world::is_swimming(m, player);
-            apply_standing_jump_fallback(&mut probe, swimming);
+            apply_standing_jump_fallback(&mut probe, false);
         }
     }
-    is_takeoff_rising_edge(prev, &probe)
+    Some(probe)
+}
+
+/// Native reads used by [`probe_local_takeoff_bypass`], abstracted so the
+/// shipped lazy bypass path can be unit-tested without the running game.
+trait LocalTakeoffReads {
+    fn has_player(&mut self) -> bool;
+    fn in_any_vehicle(&mut self) -> Option<bool>;
+    fn jumping(&mut self) -> bool;
+    fn climbing(&mut self) -> bool;
+    fn vaulting(&mut self) -> bool;
+    fn in_air(&mut self) -> bool;
+    fn ragdoll(&mut self) -> bool;
+    fn velocity(&mut self) -> [f32; 3];
+    fn swimming(&mut self) -> bool;
+}
+
+fn eval_local_takeoff_bypass(
+    last_sent: Option<&PlayerState>,
+    dead: bool,
+    reads: &mut impl LocalTakeoffReads,
+) -> bool {
+    let Some(prev) = last_sent else { return false };
+    if dead || !reads.has_player() || reads.in_any_vehicle() != Some(false) {
+        return false;
+    }
+    let jumping = reads.jumping();
+    let climbing = reads.climbing();
+    let vaulting = reads.vaulting();
+    let in_air = reads.in_air();
+    if !jumping && !climbing && !vaulting && !in_air {
+        return false;
+    }
+    if reads.ragdoll() {
+        return false;
+    }
+    let (velocity, swimming) = if !jumping && !climbing && !vaulting && in_air {
+        let vel = reads.velocity();
+        let swim = vel[2] > INFERRED_JUMP_MIN_VZ_MPS && reads.swimming();
+        (vel, swim)
+    } else {
+        ([0.0; 3], false)
+    };
+    build_local_takeoff_probe(jumping, climbing, vaulting, in_air, false, velocity, swimming)
+        .is_some_and(|probe| is_takeoff_rising_edge(prev, &probe))
+}
+
+struct ModTakeoffReads<'a> {
+    m: &'a Mod,
+    player: Option<Guid>,
+}
+
+impl LocalTakeoffReads for ModTakeoffReads<'_> {
+    fn has_player(&mut self) -> bool {
+        self.player = game::player_ped(self.m);
+        self.player.is_some()
+    }
+    fn in_any_vehicle(&mut self) -> Option<bool> {
+        game::in_any_vehicle(self.m, self.player?)
+    }
+    fn jumping(&mut self) -> bool {
+        self.player.is_some_and(|p| world::is_jumping(self.m, p))
+    }
+    fn climbing(&mut self) -> bool {
+        self.player.is_some_and(|p| world::is_climbing(self.m, p))
+    }
+    fn vaulting(&mut self) -> bool {
+        self.player.is_some_and(|p| world::is_vaulting(self.m, p))
+    }
+    fn in_air(&mut self) -> bool {
+        self.player.is_some_and(|p| world::is_in_air(self.m, p))
+    }
+    fn ragdoll(&mut self) -> bool {
+        self.player.is_some_and(|p| world::is_ragdoll(self.m, p))
+    }
+    fn velocity(&mut self) -> [f32; 3] {
+        let v = self
+            .player
+            .map_or(Vector3::new(0.0, 0.0, 0.0), |p| world::velocity(self.m, p));
+        [v.x, v.y, v.z]
+    }
+    fn swimming(&mut self) -> bool {
+        self.player.is_some_and(|p| world::is_swimming(self.m, p))
+    }
+}
+
+/// Lightweight per-tick probe of the local player ped between periodic 20 Hz
+/// snapshots: returns `true` if a rising-edge Jump, Climb, Vault or standing
+/// jump just started and should bypass `SEND_EVERY`.
+pub fn probe_local_takeoff_bypass(m: &Mod, last_sent: Option<&PlayerState>, dead: bool) -> bool {
+    let mut reads = ModTakeoffReads { m, player: None };
+    eval_local_takeoff_bypass(last_sent, dead, &mut reads)
 }
 
 // ---------------------------------------------------------------------------
@@ -912,14 +987,21 @@ impl RagdollTracker {
         &mut self,
         remote_ragdoll: bool,
         copy_ragdoll: Option<bool>,
+        can_trigger: bool,
         now_ms: f64,
     ) -> RagdollPlan {
         if remote_ragdoll && !self.remote_was_ragdoll {
             self.remote_was_ragdoll = true;
-            self.last_trigger_ms = Some(now_ms);
             self.busy_until_ms = now_ms + RAGDOLL_BUSY_INITIAL_MS;
+            let trigger = if can_trigger {
+                self.last_trigger_ms = Some(now_ms);
+                Some((RAGDOLL_INITIAL_MIN_MS, RAGDOLL_INITIAL_MAX_MS))
+            } else {
+                self.last_trigger_ms = None;
+                None
+            };
             return RagdollPlan {
-                trigger: Some((RAGDOLL_INITIAL_MIN_MS, RAGDOLL_INITIAL_MAX_MS)),
+                trigger,
                 busy: true,
                 fell_now: true,
                 ended: false,
@@ -927,6 +1009,7 @@ impl RagdollTracker {
         }
         if !remote_ragdoll && self.remote_was_ragdoll {
             self.remote_was_ragdoll = false;
+            self.last_trigger_ms = None;
             self.busy_until_ms = 0.0;
             return RagdollPlan {
                 trigger: None,
@@ -937,7 +1020,7 @@ impl RagdollTracker {
         }
         if remote_ragdoll {
             let since = self.last_trigger_ms.map(|t| now_ms - t);
-            let trigger = if should_retrigger_ragdoll(true, copy_ragdoll, since) {
+            let trigger = if can_trigger && should_retrigger_ragdoll(true, copy_ragdoll, since) {
                 self.last_trigger_ms = Some(now_ms);
                 Some((RAGDOLL_SUSTAIN_MIN_MS, RAGDOLL_SUSTAIN_MAX_MS))
             } else {
@@ -1051,12 +1134,15 @@ pub fn drive_air_and_ragdoll(
     let down = s.flags & flags::RAGDOLL != 0;
 
     // 1. Euphoria ragdoll (rising edge + sustained retrigger if copy stands up early).
-    let copy_ragdoll = if down && air.ragdoll.remote_was_ragdoll {
+    //    Like `TASK_JUMP` / `TASK_CLIMB`, wait until the ped is past `FRESH` (`steerable_age`)
+    //    before firing NM messages; while fresh, keep the "ragdolled" hold and let the
+    //    retrigger fire once the ped becomes steerable.
+    let copy_ragdoll = if down && air.ragdoll.remote_was_ragdoll && steerable_age {
         Some(world::is_ragdoll(m, ped))
     } else {
         None
     };
-    let rag_plan = air.ragdoll.step(down, copy_ragdoll, now_ms);
+    let rag_plan = air.ragdoll.step(down, copy_ragdoll, steerable_age, now_ms);
     if let Some((min_ms, max_ms)) = rag_plan.trigger {
         let _ = world::trigger_nm_ragdoll(m, ped, min_ms, max_ms);
     }
@@ -1364,63 +1450,293 @@ mod tests {
         assert_eq!(detect_takeoff(&ground, &veh_jump), None);
     }
 
+    #[derive(Default)]
+    struct FakeReads {
+        has_player: bool,
+        in_any_vehicle: Option<bool>,
+        jumping: bool,
+        climbing: bool,
+        vaulting: bool,
+        in_air: bool,
+        ragdoll: bool,
+        velocity: [f32; 3],
+        swimming: bool,
+        asked_ragdoll: bool,
+        asked_velocity: bool,
+        asked_swimming: bool,
+    }
+
+    impl FakeReads {
+        fn on_foot() -> Self {
+            Self {
+                has_player: true,
+                in_any_vehicle: Some(false),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl LocalTakeoffReads for FakeReads {
+        fn has_player(&mut self) -> bool {
+            self.has_player
+        }
+        fn in_any_vehicle(&mut self) -> Option<bool> {
+            self.in_any_vehicle
+        }
+        fn jumping(&mut self) -> bool {
+            self.jumping
+        }
+        fn climbing(&mut self) -> bool {
+            self.climbing
+        }
+        fn vaulting(&mut self) -> bool {
+            self.vaulting
+        }
+        fn in_air(&mut self) -> bool {
+            self.in_air
+        }
+        fn ragdoll(&mut self) -> bool {
+            self.asked_ragdoll = true;
+            self.ragdoll
+        }
+        fn velocity(&mut self) -> [f32; 3] {
+            self.asked_velocity = true;
+            self.velocity
+        }
+        fn swimming(&mut self) -> bool {
+            self.asked_swimming = true;
+            self.swimming
+        }
+    }
+
     #[test]
-    fn sender_throttle_bypasses_interval_on_takeoff_rising_edges() {
+    fn local_takeoff_probe_constructs_flags_for_detect_takeoff() {
+        let ground = foot(1, 100, [0.0; 3], 0.0, [1.0, 0.0, 0.0], flags::WALKING);
+        let climbing = foot(2, 150, [0.0; 3], 0.0, [0.0; 3], flags::CLIMBING);
+        let vaulting = foot(3, 150, [0.0; 3], 0.0, [0.0; 3], flags::VAULTING);
+
+        // Grounded or ragdolled peds produce no probe.
+        assert_eq!(
+            build_local_takeoff_probe(false, false, false, false, false, [0.0; 3], false),
+            None
+        );
+        assert_eq!(
+            build_local_takeoff_probe(true, false, false, true, true, [0.0, 0.0, 3.0], false),
+            None
+        );
+
+        // Jump probe sets JUMPING | IN_AIR and fires Jump from ground, suppressed from Climb/Vault.
+        let p_jump =
+            build_local_takeoff_probe(true, false, false, false, false, [0.0; 3], false).unwrap();
+        assert_eq!(p_jump.flags, flags::JUMPING | flags::IN_AIR);
+        assert_eq!(detect_takeoff(&ground, &p_jump).unwrap().kind, TakeoffKind::Jump);
+        assert_eq!(detect_takeoff(&climbing, &p_jump), None);
+        assert_eq!(detect_takeoff(&vaulting, &p_jump), None);
+
+        // Climb & Vault probes fire Climb / Vault respectively.
+        let p_climb =
+            build_local_takeoff_probe(false, true, false, false, false, [0.0; 3], false).unwrap();
+        assert_eq!(p_climb.flags, flags::CLIMBING);
+        assert_eq!(detect_takeoff(&p_jump, &p_climb).unwrap().kind, TakeoffKind::Climb);
+
+        let p_vault =
+            build_local_takeoff_probe(false, false, true, false, false, [0.0; 3], false).unwrap();
+        assert_eq!(p_vault.flags, flags::VAULTING);
+        assert_eq!(detect_takeoff(&ground, &p_vault).unwrap().kind, TakeoffKind::Vault);
+
+        // Standing-jump velocity fallback promotes JUMPING | IN_AIR unless swimming.
+        let p_hop =
+            build_local_takeoff_probe(false, false, false, true, false, [0.0, 0.0, 2.0], false)
+                .unwrap();
+        assert_eq!(p_hop.flags, flags::JUMPING | flags::IN_AIR);
+        assert_eq!(detect_takeoff(&ground, &p_hop).unwrap().kind, TakeoffKind::Jump);
+
+        assert_eq!(
+            build_local_takeoff_probe(false, false, false, true, false, [0.0, 0.0, 2.0], true),
+            None
+        );
+
+        // Passive fall / below-threshold upward air does not fire a take-off.
+        let p_fall =
+            build_local_takeoff_probe(false, false, false, true, false, [0.0, 0.0, -2.0], false)
+                .unwrap();
+        assert_eq!(p_fall.flags, flags::IN_AIR);
+        assert_eq!(detect_takeoff(&ground, &p_fall), None);
+    }
+
+    #[test]
+    fn probe_local_takeoff_bypass_drives_sender_throttle_and_short_circuits() {
         let mut gate = SenderThrottle::new(Duration::from_millis(50));
         let t0 = Instant::now();
         let walk1 = foot(1, 100, [0.0; 3], 0.0, [1.0, 0.0, 0.0], flags::WALKING);
-        assert!(gate.should_send(t0, &walk1));
+
+        // Before the first send, the interval is due and the bypass probe stays false.
+        assert!(gate.interval_due(t0));
+        let mut initial_reads = FakeReads {
+            jumping: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut initial_reads
+        ));
         gate.mark_sent(t0, walk1, false);
 
-        // Normal walking 10 ms later is throttled.
-        let walk2 = foot(
-            2,
-            110,
-            [0.1, 0.0, 0.0],
-            0.0,
-            [1.0, 0.0, 0.0],
-            flags::WALKING,
-        );
-        assert!(!gate.should_send(t0 + Duration::from_millis(10), &walk2));
+        // Grounded tick 10 ms later: throttled and skips ragdoll/velocity/swimming reads.
+        let t10 = t0 + Duration::from_millis(10);
+        assert!(!gate.interval_due(t10));
+        let mut grounded = FakeReads::on_foot();
+        assert!(!eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut grounded
+        ));
+        assert!(!grounded.asked_ragdoll && !grounded.asked_velocity && !grounded.asked_swimming);
 
-        // Jump rising edge 10 ms later bypasses the 50 ms throttle.
-        let jump = foot(
-            3,
+        // Dead, missing player, in-vehicle, or unknown-vehicle never bypass.
+        let mut dead_jump = FakeReads {
+            jumping: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(gate.last_state(), true, &mut dead_jump));
+        let mut no_ped = FakeReads {
+            has_player: false,
+            jumping: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(gate.last_state(), false, &mut no_ped));
+        for veh in [Some(true), None] {
+            let mut in_car = FakeReads {
+                in_any_vehicle: veh,
+                jumping: true,
+                ..FakeReads::on_foot()
+            };
+            assert!(!eval_local_takeoff_bypass(gate.last_state(), false, &mut in_car));
+            assert!(!in_car.asked_ragdoll && !in_car.asked_velocity);
+        }
+
+        // Ragdolled ped never bypasses even if jumping/in_air read true.
+        let mut rag = FakeReads {
+            jumping: true,
+            in_air: true,
+            ragdoll: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(gate.last_state(), false, &mut rag));
+        assert!(rag.asked_ragdoll && !rag.asked_velocity && !rag.asked_swimming);
+
+        // Jump rising edge 10 ms later bypasses the 50 ms throttle without reading velocity.
+        let mut jump_reads = FakeReads {
+            jumping: true,
+            in_air: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut jump_reads
+        ));
+        assert!(!jump_reads.asked_velocity && !jump_reads.asked_swimming);
+        let jump_sent = foot(
+            2,
             110,
             [0.1, 0.0, 0.0],
             30.0,
             [1.0, 0.0, 3.0],
             flags::JUMPING | flags::IN_AIR,
         );
-        assert!(gate.should_bypass(&jump));
-        assert!(gate.should_send(t0 + Duration::from_millis(10), &jump));
-        gate.mark_sent(t0 + Duration::from_millis(10), jump, true);
+        gate.mark_sent(t10, jump_sent, true);
 
         // Sustained jump 10 ms later is throttled again.
-        let jump_still = foot(
-            4,
-            120,
-            [0.2, 0.0, 0.2],
-            30.0,
-            [1.0, 0.0, 2.0],
-            flags::JUMPING | flags::IN_AIR,
-        );
-        assert!(!gate.should_send(t0 + Duration::from_millis(20), &jump_still));
+        let t20 = t0 + Duration::from_millis(20);
+        assert!(!gate.interval_due(t20));
+        let mut jump_still = FakeReads {
+            jumping: true,
+            in_air: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut jump_still
+        ));
 
-        // Climb rising edge from jump bypasses immediately.
-        let climb = foot(
-            5,
+        // Climb rising edge from jump bypasses immediately; Climb -> Jump is then suppressed.
+        let t25 = t0 + Duration::from_millis(25);
+        let mut climb_reads = FakeReads {
+            climbing: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut climb_reads
+        ));
+        let climb_sent = foot(
+            3,
             125,
             [0.3, 0.0, 0.5],
             30.0,
             [0.0, 0.0, 1.5],
             flags::CLIMBING,
         );
-        assert!(gate.should_send(t0 + Duration::from_millis(25), &climb));
-        gate.mark_sent(t0 + Duration::from_millis(25), climb, true);
+        gate.mark_sent(t25, climb_sent, true);
 
-        // After full interval, regular sends resume.
-        assert!(gate.should_send(t0 + Duration::from_millis(75), &walk2));
+        let mut climb_to_jump = FakeReads {
+            jumping: true,
+            in_air: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut climb_to_jump
+        ));
+
+        // Bypass anchored `last_at` at t25, so 49 ms later is not due and 50 ms later is due.
+        assert!(!gate.interval_due(t25 + Duration::from_millis(49)));
+        assert!(gate.interval_due(t25 + Duration::from_millis(50)));
+        gate.mark_sent(t25 + Duration::from_millis(50), walk1, false);
+
+        // Standing-jump fallback path: low vz skips swimming check; swimming suppresses; dry hop bypasses.
+        let mut slow_air = FakeReads {
+            in_air: true,
+            velocity: [0.0, 0.0, 0.8],
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut slow_air
+        ));
+        assert!(slow_air.asked_velocity && !slow_air.asked_swimming);
+
+        let mut swim_air = FakeReads {
+            in_air: true,
+            velocity: [0.0, 0.0, 2.0],
+            swimming: true,
+            ..FakeReads::on_foot()
+        };
+        assert!(!eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut swim_air
+        ));
+        assert!(swim_air.asked_velocity && swim_air.asked_swimming);
+
+        let mut standing_hop = FakeReads {
+            in_air: true,
+            velocity: [0.0, 0.0, 2.0],
+            swimming: false,
+            ..FakeReads::on_foot()
+        };
+        assert!(eval_local_takeoff_bypass(
+            gate.last_state(),
+            false,
+            &mut standing_hop
+        ));
+        assert!(standing_hop.asked_velocity && standing_hop.asked_swimming);
     }
 
     #[test]
@@ -1677,7 +1993,7 @@ mod tests {
     #[test]
     fn ragdoll_tracker_triggers_on_edge_and_retriggers_on_early_recovery() {
         let mut r = RagdollTracker::default();
-        let p0 = r.step(false, None, 100.0);
+        let p0 = r.step(false, None, true, 100.0);
         assert_eq!(
             p0,
             RagdollPlan {
@@ -1689,7 +2005,7 @@ mod tests {
         );
 
         // Rising edge fires initial Euphoria relax message (1500..4000 ms).
-        let p1 = r.step(true, None, 200.0);
+        let p1 = r.step(true, None, true, 200.0);
         assert_eq!(
             p1.trigger,
             Some((RAGDOLL_INITIAL_MIN_MS, RAGDOLL_INITIAL_MAX_MS))
@@ -1697,24 +2013,52 @@ mod tests {
         assert!(p1.fell_now && p1.busy);
 
         // Copy still ragdolled: no retrigger.
-        let p2 = r.step(true, Some(true), 1500.0);
+        let p2 = r.step(true, Some(true), true, 1500.0);
         assert_eq!(p2.trigger, None);
         assert!(p2.busy);
 
         // Copy recovered too early, before RAGDOLL_RETRIGGER_MS: suppressed.
-        let p3 = r.step(true, Some(false), 1000.0);
+        let p3 = r.step(true, Some(false), true, 1000.0);
         assert_eq!(p3.trigger, None);
 
         // Copy recovered after RAGDOLL_RETRIGGER_MS while remote still down: retrigger.
-        let p4 = r.step(true, Some(false), 1500.0);
+        let p4 = r.step(true, Some(false), true, 1500.0);
         assert_eq!(
             p4.trigger,
             Some((RAGDOLL_SUSTAIN_MIN_MS, RAGDOLL_SUSTAIN_MAX_MS))
         );
 
         // Falling edge clears busy immediately.
-        let p5 = r.step(false, None, 1600.0);
+        let p5 = r.step(false, None, true, 1600.0);
         assert!(p5.ended && !p5.busy);
+
+        // Fresh ped (respawned while sender is still ragdolled): holds "ragdolled" without
+        // firing NM until steerable, then lets the retrigger fire immediately once steerable.
+        let mut fresh = RagdollTracker::default();
+        let f0 = fresh.step(true, None, false, 0.0);
+        assert_eq!(f0.trigger, None);
+        assert!(f0.fell_now && f0.busy);
+
+        let f1 = fresh.step(true, None, false, 500.0);
+        assert_eq!(f1.trigger, None);
+        assert!(f1.busy);
+
+        let f2 = fresh.step(true, Some(false), true, 1000.0);
+        assert_eq!(
+            f2.trigger,
+            Some((RAGDOLL_SUSTAIN_MIN_MS, RAGDOLL_SUSTAIN_MAX_MS))
+        );
+        assert!(f2.busy);
+
+        // Does not retrigger again before RAGDOLL_RETRIGGER_MS.
+        let f3 = fresh.step(true, Some(false), true, 1500.0);
+        assert_eq!(f3.trigger, None);
+
+        // If sender recovers before the fresh ped becomes steerable, never fires NM.
+        let mut short_fresh = RagdollTracker::default();
+        assert_eq!(short_fresh.step(true, None, false, 0.0).trigger, None);
+        let sf_end = short_fresh.step(false, None, false, 400.0);
+        assert!(sf_end.ended && !sf_end.busy && sf_end.trigger.is_none());
 
         // NmRagdollParams byte layout check.
         let params = NmRagdollParams::relax(HASH_NM_RELAX_TASK, 1500, 4000);

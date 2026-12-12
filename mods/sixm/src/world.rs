@@ -1175,22 +1175,28 @@ pub fn is_ragdoll(m: &Mod, ped: Guid) -> bool {
 }
 
 /// Triggers Euphoria ragdoll (`CTaskNMRelax`) on `ped` via `GIVE_PED_NM_MESSAGE`
-/// (title+0x04BE4600), after ensuring `SET_PED_CAN_RAGDOLL(ped, 1)`.
+/// (title+0x04BE4600), after verifying its 16-byte entry signature and ensuring
+/// `SET_PED_CAN_RAGDOLL(ped, 1)`.
 ///
 /// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples),
-/// crates/gottwoapples-game/src/ped.rs, by TideOPL and contributors, GPL-3.0-or-later.
+/// crates/gottwoapples-game/src/ped.rs, by TideOPL, GPL-3.0-or-later.
 pub fn trigger_nm_ragdoll(m: &Mod, ped: Guid, min_ms: i32, max_ms: i32) -> bool {
-    m.call(n::SET_PED_CAN_RAGDOLL, &Args::new().guid(ped).int(1));
-    let Some(base) = crate::pool::title() else { return false };
-    let Some(fn_addr) = base.checked_add(crate::takeoff::RVA_GIVE_PED_NM_MESSAGE) else { return false };
-    if !crate::pool::readable(fn_addr, 16) {
+    if !crate::pool::matches_code(
+        crate::takeoff::RVA_GIVE_PED_NM_MESSAGE,
+        &crate::takeoff::GIVE_PED_NM_MESSAGE_BYTES,
+    ) {
         return false;
     }
+    let Some(fn_addr) = crate::pool::title().and_then(|base| base.checked_add(crate::takeoff::RVA_GIVE_PED_NM_MESSAGE)) else {
+        return false;
+    };
+    m.call(n::SET_PED_CAN_RAGDOLL, &Args::new().guid(ped).int(1));
     let params = crate::takeoff::NmRagdollParams::relax(crate::takeoff::HASH_NM_RELAX_TASK, min_ms, max_ms);
     crate::pool::with_item(ped, |ped_ptr| {
-        // SAFETY: `pool::title()` verified this build's entry points, `fn_addr` is committed
-        // readable code in the title image, `ped_ptr` is a live ped pool item locked under
-        // `NATIVE_LOCK`, and `params` is a 16-byte-aligned 0x90-byte `NmRagdollParams` block.
+        // SAFETY: `pool::matches_code` verified the 16-byte entry signature of
+        // `GIVE_PED_NM_MESSAGE` in the build-checked title image, `ped_ptr` is a live ped pool
+        // item locked under `NATIVE_LOCK`, and `params` is a 16-byte-aligned 0x90-byte
+        // `NmRagdollParams` block.
         let give_nm: unsafe extern "system" fn(usize, *const u8) -> u8 = unsafe { std::mem::transmute(fn_addr) };
         unsafe { give_nm(ped_ptr, params.0.as_ptr()) != 0 }
     })
