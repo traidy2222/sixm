@@ -628,7 +628,11 @@ pub fn tick(m: &Mod) {
                     m.notify(&format!("sixm: {e}"), 3000);
                     console::line(m, &format!("{e}"), larp_mod_api::Tone::Good);
                 }
-                Event::Joined(_) | Event::Left(_) => console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim),
+                Event::Joined(p) => {
+                    puppets::peer_rejoined(p.id);
+                    console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim);
+                }
+                Event::Left(_) => console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim),
                 Event::Disconnected(why) => {
                     crate::menu::join_dropped(why);
                     console::line(m, &format!("{e}"), larp_mod_api::Tone::Warn);

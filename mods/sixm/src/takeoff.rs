@@ -1101,6 +1101,12 @@ impl PuppetAirState {
         }
     }
 
+    /// The peer's session was replaced (same id joined again): its sequence
+    /// numbers start over, so forget everything, the last seen sequence included.
+    pub fn session_replaced(&mut self) {
+        *self = Self::new();
+    }
+
     /// Ingests unseen raw packets from `view.history` into the take-off queue.
     pub fn ingest_history(&mut self, history: &VecDeque<(PlayerState, Instant)>) {
         self.queue.ingest_history(history);
@@ -1450,6 +1456,34 @@ mod tests {
         }
         q.drop_through(5);
         assert_eq!(q.queue.iter().map(|e| e.time_ms).collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[test]
+    fn a_same_id_reload_starts_take_offs_over() {
+        let now = Instant::now();
+        let batch = |seqs: [u32; 2], t: u32| -> VecDeque<(PlayerState, Instant)> {
+            [
+                (foot(seqs[0], t, [0.0; 3], 0.0, [0.0; 3], flags::WALKING), now),
+                (foot(seqs[1], t + 50, [0.3, 0.0, 0.1], 0.0, [1.0, 0.0, 3.0], flags::JUMPING | flags::IN_AIR), now),
+            ]
+            .into_iter()
+            .collect()
+        };
+        let mut air = PuppetAirState::new();
+        air.ingest_history(&batch([900, 901], 10_000));
+        assert_eq!(air.queue.take_ready(10_050).map(|e| e.time_ms), Some(10_050));
+
+        // The player reloads and joins again under the same id: sequence numbers
+        // start over. Without a reset the new jump would be refused as old.
+        let reload = batch([1, 2], 100);
+        let mut stale = PuppetAirState::new();
+        stale.ingest_history(&batch([900, 901], 10_000));
+        stale.ingest_history(&reload);
+        assert_eq!(stale.queue.len(), 1, "the old watermark refuses the new session's jump");
+
+        air.session_replaced();
+        air.ingest_history(&reload);
+        assert_eq!(air.queue.take_ready(150).map(|e| e.kind), Some(TakeoffKind::Jump));
     }
 
     #[test]

@@ -833,6 +833,14 @@ fn puppets() -> std::sync::MutexGuard<'static, Puppets> {
     PUPPETS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A player joined again under the same id (a reload before the old connection
+/// timed out): their sequence numbers start over, so the take-off state starts over.
+pub fn peer_rejoined(id: u32) {
+    if let Some(p) = puppets().by_player.get_mut(&id) {
+        p.air.session_replaced();
+    }
+}
+
 /// Player `player`'s puppet ped here.
 /// The clone showing shared NPC `object` here.
 pub fn clone_of(object: u32) -> Option<Guid> {
