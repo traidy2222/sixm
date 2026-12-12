@@ -1,11 +1,12 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/players/looks.rs and crates/gottwoapples-game/src/ped/looks.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/players/looks.rs and crates/gottwoapples-game/src/ped/looks.rs, by TideOPL, GPL-3.0-or-later.
 //! Bounded, non-blocking per-ped MetaPed item apply queue.
 //!
 //! The game's MetaPed apply core rejects requests when `>= 24` are pending on
 //! one ped or `>= 256` globally. [`MetaPedItemQueue`] paces `PUT_ON` calls
 //! strictly below those limits (`20` per ped, `128` globally), commits at most
-//! one item per tick, and enforces a `4`-tick cooldown between consecutive
-//! commits on the same ped.
+//! one item per tick, enforces a `4`-tick cooldown between consecutive commits
+//! on the same ped, and re-verifies puppet identity and model at commit time so
+//! recycled GUIDs are never dressed with stale items.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -40,6 +41,7 @@ pub(crate) enum ApplyOutcome {
     Rejected,
     PedGone,
     LocalPlayerBlocked,
+    IdentityMismatch,
 }
 
 /// Completed item step returned by [`MetaPedItemQueue::step`].
@@ -55,8 +57,12 @@ pub(crate) struct ApplyStep {
 pub(crate) trait MetaPedOps {
     /// Returns `true` if `ped` is the local player's ped (must never be dressed here).
     fn is_local_player(&mut self, ped: Guid) -> bool;
+    /// Returns `true` if `ped` is still an active (non-retired) puppet bound to `expected_model`.
+    fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool;
     /// Returns `true` if `ped` still exists in the world.
     fn is_ped_live(&mut self, ped: Guid) -> bool;
+    /// Returns the live model hash currently reported for `ped`.
+    fn ped_model(&mut self, ped: Guid) -> Option<u64>;
     /// Submits `(item, keyed)` onto `ped` via the title's `PUT_ON` path.
     fn put_on(&mut self, ped: Guid, item: u32, keyed: Option<(u32, u32)>) -> bool;
 }
@@ -64,6 +70,7 @@ pub(crate) trait MetaPedOps {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QueuedItem {
     ped: Guid,
+    model: u64,
     item: u32,
     keyed: Option<(u32, u32)>,
 }
@@ -73,6 +80,7 @@ struct QueuedItem {
 pub(crate) struct MetaPedItemQueue {
     entries: VecDeque<QueuedItem>,
     ped_cooldown_until: HashMap<Guid, u64>,
+    rejected_by_ped: HashMap<Guid, usize>,
     max_per_ped: usize,
     max_global: usize,
     cooldown_ticks: u64,
@@ -94,6 +102,7 @@ impl MetaPedItemQueue {
         Self {
             entries: VecDeque::new(),
             ped_cooldown_until: HashMap::new(),
+            rejected_by_ped: HashMap::new(),
             max_per_ped: max_per_ped.clamp(1, 23),
             max_global: max_global.clamp(1, 255),
             cooldown_ticks,
@@ -101,18 +110,21 @@ impl MetaPedItemQueue {
     }
 
     /// Configured per-ped pending limit (guaranteed `< 24`).
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn max_per_ped(&self) -> usize {
         self.max_per_ped
     }
 
     /// Configured global pending limit (guaranteed `< 256`).
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn max_global(&self) -> usize {
         self.max_global
     }
 
     /// Configured minimum ticks between commits on the same ped.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn cooldown_ticks(&self) -> u64 {
         self.cooldown_ticks
@@ -130,6 +142,7 @@ impl MetaPedItemQueue {
     }
 
     /// Returns `true` if `ped` has any queued items waiting.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_pending_for(&self, ped: Guid) -> bool {
         self.entries.iter().any(|e| e.ped == ped)
@@ -141,20 +154,21 @@ impl MetaPedItemQueue {
         self.entries.is_empty()
     }
 
-    /// Enqueues `(item, keyed)` for `ped`, enforcing deduplication and per-ped/global caps.
+    /// Enqueues `(item, keyed)` for `(ped, model)`, enforcing deduplication and per-ped/global caps.
     pub(crate) fn enqueue(
         &mut self,
         ped: Guid,
+        model: u64,
         item: u32,
         keyed: Option<(u32, u32)>,
     ) -> EnqueueResult {
-        if ped == Guid::NONE || item == 0 {
+        if ped == Guid::NONE || model == 0 || item == 0 {
             return EnqueueResult::Invalid;
         }
         if self
             .entries
             .iter()
-            .any(|e| e.ped == ped && e.item == item && e.keyed == keyed)
+            .any(|e| e.ped == ped && e.model == model && e.item == item && e.keyed == keyed)
         {
             return EnqueueResult::Duplicate;
         }
@@ -164,20 +178,33 @@ impl MetaPedItemQueue {
         if self.total_pending() >= self.max_global {
             return EnqueueResult::GlobalLimitReached;
         }
-        self.entries.push_back(QueuedItem { ped, item, keyed });
+        self.entries.push_back(QueuedItem {
+            ped,
+            model,
+            item,
+            keyed,
+        });
         EnqueueResult::Queued
     }
 
-    /// Cancels all pending items and cooldown state for `ped` (called on retire or model swap).
+    /// Drains and returns the count of asynchronous `PUT_ON` rejections observed for `ped`.
+    pub(crate) fn take_rejected(&mut self, ped: Guid) -> usize {
+        self.rejected_by_ped.remove(&ped).unwrap_or(0)
+    }
+
+    /// Cancels all pending items, cooldown, and rejection counters for `ped`
+    /// (called on retire, forget, recycled GUID, or model swap).
     pub(crate) fn cancel_ped(&mut self, ped: Guid) {
         self.entries.retain(|e| e.ped != ped);
         self.ped_cooldown_until.remove(&ped);
+        self.rejected_by_ped.remove(&ped);
     }
 
     /// Clears all queued state (disconnect / session reset).
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.ped_cooldown_until.clear();
+        self.rejected_by_ped.clear();
     }
 
     /// Advances the queue by at most one non-blocking apply step on `tick`.
@@ -200,12 +227,28 @@ impl MetaPedItemQueue {
                 outcome: ApplyOutcome::LocalPlayerBlocked,
             });
         }
+        if !ops.is_active_puppet(item.ped, item.model) {
+            self.cancel_ped(item.ped);
+            return Some(ApplyStep {
+                ped: item.ped,
+                item: item.item,
+                outcome: ApplyOutcome::IdentityMismatch,
+            });
+        }
         if !ops.is_ped_live(item.ped) {
             self.cancel_ped(item.ped);
             return Some(ApplyStep {
                 ped: item.ped,
                 item: item.item,
                 outcome: ApplyOutcome::PedGone,
+            });
+        }
+        if ops.ped_model(item.ped) != Some(item.model) {
+            self.cancel_ped(item.ped);
+            return Some(ApplyStep {
+                ped: item.ped,
+                item: item.item,
+                outcome: ApplyOutcome::IdentityMismatch,
             });
         }
         if ops.put_on(item.ped, item.item, item.keyed) {
@@ -217,6 +260,8 @@ impl MetaPedItemQueue {
                 outcome: ApplyOutcome::Applied,
             })
         } else {
+            let count = self.rejected_by_ped.entry(item.ped).or_insert(0);
+            *count = count.saturating_add(1);
             Some(ApplyStep {
                 ped: item.ped,
                 item: item.item,
@@ -230,22 +275,33 @@ impl MetaPedItemQueue {
 mod tests {
     use super::*;
 
+    const MODEL_A: u64 = 0x6b13_b6b4_3f95_9856;
+    const MODEL_B: u64 = 0xfbf1_dae4_1545_b75d;
+
     fn guid(n: u64) -> Guid {
         Guid { low: 1, high: n }
     }
 
     struct FakeOps {
         local: Guid,
-        live: Vec<Guid>,
+        puppets: HashMap<Guid, u64>,
+        live_models: HashMap<Guid, Option<u64>>,
         refuse: Vec<u32>,
         applied: Vec<(Guid, u32, Option<(u32, u32)>)>,
     }
 
     impl FakeOps {
-        fn new(live: &[Guid]) -> Self {
+        fn new(live: &[(Guid, u64)]) -> Self {
+            let mut puppets = HashMap::new();
+            let mut live_models = HashMap::new();
+            for &(ped, model) in live {
+                puppets.insert(ped, model);
+                live_models.insert(ped, Some(model));
+            }
             Self {
                 local: guid(999),
-                live: live.to_vec(),
+                puppets,
+                live_models,
                 refuse: Vec::new(),
                 applied: Vec::new(),
             }
@@ -256,8 +312,14 @@ mod tests {
         fn is_local_player(&mut self, ped: Guid) -> bool {
             ped == self.local
         }
+        fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool {
+            self.puppets.get(&ped) == Some(&expected_model)
+        }
         fn is_ped_live(&mut self, ped: Guid) -> bool {
-            self.live.contains(&ped)
+            self.live_models.contains_key(&ped)
+        }
+        fn ped_model(&mut self, ped: Guid) -> Option<u64> {
+            self.live_models.get(&ped).copied().flatten()
         }
         fn put_on(&mut self, ped: Guid, item: u32, keyed: Option<(u32, u32)>) -> bool {
             if self.refuse.contains(&item) {
@@ -293,45 +355,61 @@ mod tests {
         let ped_a = guid(1);
         let ped_b = guid(2);
 
-        assert_eq!(q.enqueue(Guid::NONE, 1, None), EnqueueResult::Invalid);
-        assert_eq!(q.enqueue(ped_a, 0, None), EnqueueResult::Invalid);
-        assert_eq!(q.enqueue(ped_a, 100, None), EnqueueResult::Queued);
-        assert_eq!(q.enqueue(ped_a, 100, None), EnqueueResult::Duplicate);
+        assert_eq!(
+            q.enqueue(Guid::NONE, MODEL_A, 1, None),
+            EnqueueResult::Invalid
+        );
+        assert_eq!(q.enqueue(ped_a, 0, 1, None), EnqueueResult::Invalid);
+        assert_eq!(q.enqueue(ped_a, MODEL_A, 0, None), EnqueueResult::Invalid);
+        assert_eq!(q.enqueue(ped_a, MODEL_A, 100, None), EnqueueResult::Queued);
+        assert_eq!(
+            q.enqueue(ped_a, MODEL_A, 100, None),
+            EnqueueResult::Duplicate
+        );
         // Same item with a different explicit variant is distinct.
         assert_eq!(
-            q.enqueue(ped_a, 100, Some((1, 0x55))),
+            q.enqueue(ped_a, MODEL_A, 100, Some((1, 0x55))),
             EnqueueResult::Queued
         );
 
         // Fill ped_a to 20 (already has 2).
         for i in 2..MAX_PENDING_PER_PED {
             assert_eq!(
-                q.enqueue(ped_a, 100 + i as u32, None),
+                q.enqueue(ped_a, MODEL_A, 100 + i as u32, None),
                 EnqueueResult::Queued
             );
         }
         assert_eq!(q.pending_for_ped(ped_a), MAX_PENDING_PER_PED);
-        assert_eq!(q.enqueue(ped_a, 999, None), EnqueueResult::PedLimitReached);
+        assert_eq!(
+            q.enqueue(ped_a, MODEL_A, 999, None),
+            EnqueueResult::PedLimitReached
+        );
         // Another ped can still enqueue independently.
-        assert_eq!(q.enqueue(ped_b, 500, None), EnqueueResult::Queued);
+        assert_eq!(q.enqueue(ped_b, MODEL_B, 500, None), EnqueueResult::Queued);
 
         // Global cap of 128 across 7 peds (6 * 20 + 8 = 128).
         let mut global = MetaPedItemQueue::default();
         for p in 1..=6u64 {
             for i in 1..=MAX_PENDING_PER_PED as u32 {
-                assert_eq!(global.enqueue(guid(p), i, None), EnqueueResult::Queued);
+                assert_eq!(
+                    global.enqueue(guid(p), MODEL_A, i, None),
+                    EnqueueResult::Queued
+                );
             }
         }
         for i in 1..=8u32 {
-            assert_eq!(global.enqueue(guid(7), i, None), EnqueueResult::Queued);
+            assert_eq!(
+                global.enqueue(guid(7), MODEL_A, i, None),
+                EnqueueResult::Queued
+            );
         }
         assert_eq!(global.total_pending(), MAX_PENDING_GLOBAL);
         assert_eq!(
-            global.enqueue(guid(7), 9, None),
+            global.enqueue(guid(7), MODEL_A, 9, None),
             EnqueueResult::GlobalLimitReached
         );
         assert_eq!(
-            global.enqueue(guid(8), 1, None),
+            global.enqueue(guid(8), MODEL_A, 1, None),
             EnqueueResult::GlobalLimitReached
         );
     }
@@ -340,15 +418,15 @@ mod tests {
     fn paces_commits_with_four_tick_cooldown_and_interleaves_other_peds() {
         let ped_a = guid(10);
         let ped_b = guid(20);
-        let mut ops = FakeOps::new(&[ped_a, ped_b]);
+        let mut ops = FakeOps::new(&[(ped_a, MODEL_A), (ped_b, MODEL_B)]);
         let mut q = MetaPedItemQueue::default();
 
-        assert_eq!(q.enqueue(ped_a, 0x11, None), EnqueueResult::Queued);
+        assert_eq!(q.enqueue(ped_a, MODEL_A, 0x11, None), EnqueueResult::Queued);
         assert_eq!(
-            q.enqueue(ped_a, 0x12, Some((0, 0x99))),
+            q.enqueue(ped_a, MODEL_A, 0x12, Some((0, 0x99))),
             EnqueueResult::Queued
         );
-        assert_eq!(q.enqueue(ped_b, 0x21, None), EnqueueResult::Queued);
+        assert_eq!(q.enqueue(ped_b, MODEL_B, 0x21, None), EnqueueResult::Queued);
 
         // Tick 1: ped_a commits 0x11, enters 4-tick cooldown until tick 5.
         assert_eq!(
@@ -392,17 +470,25 @@ mod tests {
     }
 
     #[test]
-    fn blocks_local_player_cancels_gone_ped_and_handles_rejections() {
+    fn blocks_local_player_cancels_gone_ped_and_tracks_rejections() {
         let ped_a = guid(30);
         let gone = guid(40);
-        let mut ops = FakeOps::new(&[ped_a]);
-        ops.live.push(ops.local);
+        let mut ops = FakeOps::new(&[(ped_a, MODEL_A)]);
+        ops.puppets.insert(gone, MODEL_A);
+        ops.puppets.insert(ops.local, MODEL_A);
+        ops.live_models.insert(ops.local, Some(MODEL_A));
         ops.refuse.push(0xdead);
         let mut q = MetaPedItemQueue::default();
 
         // Local player is blocked and drained without calling put_on.
-        assert_eq!(q.enqueue(ops.local, 1, None), EnqueueResult::Queued);
-        assert_eq!(q.enqueue(ops.local, 2, None), EnqueueResult::Queued);
+        assert_eq!(
+            q.enqueue(ops.local, MODEL_A, 1, None),
+            EnqueueResult::Queued
+        );
+        assert_eq!(
+            q.enqueue(ops.local, MODEL_A, 2, None),
+            EnqueueResult::Queued
+        );
         assert_eq!(
             q.step(1, &mut ops),
             Some(ApplyStep {
@@ -415,8 +501,8 @@ mod tests {
         assert!(ops.applied.is_empty());
 
         // Gone ped returns PedGone and clears its remaining queued entries.
-        assert_eq!(q.enqueue(gone, 10, None), EnqueueResult::Queued);
-        assert_eq!(q.enqueue(gone, 11, None), EnqueueResult::Queued);
+        assert_eq!(q.enqueue(gone, MODEL_A, 10, None), EnqueueResult::Queued);
+        assert_eq!(q.enqueue(gone, MODEL_A, 11, None), EnqueueResult::Queued);
         assert_eq!(
             q.step(2, &mut ops),
             Some(ApplyStep {
@@ -427,9 +513,15 @@ mod tests {
         );
         assert!(!q.has_pending_for(gone));
 
-        // Rejected item does not impose a cooldown on the next item.
-        assert_eq!(q.enqueue(ped_a, 0xdead, None), EnqueueResult::Queued);
-        assert_eq!(q.enqueue(ped_a, 0xbeef, None), EnqueueResult::Queued);
+        // Rejected item increments per-ped counter and does not impose a cooldown.
+        assert_eq!(
+            q.enqueue(ped_a, MODEL_A, 0xdead, None),
+            EnqueueResult::Queued
+        );
+        assert_eq!(
+            q.enqueue(ped_a, MODEL_A, 0xbeef, None),
+            EnqueueResult::Queued
+        );
         assert_eq!(
             q.step(3, &mut ops),
             Some(ApplyStep {
@@ -438,6 +530,8 @@ mod tests {
                 outcome: ApplyOutcome::Rejected
             })
         );
+        assert_eq!(q.take_rejected(ped_a), 1);
+        assert_eq!(q.take_rejected(ped_a), 0);
         assert_eq!(
             q.step(4, &mut ops),
             Some(ApplyStep {
@@ -447,13 +541,32 @@ mod tests {
             })
         );
 
-        // cancel_ped clears pending work and cooldown.
-        assert_eq!(q.enqueue(ped_a, 0xfeed, None), EnqueueResult::Queued);
+        // cancel_ped clears pending work, cooldown, and accumulated rejection counts.
+        assert_eq!(
+            q.enqueue(ped_a, MODEL_A, 0xdead, None),
+            EnqueueResult::Queued
+        );
+        assert_eq!(
+            q.step(8, &mut ops),
+            Some(ApplyStep {
+                ped: ped_a,
+                item: 0xdead,
+                outcome: ApplyOutcome::Rejected
+            })
+        );
+        assert_eq!(
+            q.enqueue(ped_a, MODEL_A, 0xfeed, None),
+            EnqueueResult::Queued
+        );
         q.cancel_ped(ped_a);
         assert!(q.is_empty());
-        assert_eq!(q.enqueue(ped_a, 0xfeed, None), EnqueueResult::Queued);
+        assert_eq!(q.take_rejected(ped_a), 0);
         assert_eq!(
-            q.step(5, &mut ops),
+            q.enqueue(ped_a, MODEL_A, 0xfeed, None),
+            EnqueueResult::Queued
+        );
+        assert_eq!(
+            q.step(9, &mut ops),
             Some(ApplyStep {
                 ped: ped_a,
                 item: 0xfeed,
@@ -463,9 +576,69 @@ mod tests {
     }
 
     #[test]
+    fn cancels_recycled_or_non_puppet_guid_before_put_on() {
+        let recycled_model = guid(50);
+        let dropped_puppet = guid(51);
+        let unreadable_model = guid(52);
+        let mut ops = FakeOps::new(&[
+            (recycled_model, MODEL_A),
+            (dropped_puppet, MODEL_A),
+            (unreadable_model, MODEL_A),
+        ]);
+        let mut q = MetaPedItemQueue::default();
+
+        // Enqueue two items per ped under MODEL_A.
+        for &ped in &[recycled_model, dropped_puppet, unreadable_model] {
+            assert_eq!(
+                q.enqueue(ped, MODEL_A, 0x100, Some((0, 0x55))),
+                EnqueueResult::Queued
+            );
+            assert_eq!(q.enqueue(ped, MODEL_A, 0x101, None), EnqueueResult::Queued);
+        }
+
+        // Before commit: GUID 50 is recycled to MODEL_B, GUID 51 stops being a puppet,
+        // and GUID 52's model becomes unreadable.
+        ops.live_models.insert(recycled_model, Some(MODEL_B));
+        ops.puppets.remove(&dropped_puppet);
+        ops.live_models.insert(unreadable_model, None);
+
+        assert_eq!(
+            q.step(1, &mut ops),
+            Some(ApplyStep {
+                ped: recycled_model,
+                item: 0x100,
+                outcome: ApplyOutcome::IdentityMismatch
+            })
+        );
+        assert!(!q.has_pending_for(recycled_model));
+
+        assert_eq!(
+            q.step(2, &mut ops),
+            Some(ApplyStep {
+                ped: dropped_puppet,
+                item: 0x100,
+                outcome: ApplyOutcome::IdentityMismatch
+            })
+        );
+        assert!(!q.has_pending_for(dropped_puppet));
+
+        assert_eq!(
+            q.step(3, &mut ops),
+            Some(ApplyStep {
+                ped: unreadable_model,
+                item: 0x100,
+                outcome: ApplyOutcome::IdentityMismatch
+            })
+        );
+        assert!(!q.has_pending_for(unreadable_model));
+        assert!(q.is_empty());
+        assert!(ops.applied.is_empty());
+    }
+
+    #[test]
     fn forty_eight_item_wardrobe_drains_across_bounded_batches() {
         let ped = guid(77);
-        let mut ops = FakeOps::new(&[ped]);
+        let mut ops = FakeOps::new(&[(ped, MODEL_A)]);
         let mut q = MetaPedItemQueue::default();
         let wardrobe: Vec<u32> = (1..=MAX_LOOKS_ITEMS as u32).collect();
 
@@ -473,7 +646,7 @@ mod tests {
         let mut tick = 1u64;
         while next_idx < wardrobe.len() || !q.is_empty() {
             while next_idx < wardrobe.len() {
-                match q.enqueue(ped, wardrobe[next_idx], None) {
+                match q.enqueue(ped, MODEL_A, wardrobe[next_idx], None) {
                     EnqueueResult::Queued => next_idx += 1,
                     EnqueueResult::PedLimitReached => break,
                     other => panic!("unexpected enqueue result: {other:?}"),

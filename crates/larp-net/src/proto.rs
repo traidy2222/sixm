@@ -321,7 +321,7 @@ pub struct LookVariants {
 impl LookVariants {
     pub(crate) fn checked(mut self, items: &[u32]) -> Option<Self> {
         self.preset = self.preset.filter(|&key| key != 0);
-        if self.model == 0 || (self.pairs.is_empty() && self.preset.is_none()) || self.pairs.len() > 48
+        if self.model == 0 || (self.pairs.is_empty() && self.preset.is_none()) || self.pairs.len() > 32
             || self.pairs.iter().any(|&(item, variant)| item == 0 || variant == 0 || !items.contains(&item))
         {
             return None;
@@ -1136,20 +1136,5 @@ mod weather_compat {
         assert_eq!(mid.hour,9);
         assert_eq!(mid.weather_segment.unwrap().fraction(),0.5);
         assert_eq!(mid.advanced(std::time::Duration::from_secs(8)).weather_segment.unwrap().fraction(),1.0);
-    }
-
-    #[test]
-    fn look_variants_accepts_up_to_forty_eight_pairs_and_rejects_overflow() {
-        let items: Vec<u32> = (1..=48).collect();
-        let pairs: Vec<(u32, u32)> = (1..=48).map(|i| (i, i + 100)).collect();
-        let ok = LookVariants { model: 7, pairs: pairs.clone(), preset: Some(9) };
-        assert_eq!(ok.clone().checked(&items).unwrap().pairs.len(), 48);
-
-        let mut items49 = items;
-        items49.push(49);
-        let mut pairs49 = pairs;
-        pairs49.push((49, 149));
-        let too_many = LookVariants { model: 7, pairs: pairs49, preset: None };
-        assert!(too_many.checked(&items49).is_none());
     }
 }

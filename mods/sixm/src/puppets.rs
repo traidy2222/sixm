@@ -624,16 +624,6 @@ impl PlayerSpawnProof {
 fn stationary_retry(age:Duration,retried:bool,ambiguous:bool)->bool {
     !retried && !ambiguous && age>=PLAYER_SPAWN_PROOF
 }
-#[derive(Debug)]
-struct PendingSwap {
-    target_model: u64,
-    at: Vector3,
-    since: Instant,
-    used_preset: bool,
-    retried_plain: bool,
-    proof: PlayerSpawnProof,
-}
-
 /// An expected player replica must not be exported or retired as ambient
 /// traffic between asynchronous creation and its first successful bind probe.
 pub(crate) fn pending_player_ped(g:Guid,model:u64,at:Vector3)->bool {
@@ -641,12 +631,8 @@ pub(crate) fn pending_player_ped(g:Guid,model:u64,at:Vector3)->bool {
         matches!(p.ped,
             Slot::Asked{model:m,at:there,since,..} if m==model && since.elapsed()<=PLAYER_SPAWN_PROOF &&
             !p.player_spawn.before.contains(&g) && ped_spawn_distance(there, at).is_some_and(|(d,_)| d < FIND_RADIUS))
-        || p.pending_swap.as_ref().is_some_and(|sw| {
-            sw.target_model == model && sw.since.elapsed() <= PLAYER_SPAWN_PROOF
-                && !sw.proof.before.contains(&g)
-                && ped_spawn_distance(sw.at, at).is_some_and(|(d, _)| d < FIND_RADIUS)
-        })
-    })
+        || model_swap::has_pending_player_ped(p, g, model, at)
+    }) || model_swap::orphan_pending_player_ped(g, model, at)
 }
 #[cfg(test)]
 mod player_spawn_recovery_tests {
@@ -670,18 +656,16 @@ fn pending_ped_at(model:u64,at:Vector3)->bool{
     let all=puppets();
     let near = |p: &Puppet, limit| matches!(p.ped, Slot::Asked{model:m,at:there,since,..}
         if m==model && since.elapsed()<=limit && ped_spawn_sites_overlap(there, at));
-    let near_swap = |p: &Puppet| p.pending_swap.as_ref().is_some_and(|sw| {
-        sw.target_model == model && sw.since.elapsed() <= PLAYER_SPAWN_PROOF && ped_spawn_sites_overlap(sw.at, at)
-    });
-    all.by_player.values().any(|p| near(p, PLAYER_SPAWN_PROOF) || near_swap(p))
+    all.by_player.values().any(|p| near(p, PLAYER_SPAWN_PROOF) || model_swap::has_pending_at(p, model, at))
         || all.by_object.values().any(|p| near(p, NPC_PROOF_WINDOW))
+        || model_swap::orphan_pending_at(model, at)
 }
 #[derive(Debug)]
 struct Puppet {
     player_spawn: PlayerSpawnProof,
     npc_spawn: NpcSpawnProof,
     model_swap: model_swap::ModelSwapTracker,
-    pending_swap: Option<PendingSwap>,
+    pending_swap: Option<model_swap::PendingSwap>,
     ped: Slot,
     ped_missing_since: Option<Instant>,
     window: crate::stats::Window,
@@ -1028,6 +1012,19 @@ pub fn is_puppet(g: Guid) -> bool {
     p.by_player.values().chain(p.by_object.values()).any(|p| p.ped.guid() == Some(g) || p.vehicle.guid() == Some(g))
 }
 
+/// Whether `g` is currently an active (non-retired) player or NPC ped replica
+/// bound to `model`. Used by the outfit apply queue to refuse recycled GUIDs.
+pub(crate) fn is_active_ped_puppet(g: Guid, model: u64) -> bool {
+    if retired(g) {
+        return false;
+    }
+    let p = puppets();
+    p.by_player
+        .values()
+        .chain(p.by_object.values())
+        .any(|p| matches!(p.ped, Slot::Have { guid, model: bound } if guid == g && bound == model))
+}
+
 /// NPC object `id`'s clone here, taken out of the puppets and left standing:
 /// the object became ours, so its clone is now the real one.
 pub(crate) fn known_npc(id:u32)->bool { puppets().by_object.contains_key(&id) }
@@ -1040,7 +1037,11 @@ pub(crate) fn bound_npc_guids() -> Vec<(u32, Guid, Option<Guid>)> {
 }
 
 pub fn take_npc(id: u32) -> Option<Guid> {
-    puppets().by_object.remove(&id).and_then(|p| p.ped.guid())
+    let guid = puppets().by_object.remove(&id).and_then(|p| p.ped.guid());
+    if let Some(g) = guid {
+        crate::outfit::cancel_ped(g);
+    }
+    guid
 }
 
 pub fn set_on(m: &Mod, on: bool) {
@@ -1057,7 +1058,7 @@ pub fn purge_streamed(m: &Mod) {
         let mut p = puppets();
         (std::mem::take(&mut p.by_player), std::mem::take(&mut p.by_object))
     };
-    for p in players.into_values() { remove_player(m, &p); }
+    for mut p in players.into_values() { remove_player(m, &mut p); }
     for p in objects.into_values() { remove_object(m, &p); }
 }
 
@@ -1066,14 +1067,17 @@ fn remove_object(m: &Mod, p: &Puppet) {
     if let Some(g) = p.vehicle.guid() { retire_car(m, g); }
 }
 
-fn remove_player(m: &Mod, p: &Puppet) {
+fn remove_player(m: &Mod, p: &mut Puppet) {
     let _freeze = crate::Freeze(m, "remove_player", Instant::now());
+    model_swap::stash_orphan(p.pending_swap.take());
     // Stream-out/disconnect can happen before the next identity check in step().
-    if let Slot::Have { guid, model } = p.ped
-        && world::existence(m, guid) == Some(true)
-        && ped_identity::bound(model, model, world::model_of(m, guid), game::player_ped(m) == Some(guid)) == ped_identity::Bound::Keep
-    {
-        retire(m, guid);
+    if let Slot::Have { guid, model } = p.ped {
+        crate::outfit::cancel_ped(guid);
+        if world::existence(m, guid) == Some(true)
+            && ped_identity::bound(model, model, world::model_of(m, guid), game::player_ped(m) == Some(guid)) == ped_identity::Bound::Keep
+        {
+            retire(m, guid);
+        }
     }
     if let Some(g) = p.vehicle.guid() {
         retire_car(m, g);
@@ -1095,22 +1099,42 @@ pub(crate) fn retire(m: &Mod, ped: Guid) {
     retire_ped(m, ped, true);
 }
 
+/// Retires the predecessor (or a late stale replacement) during a model swap:
+/// hides peaceful peds immediately so there is no frozen duplicate, while
+/// keeping combat peds visible per the combat-task rule and moving them out of
+/// view until deletion.
+pub(super) fn retire_for_swap(m: &Mod, ped: Guid) {
+    retire_ped_inner(m, ped, true, true);
+}
+
 fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool) {
+    retire_ped_inner(m, ped, interrupt_tasks, false);
+}
+
+fn retire_ped_inner(m: &Mod, ped: Guid, interrupt_tasks: bool, hide_for_swap: bool) {
     use larp_mod_api::{Args, natives as n};
     crate::outfit::cancel_ped(ped);
     if retired(ped) || game::player_ped(m) == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) { return; }
+    let combat = world::in_combat(m, ped);
     let _ = world::detach_for_retirement(m, ped, false);
     // The native may leave a combat task alive while the removal is pending.
     // Never make that actor invisible. A busy deletion queue or failed delete
     // can extend the grace well beyond RETIRE_FOR. Retired handles remain
     // excluded from adoption; they are not a second simulation authority.
     world::block_events(m, ped, true);
-    if interrupt_tasks && !world::in_combat(m, ped) {
+    if interrupt_tasks && !combat {
         world::stop(m, ped);
     } else {
         world::end_tasks(m, ped);
     }
     m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(false).bool(false));
+    if hide_for_swap {
+        if !combat {
+            m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(false).bool(false));
+        } else if let Some(at) = game::coords(m, ped) {
+            let _ = world::set_coords(m, ped, Vector3::new(at.x, at.y, at.z + 200.0));
+        }
+    }
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(true));
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((ped, Some(Instant::now()), false));
 }
@@ -1178,8 +1202,11 @@ fn disposal(clear: Option<bool>, hidden_for: Option<Duration>, deleted: usize, u
 /// Called exactly once per game tick, even offline, with puppets off, or in story mode.
 /// While the world is streaming, keep the hidden objects queued until it is settled.
 pub(crate) fn collect_retired(m: &Mod) {
-    if !crate::tp::busy() && !RETIRED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && world::screen_faded_in(m) {
-        bury(m, false);
+    if !crate::tp::busy() && world::screen_faded_in(m) {
+        model_swap::drain_orphans(m);
+        if !RETIRED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            bury(m, false);
+        }
     }
 }
 
@@ -1440,8 +1467,8 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
         let ids: Vec<u32> = p.by_player.keys().copied().filter(|id| !view.players.contains_key(id)).collect();
         ids.iter().filter_map(|id| p.by_player.remove(id)).collect()
     };
-    for p in &gone {
-        remove_player(m, p);
+    for mut p in gone {
+        remove_player(m, &mut p);
     }
     let here = game::player_ped(m).and_then(|me| game::coords(m, me));
     let unbound=crate::objects::unbound_cars(view);
@@ -1461,9 +1488,9 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
             }
             PlayerFreshness::Retire => {
                 let old = puppets().by_player.remove(id);
-                if let Some(p) = old {
+                if let Some(mut p) = old {
                     m.log(&format!("puppet: #{id} {}, taken away until they are", if far { "far off" } else { "not heard from" }));
-                    remove_player(m, &p);
+                    remove_player(m, &mut p);
                 }
                 continue;
             }
@@ -1508,38 +1535,27 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
             && owner_walking(newest);
         p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
         p.window.frame(*id, history, now, DELAY.saturating_sub(compensation), rtt);
-        let known=match p.ped { Slot::Have {model,..}|Slot::Asked {model,..} => Some(model), _=>None };
-        let model = match ped_identity::avatar(s.model, known, |m0| model_swap::model_valid_cached(m, m0)) {
-            Some(valid) => valid,
-            None => {
-                if let Slot::Have { model: had, .. } = p.ped && s.model != 0 {
-                    if let model_swap::ModelSwapAction::Failed { target_model, reason } = p.model_swap.evaluate(
-                        had,
-                        s.model,
-                        Some(model_swap::ModelPoll::InvalidModel),
-                        now,
-                    ) {
-                        m.log(&format!("puppet: #{id} model change skipped target={target_model:016x} ({reason})"));
-                    }
-                    had
-                } else {
-                    p.doing = "waiting for remote ped model";
-                    puppets().by_player.insert(*id, p);
-                    continue;
-                }
-            }
+        let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, s.model) else {
+            p.doing = "waiting for remote ped model";
+            puppets().by_player.insert(*id, p);
+            continue;
         };
-        let arriving = history.iter().rev().take_while(|(st, _)| st.model == model)
+        let epoch_model = if invalid_advertised { s.model } else { model };
+        let arriving = history.iter().rev().take_while(|(st, _)| st.model == epoch_model)
             .last().map_or(now, |(_, at)| *at);
-        p.look = if p.look_epoch.allows(model, arriving, view.look_received.get(id).copied()) {
-            view.looks.get(id).cloned()
-        } else { None };
-        p.look_variants.clear();
-        p.look_preset = None;
-        if p.look.is_some() && let Some(v) = view.look_variants.get(id).filter(|v| v.model == model) {
-            p.look_variants.extend_from_slice(&v.pairs);
-            p.look_preset=v.preset.filter(|&k|k!=0);
-        }
+        model_swap::update_look_for_model(
+            &mut p.look_epoch,
+            s.model,
+            model,
+            invalid_advertised,
+            arriving,
+            view.look_received.get(id).copied(),
+            view.looks.get(id),
+            view.look_variants.get(id),
+            &mut p.look,
+            &mut p.look_variants,
+            &mut p.look_preset,
+        );
         let declared=unbound.get(id).is_some_and(|cars|cars.iter().any(|(model,at)|*model==s.vehicle && at.distance(v3(s.pos))<RIDE_NEAR));
         step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now));
         if let Some(i) = p.impact.take() {
@@ -2167,13 +2183,17 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
     match p.ped {
         Slot::Have { guid, model: had } => {
             match world::existence(m, guid) {
-                Some(false) => p.ped = Slot::None,
+                Some(false) => {
+                    crate::outfit::cancel_ped(guid);
+                    p.ped = Slot::None;
+                }
                 Some(true) if had != model && world::model_of(m, guid) == Some(had) => {
                     retire(m, guid);
                     p.ped = Slot::None;
                 }
                 Some(true) if world::model_of(m, guid).is_some_and(|actual| actual != had) => {
                     // A recycled GUID is not this replica; do not touch it.
+                    crate::outfit::cancel_ped(guid);
                     p.ped = Slot::None;
                 }
                 _ => {}
@@ -2311,165 +2331,11 @@ mod npc_discovery_tests {
     }
 }
 
-/// Pre-streams a replacement remote player model while keeping `old_guid` alive
-/// and steered, then swaps to the new ped in a single frame preserving live
-/// position, heading, initial outfit preset, and vehicle seat.
-#[allow(clippy::too_many_arguments)]
-fn step_model_swap(
-    m: &Mod,
-    p: &mut Puppet,
-    old_guid: Guid,
-    had: u64,
-    model: u64,
-    target: Vector3,
-    s: &PlayerState,
-    in_vehicle: bool,
-    player: u32,
-) {
-    let now = Instant::now();
-    // 1. If a replacement CREATE_PED is already in flight, try to bind and swap atomically.
-    if let Some(mut swap) = p.pending_swap.take() {
-        if ped_request::stale(swap.target_model, model) {
-            return;
-        }
-        let found = swap.proof.claim(m, swap.target_model, swap.at).filter(|&g| {
-            g != old_guid
-                && Some(g) != game::player_ped(m)
-                && !is_puppet(g)
-                && !retired(g)
-                && !crate::objects::is_object(g)
-                && !crate::is_ours(g)
-                && world::model_of(m, g) == Some(swap.target_model)
-        });
-        if let Some(new_guid) = found {
-            let swap_pos = game::coords(m, old_guid).unwrap_or(target);
-            let swap_heading = world::heading(m, old_guid).unwrap_or(s.heading);
-            let preserved_seat = world::vehicle_of(m, old_guid).and_then(|veh| {
-                let seat = world::seat_of(m, old_guid, veh)
-                    .or_else(|| (in_vehicle && s.seat >= -1).then_some(s.seat))?;
-                Some((veh, seat))
-            });
-            retire(m, old_guid);
-            world::set_coords(m, new_guid, swap_pos);
-            world::set_heading(m, new_guid, swap_heading);
-            world::make_obedient(m, new_guid);
-            if let Some((veh, seat)) = preserved_seat {
-                world::make_liked(m, new_guid);
-                p.liked = true;
-                if crate::ride::may_board(world::seat_occupant(m, veh, i32::from(seat))) {
-                    world::put_in(m, new_guid, veh, i32::from(seat));
-                }
-                p.seated_check = None;
-                p.boarding = None;
-            }
-            p.ped = Slot::Have { guid: new_guid, model: swap.target_model };
-            p.model_swap.reset();
-            p.weapon = 0;
-            p.armed_at = None;
-            p.base = None;
-            p.ped_since = None;
-            p.tasked = None;
-            p.aiming = None;
-            p.stale_knockdown = None;
-            p.player_floor_attempt = None;
-            p.player_hard_floor_since = None;
-            p.seat_fails = (None, 0);
-            p.died_at = None;
-            p.dressed = Default::default();
-            m.log(&format!(
-                "puppet: #{player} swapped model {had:016x} -> {:016x} (seated={})",
-                swap.target_model,
-                preserved_seat.is_some()
-            ));
-            crate::stats::event(format!(
-                "ev=model_swap from={had:016x} to={:016x} preset={} seated={}",
-                swap.target_model,
-                u8::from(swap.used_preset),
-                u8::from(preserved_seat.is_some())
-            ));
-            return;
-        }
-        let timed_out = swap.since.elapsed() >= PLAYER_SPAWN_PROOF;
-        if swap.proof.ambiguous || timed_out {
-            if !swap.proof.ambiguous && swap.used_preset && !swap.retried_plain {
-                // Retry once without the creation-only preset while keeping the old copy visible.
-                if let Some(full) = crate::pool::ped_snapshot()
-                    && ped_admission::admit()
-                {
-                    let spawn_pos = game::coords(m, old_guid).unwrap_or(target);
-                    let spawn_heading = world::heading(m, old_guid).unwrap_or(s.heading);
-                    let (ok, _) = world::request_ped_with_preset(m, model, spawn_pos, spawn_heading, None);
-                    ped_admission::returned(ok);
-                    if ok {
-                        p.pending_swap = Some(PendingSwap {
-                            target_model: model,
-                            at: spawn_pos,
-                            since: now,
-                            used_preset: false,
-                            retried_plain: true,
-                            proof: PlayerSpawnProof { before: full.into_iter().collect(), ..Default::default() },
-                        });
-                        return;
-                    }
-                }
-            }
-            if timed_out {
-                ped_admission::timeout();
-            }
-            m.log(&format!(
-                "puppet: #{player} model swap spawn unresolved {had:016x} -> {:016x}; falling back",
-                swap.target_model
-            ));
-            retire(m, old_guid);
-            p.ped = Slot::None;
-            p.model_swap.reset();
-            return;
-        }
-        p.pending_swap = Some(swap);
-        return;
-    }
-
-    // 2. Pre-stream the target model via ModelSwapTracker while keeping old_guid alive.
-    let target_model = match p.model_swap.evaluate(had, model, None, now) {
-        model_swap::ModelSwapAction::NeedPoll(target_model) => target_model,
-        _ => return,
-    };
-    let poll = model_swap::poll_model(m, target_model);
-    match p.model_swap.evaluate(had, target_model, Some(poll), now) {
-        model_swap::ModelSwapAction::SwapNow { to_model, .. } => {
-            let spawn_pos = game::coords(m, old_guid).unwrap_or(target);
-            let spawn_heading = world::heading(m, old_guid).unwrap_or(s.heading);
-            if !crate::crashfix::admits_drawable(true) || pending_ped_at(to_model, spawn_pos) || !ped_admission::admit() {
-                return;
-            }
-            let Some(full) = crate::pool::ped_snapshot() else { return };
-            let (ok, used) = world::request_ped_with_preset(m, to_model, spawn_pos, spawn_heading, p.look_preset);
-            ped_admission::returned(ok);
-            if ok {
-                p.pending_swap = Some(PendingSwap {
-                    target_model: to_model,
-                    at: spawn_pos,
-                    since: now,
-                    used_preset: used.is_some(),
-                    retried_plain: false,
-                    proof: PlayerSpawnProof { before: full.into_iter().collect(), ..Default::default() },
-                });
-            }
-        }
-        model_swap::ModelSwapAction::Failed { target_model, reason } => {
-            m.log(&format!("puppet: #{player} model change skipped target={target_model:016x} ({reason})"));
-        }
-        model_swap::ModelSwapAction::Streaming
-        | model_swap::ModelSwapAction::KeepCurrent
-        | model_swap::ModelSwapAction::NeedPoll(_) => {}
-    }
-}
-
 fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
     let player_replica = matches!(entity, EntityRef::Player(_));
-    if player_replica && !in_vehicle && matches!(p.ped, Slot::None)
+    if player_replica && !in_vehicle && matches!(p.ped, Slot::None) && p.pending_swap.is_none()
         && player_airborne(s.flags, s.velocity[2])
     {
         p.doing = "waiting for player landing";
@@ -2489,9 +2355,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 return;
             }
             PlayerPedPresence::Gone => {
+                crate::outfit::cancel_ped(guid);
                 p.ped = Slot::None;
                 p.model_swap.reset();
-                p.pending_swap = None;
             }
             PlayerPedPresence::Present => match ped_identity::bound(
                 had, model, world::model_of(m, guid), game::player_ped(m) == Some(guid),
@@ -2500,28 +2366,29 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 // replica disappear on vehicle exit. Dress it in place; use a
                 // creation-only preset on its next natural spawn.
                 ped_identity::Bound::Keep => {
-                    p.model_swap.evaluate(had, model, None, Instant::now());
-                    p.pending_swap = None;
+                    model_swap::on_keep(m, p, guid, had, model, target, s, in_vehicle, player);
                 }
                 ped_identity::Bound::Wait => {
                     p.doing = "waiting to verify player ped model";
                     return;
                 }
                 ped_identity::Bound::Forget => {
+                    crate::outfit::cancel_ped(guid);
                     p.ped = Slot::None;
                     p.model_swap.reset();
-                    p.pending_swap = None;
                 }
                 ped_identity::Bound::Retire => {
-                    step_model_swap(m, p, guid, had, model, target, s, in_vehicle, player);
+                    model_swap::step_model_swap(m, p, guid, had, model, target, s, in_vehicle, player);
                 }
             },
         }
     } else {
         p.ped_missing_since = None;
         if player_replica {
-            let proof = Some((&mut p.player_spawn,p.look_preset));
-            drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof,false);
+            if !model_swap::drive_pending_without_old(m, p, model, target, s, player) {
+                let proof = Some((&mut p.player_spawn,p.look_preset));
+                drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof,false);
+            }
         } else {
             drive_npc_ped(m, p, model, target, s.heading);
             if let Slot::Have { guid, model: had } = p.ped

@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/players/looks.rs and crates/gottwoapples-game/src/ped/looks.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/players/looks.rs and crates/gottwoapples-game/src/ped/looks.rs, by TideOPL, GPL-3.0-or-later.
 //! Players' clothes. Each game reads what its own player wears and sends the
 //! items' hashes; the others dress that player's puppet in them.
 //!
@@ -40,6 +40,9 @@ const FIRST_BYTES: [(usize, [u8; 8]); 4] = [
 
 /// The most items sent or put on.
 const MOST: usize = queue::MAX_LOOKS_ITEMS;
+/// Wire cap on `LookVariants::pairs` so older 32-cap servers and clients keep
+/// colour variants and `preset` intact instead of dropping the whole payload.
+const WIRE_VARIANT_PAIRS: usize = 32;
 /// A puppet is looked over this often, and items not on yet are tried again.
 const AGAIN: Duration = Duration::from_secs(3);
 
@@ -219,8 +222,25 @@ static QUEUE: LazyLock<Mutex<QueueState>> = LazyLock::new(|| {
     Mutex::new(QueueState { tick: 0, queue: queue::MetaPedItemQueue::default() })
 });
 
-fn enqueue_put_on(ped: Guid, item: u32, keyed: Option<(u32, u32)>) -> queue::EnqueueResult {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.enqueue(ped, item, keyed)
+fn enqueue_put_on(
+    ped: Guid,
+    model: u64,
+    item: u32,
+    keyed: Option<(u32, u32)>,
+) -> queue::EnqueueResult {
+    QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .enqueue(ped, model, item, keyed)
+}
+
+fn take_rejected(ped: Guid) -> usize {
+    QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .take_rejected(ped)
 }
 
 /// Cancels any pending queued clothing items for `ped` (on retire or model swap).
@@ -244,8 +264,16 @@ impl queue::MetaPedOps for GameMetaPedOps<'_> {
         game::player_ped(self.m) == Some(ped)
     }
 
+    fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool {
+        crate::puppets::is_active_ped_puppet(ped, expected_model)
+    }
+
     fn is_ped_live(&mut self, ped: Guid) -> bool {
         crate::world::existence(self.m, ped) == Some(true)
+    }
+
+    fn ped_model(&mut self, ped: Guid) -> Option<u64> {
+        crate::world::model_of(self.m, ped)
     }
 
     fn put_on(&mut self, ped: Guid, item: u32, keyed: Option<(u32, u32)>) -> bool {
@@ -318,7 +346,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     let mut put = 0;
     let mut on = 0;
     let mut unknown = 0;
-    let mut rejected = 0;
+    let mut rejected = take_rejected(ped);
     let read_variants = !variants.is_empty() && crate::world::model_of(m,ped) == Some(model);
     let observed = if read_variants { active_variants(ped,items) } else { None };
     let mut variant_on = 0;
@@ -336,7 +364,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                         dressed.variant_attempts.retain(|&(i,_)| i != item);
                     } else if current.is_some() && has_variant_attempt(&dressed.variant_attempts, item) {
                         if let Some(ctx) = variant_context(ped, item, v) {
-                            match enqueue_put_on(ped, item, Some((ctx, v))) {
+                            match enqueue_put_on(ped, model, item, Some((ctx, v))) {
                                 queue::EnqueueResult::Queued => {
                                     reserve_variant_attempt(&mut dressed.variant_attempts, item);
                                     variant_put += 1;
@@ -364,7 +392,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                 let keyed = wanted.and_then(|v| variant_context(ped,item,v).map(|ctx|(ctx,v)));
                 let context_default = (keyed.is_none() && crate::world::model_of(m,ped)==Some(model))
                     .then(|| variant_context(ped,item,BASE_VARIANT)).flatten().map(|ctx|(ctx,BASE_VARIANT));
-                match enqueue_put_on(ped, item, keyed.or(context_default)) {
+                match enqueue_put_on(ped, model, item, keyed.or(context_default)) {
                     queue::EnqueueResult::Queued => {
                         put += 1;
                         if keyed.is_some() { variant_put += 1; }
@@ -409,14 +437,14 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
             }
         });
     }
-    if !same || dressed.verified != on || (on != items.len() && dressed.tries < 6
+    if !same || dressed.verified != on || (rejected > 0 && dressed.tries < 6) || (on != items.len() && dressed.tries < 6
         && dressed.said.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))) {
         dressed.tries += 1;
         dressed.said = Some(now);
         crate::stats::event(format!("ev=outfit_dressed want={} verified={on} requested={put} unknown={unknown} rejected={rejected}", items.len()));
         m.log(&format!("outfit: verified {on}/{} before apply; requested {put}, unreadable {unknown}, rejected {rejected}", items.len()));
     }
-    if !variants.is_empty() && (!same || dressed.variant_verified != variant_on || variant_put > 0) {
+    if !variants.is_empty() && (!same || dressed.variant_verified != variant_on || variant_put > 0 || (rejected > 0 && dressed.tries < 6)) {
         crate::stats::event(format!("ev=outfit_variants want={} verified={variant_on} requested={variant_put} readable={} rejected={rejected}", variants.len(), observed.is_some()));
     }
     dressed.variants.clear();
@@ -582,6 +610,17 @@ fn confirmed_render(records: Vec<(u32,Option<u32>)>, mut wearing_now: impl FnMut
 }
 
 
+fn wire_look_variants(
+    model: u64,
+    mut pairs: Vec<(u32, u32)>,
+    preset: Option<u32>,
+) -> Option<larp_net::proto::LookVariants> {
+    pairs.sort_unstable();
+    pairs.truncate(WIRE_VARIANT_PAIRS);
+    (!pairs.is_empty() || preset.is_some())
+        .then_some(larp_net::proto::LookVariants { model, pairs, preset })
+}
+
 pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants>)> {
     let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
     if sent.0.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) { return None; }
@@ -611,8 +650,9 @@ pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants
     let (items,pairs)=sent.1.sampled(sample,variants).or_else(|| {
         (preset!=previous).then(|| (sent.1.last.clone().unwrap_or_default(),sent.1.keys.clone()))
     })?;
-    crate::stats::event(format!("ev=outfit_read items={} variants={} preset={:08x} model={model:x} build_ok=1", items.len(),pairs.len(),preset.unwrap_or(0)));
-    Some((items,(!pairs.is_empty() || preset.is_some()).then_some(larp_net::proto::LookVariants { model, pairs, preset })))
+    let wire = wire_look_variants(model, pairs, preset);
+    crate::stats::event(format!("ev=outfit_read items={} variants={} preset={:08x} model={model:x} build_ok=1", items.len(),wire.as_ref().map_or(0, |v| v.pairs.len()),preset.unwrap_or(0)));
+    Some((items, wire))
 }
 
 /// `mod sixm outfit [player id]` takes a read-only snapshot, not a restyle.
@@ -745,5 +785,71 @@ mod tests {
         assert!(check_due(ready, Some(ready), false, None));
         assert!(!check_due(ready, Some(ready), true, Some(ready)));
         assert!(check_due(ready + AGAIN, Some(ready), true, Some(ready)));
+    }
+
+    #[test]
+    fn forty_eight_item_variants_reach_thirty_two_cap_reader_with_preset_intact() {
+        let model = 0x2_0000_0042u64;
+        let items: Vec<u32> = (1..=MOST as u32).collect();
+        let pairs: Vec<(u32, u32)> = (1..=MOST as u32).map(|i| (i, 1000 + i)).collect();
+        let preset = Some(0x55aa_1234);
+
+        let mut capture = Capture::default();
+        assert!(capture.model_ready(model));
+        let (captured_items, captured_pairs) = capture
+            .sampled(Some(items.clone()), Some(pairs))
+            .expect("48-item outfit captured");
+        assert_eq!(captured_items.len(), 48);
+        assert_eq!(captured_pairs.len(), 48);
+
+        let wire = wire_look_variants(model, captured_pairs, preset).expect("wire variants");
+        assert_eq!(wire.pairs.len(), WIRE_VARIANT_PAIRS);
+        assert_eq!(wire.preset, preset);
+
+        // Relay through the unmodified 32-cap larp-net server and observer client.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = larp_net::server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+            ..Default::default()
+        };
+        let server = rt
+            .block_on(larp_net::server::start(options, |_| {}))
+            .unwrap();
+        let addr = server.addr.to_string();
+        let sender =
+            larp_net::Client::connect(&addr, "Sender", larp_net::Identity::generate().unwrap())
+                .unwrap();
+        let observer =
+            larp_net::Client::connect(&addr, "Observer", larp_net::Identity::generate().unwrap())
+                .unwrap();
+        let wait_until = Instant::now() + Duration::from_secs(10);
+        let sender_id = loop {
+            if let Some(id) = sender.view().id && observer.view().players.contains_key(&id) {
+                break id;
+            }
+            assert!(Instant::now() < wait_until, "clients did not join in time");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        sender.look_with_variants(captured_items.clone(), Some(wire.clone()));
+        let observed = loop {
+            let v = observer.view();
+            if v.looks.get(&sender_id) == Some(&captured_items)
+                && v.look_variants.get(&sender_id) == Some(&wire)
+            {
+                break v;
+            }
+            assert!(
+                Instant::now() < wait_until,
+                "32-cap observer did not receive 48-item look + capped variants with preset"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(observed.looks[&sender_id].len(), 48);
+        assert_eq!(observed.look_variants[&sender_id].pairs.len(), 32);
+        assert_eq!(observed.look_variants[&sender_id].preset, preset);
+        sender.close();
+        observer.close();
+        drop(server);
     }
 }
