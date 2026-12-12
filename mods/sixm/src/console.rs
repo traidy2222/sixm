@@ -136,6 +136,12 @@ pub fn focus(m: &Mod) {
         c.native_only = false;
         c.open = !c.open;
         c.scroll = 0;
+        if c.open {
+            // The console's key over the browser switches to the console.
+            drop(c);
+            crate::menu::give_way_to_console(m);
+            return;
+        }
     } else if c.open && (m.key_pressed(vk::ESCAPE) || keys::pressed(m, keys::Action::Back)) {
         c.open = false;
     }
@@ -308,9 +314,9 @@ fn draw(m: &Mod) {
         return;
     }
     let mut c = console();
-    if std::mem::replace(&mut c.egui, false) {
-        crate::ui::hide();
-    }
+    // Closed: what else is drawn this tick (the browser F8 opened) stays;
+    // with nothing, `ui::end_tick` takes the frame away.
+    c.egui = false;
     if !c.open {
         crate::console_ui::hide();
         if c.shown {

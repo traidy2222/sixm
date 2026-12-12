@@ -331,6 +331,17 @@ fn set_open_for_name(m: &Mod, open: bool) {
     }
 }
 
+/// The console's key was pressed with the browser open: the browser closes,
+/// unless a join is under way or the name it asks for is still needed
+/// (then it waits behind the console).
+pub fn give_way_to_console(m: &Mod) {
+    let (joining, asking) = with(|s| (s.joining.is_some(), s.setup.is_some()));
+    let keep = joining || asking && unset_name(&net::name(m));
+    if is_open() && !keep {
+        set_open(m, false);
+    }
+}
+
 /// Whether the settings page has the keyboard: a key pressed there is being
 /// chosen, and does nothing else.
 pub fn choosing_keys() -> bool {
@@ -677,9 +688,17 @@ pub fn tick(m: &Mod) {
     let chord = keys::pad_pressed(m,keys::Action::Menu);
     // The name asked for at first stays until one is saved.
     let naming = is_open() && with(|s| s.egui && s.setup.as_ref().is_some_and(|p| p.server.is_none())) && unset_name(&net::name(m));
-    if keys::pressed(m,keys::Action::Menu) && !console::is_open() && !naming && !choosing_keys()
+    // Ctrl+Shift+F8 is the console's recovery key, not the browser's.
+    let recovery = m.key_down(vk::CTRL) && m.key_down(vk::SHIFT);
+    if keys::pressed(m,keys::Action::Menu) && !recovery && !naming && !choosing_keys()
         && (is_open() || !crate::resources::resource_typing()) {
-        set_open_for_name(m, !is_open());
+        if console::is_open() {
+            // The browser's key over the console switches to the browser.
+            console::set_open(false);
+            set_open_for_name(m, true);
+        } else {
+            set_open_for_name(m, !is_open());
+        }
     }
     if !is_open() {
         if crate::directory::idle() && !with(|s| std::mem::replace(&mut s.prewarmed, true)) {
@@ -722,8 +741,12 @@ pub fn tick(m: &Mod) {
         join_failed(m, &join.server, NO_ANSWER);
     }
     if console::is_open() {
-        crate::ui::hide();
-        with(|s| s.egui = false);
+        // The console draws over a browser kept open (a join or the name
+        // asked for under way); hidden once, not each tick, or the two
+        // would take the screen from each other.
+        if with(|s| std::mem::replace(&mut s.egui, false)) {
+            crate::ui::hide();
+        }
         return hide(m);
     }
 
