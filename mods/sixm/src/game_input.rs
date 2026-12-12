@@ -9,6 +9,15 @@
 //! table is patched), see nothing pressed, and the cursor is left free in
 //! the window. sixm's own reads go through its own imports and see all.
 //!
+//! The runner also takes keys from the window's messages (`WM_KEYDOWN`),
+//! as GotTwoApples found (TideOPL, GPL-3.0-or-later: its HookHub blocks
+//! them in the window procedure while its menu or a text box is open).
+//! `sixm_host` stands its own procedure before the game's, to read typing
+//! from those messages, and hands each on with `CallWindowProcW`: that one
+//! import of the host's is patched, so the host still sees every key (a
+//! chat box gets its text) and only the game's procedure misses the key
+//! presses and characters.
+//!
 //! Releases still reach the game, so a key held when a menu opens is not
 //! left down. Everything is put back when the mod is unloaded.
 
@@ -28,6 +37,7 @@ static ASYNC_KEY: AtomicUsize = AtomicUsize::new(0);
 static XINPUT: AtomicUsize = AtomicUsize::new(0);
 static SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static CALL_PROC: AtomicUsize = AtomicUsize::new(0);
 
 /// The clip the game last asked for, while it was not given: whether it
 /// asked, whether it was none (`ClipCursor(NULL)`), and the rectangle.
@@ -57,6 +67,24 @@ const RI_KEY_BREAK: u16 = 1;
 const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
+const WM_DEADCHAR: u32 = 0x0103;
+const WM_SYSCHAR: u32 = 0x0106;
+const WM_SYSDEADCHAR: u32 = 0x0107;
+const VK_F4: usize = 0x73;
+
+/// Whether the game's window procedure is not to see `message` while the
+/// input is held: key presses and the characters they make, but not
+/// releases, and not Alt+F4 (Windows closes the game with it).
+fn kept_from_game(message: u32, key: usize) -> bool {
+    match message {
+        WM_KEYDOWN | WM_CHAR | WM_DEADCHAR | WM_SYSCHAR | WM_SYSDEADCHAR => true,
+        WM_SYSKEYDOWN => key != VK_F4,
+        _ => false,
+    }
+}
+
 /// The mouse buttons' "up" flags: left, right, middle, 4 and 5.
 const BUTTONS_UP: u16 = 0x0002 | 0x0008 | 0x0020 | 0x0080 | 0x0200;
 
@@ -137,6 +165,26 @@ mod win {
     type XInputFn = unsafe extern "system" fn(u32, *mut u8) -> u32;
     type SetCursorFn = unsafe extern "system" fn(i32, i32) -> i32;
     type ClipCursorFn = unsafe extern "system" fn(*const RECT) -> i32;
+    type CallProcFn = unsafe extern "system" fn(usize, HWND, u32, usize, isize) -> isize;
+
+    unsafe extern "system" fn call_window_proc(
+        procedure: usize,
+        window: HWND,
+        message: u32,
+        w: usize,
+        l: isize,
+    ) -> isize {
+        let _call = Call::enter();
+        if BLOCKED.load(Ordering::Acquire) && kept_from_game(message, w) {
+            return 0;
+        }
+        // SAFETY: the method as it was, with the host's own arguments.
+        unsafe {
+            std::mem::transmute::<usize, CallProcFn>(CALL_PROC.load(Ordering::Acquire))(
+                procedure, window, message, w, l,
+            )
+        }
+    }
 
     unsafe extern "system" fn raw_input(
         input: *mut c_void,
@@ -341,28 +389,53 @@ mod win {
         ]
     }
 
-    /// Patches the runner's imports; how many entries were patched.
+    /// Patches the runner's imports, and the host's hand-on of window
+    /// messages; how many entries were patched.
     pub fn install() -> Result<usize, String> {
-        // SAFETY: the main module's headers and import tables, as the loader laid them out.
+        // SAFETY: the main module, as loaded.
+        let main = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        if main == 0 {
+            return Err("no main module".into());
+        }
+        let mut patched = patch_imports(main, &hooks())?;
+        let host: Vec<u16> = "sixm_host.dll\0".encode_utf16().collect();
+        // SAFETY: a module by name, if loaded.
+        let host = unsafe { GetModuleHandleW(host.as_ptr()) } as usize;
+        if host != 0 {
+            patched += patch_imports(
+                host,
+                &[(
+                    "user32.dll",
+                    b"CallWindowProcW",
+                    call_window_proc as *const () as usize,
+                    &CALL_PROC,
+                )],
+            )?;
+        }
+        Ok(patched)
+    }
+
+    /// Patches `hooks` into the imports of the module at `base`.
+    fn patch_imports(
+        base: usize,
+        hooks: &[(&str, &[u8], usize, &'static AtomicUsize)],
+    ) -> Result<usize, String> {
+        // SAFETY: the module's headers and import tables, as the loader laid them out.
         unsafe {
-            let base = GetModuleHandleW(std::ptr::null()) as usize;
-            if base == 0 {
-                return Err("no main module".into());
-            }
             let at = |offset: usize| base + offset;
             let u16_at = |offset: usize| (at(offset) as *const u16).read_unaligned();
             let u32_at = |offset: usize| (at(offset) as *const u32).read_unaligned() as usize;
             if u16_at(0) != 0x5A4D {
-                return Err("the main module is not a PE image".into());
+                return Err("a module is not a PE image".into());
             }
             let pe = u32_at(0x3C);
             let optional = pe + 24;
             if u16_at(optional) != 0x20B {
-                return Err("the main module is not 64-bit".into());
+                return Err("a module is not 64-bit".into());
             }
             let imports = u32_at(optional + 112 + 8);
             if imports == 0 {
-                return Err("the main module imports nothing".into());
+                return Ok(0);
             }
             let mut patched = 0;
             let mut descriptor = imports;
@@ -388,7 +461,7 @@ mod win {
                     }
                     let name =
                         std::ffi::CStr::from_ptr(at(thunk as usize + 2) as *const _).to_bytes();
-                    for (wanted_dll, wanted, hook, real) in hooks() {
+                    for &(wanted_dll, wanted, hook, real) in hooks {
                         if dll_name == wanted_dll
                             && name == wanted
                             && patch(at(entries + i * 8) as *mut usize, hook, real)
@@ -491,6 +564,24 @@ mod tests {
         );
         assert_eq!(u16::from_le_bytes([d[HEADER + 4], d[HEADER + 5]]), 0x0008);
         assert_eq!(&d[HEADER + 12..HEADER + 20], &[0; 8]);
+    }
+
+    #[test]
+    fn the_games_window_misses_presses_and_characters_only() {
+        for message in [WM_KEYDOWN, WM_CHAR, WM_SYSCHAR, WM_DEADCHAR] {
+            assert!(kept_from_game(message, b'W' as usize));
+        }
+        assert!(kept_from_game(WM_SYSKEYDOWN, b'W' as usize));
+        assert!(
+            !kept_from_game(WM_SYSKEYDOWN, VK_F4),
+            "Alt+F4 still closes the game"
+        );
+        assert!(
+            !kept_from_game(WM_KEYUP, b'W' as usize),
+            "a key let go reaches the game"
+        );
+        assert!(!kept_from_game(WM_SYSKEYUP, b'W' as usize));
+        assert!(!kept_from_game(0x0200, 0), "the mouse is the raw input's");
     }
 
     #[test]

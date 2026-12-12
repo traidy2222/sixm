@@ -278,6 +278,7 @@ fn main(m: Mod) {
         timed(&ticker, "resources", || net::with_client_or_none(|c| resources::tick(&ticker, c, c.map(|c| c.view()))));
         timed(&ticker, "console", || console::tick(&ticker));
         net::with_client_or_none(|c| voice::tick(&ticker, c));
+        ui::end_tick(&ticker);
     });
     update::start(&m);
     m.on_unload(update::stop);

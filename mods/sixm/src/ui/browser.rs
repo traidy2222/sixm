@@ -426,6 +426,8 @@ impl State {
             ui.label(RichText::new(naming.hint).color(DIM));
             if let Some(note) = naming.note {
                 ui.colored_label(WARN, note);
+            } else if larp_net::names::offensive(self.name.trim()) {
+                ui.colored_label(RED, "That name is not allowed. Choose another.");
             } else if !self.name.is_empty() && !valid {
                 ui.colored_label(WARN, "That name can't be used yet.");
             }

@@ -82,6 +82,9 @@ pub fn set_name(m: &Mod, name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("give a name".into());
     }
+    if larp_net::names::offensive(&name) {
+        return Err("that name is not allowed; choose another".into());
+    }
     std::fs::create_dir_all(m.data_dir()).map_err(|e| e.to_string())?;
     std::fs::write(m.data_dir().join("name.txt"), &name).map_err(|e| e.to_string())?;
     Ok(format!("name set to {name} (takes effect at the next connect)"))

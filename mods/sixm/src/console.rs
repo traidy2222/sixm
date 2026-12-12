@@ -130,8 +130,8 @@ pub fn focus(m: &Mod) {
         c.open = true;
         c.native_only = true;
         c.scroll = 0;
-    } else if crate::menu::choosing_keys() {
-        // F9 pressed there is F9 being bound.
+    } else if crate::menu::choosing_keys() || (!c.open && crate::resources::resource_typing()) {
+        // F9 pressed there is F9 being bound; in a chat box, a key typed.
     } else if keys::pressed(m, keys::Action::Console) {
         c.native_only = false;
         c.open = !c.open;

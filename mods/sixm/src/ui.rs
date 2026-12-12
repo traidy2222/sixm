@@ -8,6 +8,7 @@
 pub mod browser;
 pub mod console;
 pub mod list;
+pub mod panels;
 pub mod settings;
 pub mod store;
 
@@ -34,6 +35,12 @@ struct Ui {
     browser: browser::State,
     settings: settings::State,
     console: console::State,
+    /// The resources' panels: left (`Surface::Menu`) and top right (`Surface::Hud`).
+    panels: [Option<larp_mod_api::Panel>; 2],
+    /// A frame was built this tick.
+    drew: bool,
+    /// Something is drawn (not hidden).
+    shown: bool,
 }
 
 static UI: Mutex<Option<Ui>> = Mutex::new(None);
@@ -60,6 +67,9 @@ pub fn start(m: &Mod) {
                 browser: browser::State::load(&dir),
                 settings: settings::State::default(),
                 console: console::State::default(),
+                panels: [None, None],
+                drew: false,
+                shown: false,
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -102,7 +112,53 @@ pub fn typed(text: &str) {
 
 /// Draws nothing from the next frame on.
 pub fn hide() {
+    if let Some(u) = ui().as_mut() {
+        u.shown = false;
+    }
     sixm_egui::hide();
+}
+
+/// Shows a resource's panel with egui; false where egui is not drawing
+/// (the runner shows it then).
+pub fn show_panel(m: &Mod, surface: larp_mod_api::Surface, panel: &larp_mod_api::Panel) -> bool {
+    if !usable(m) {
+        return false;
+    }
+    if let Some(u) = ui().as_mut() {
+        u.panels[surface as usize] = Some(panel.clone());
+    }
+    true
+}
+
+pub fn hide_panel(surface: larp_mod_api::Surface) {
+    if let Some(u) = ui().as_mut() {
+        u.panels[surface as usize] = None;
+    }
+}
+
+/// After everything else in the tick: the resources' panels drawn when no
+/// screen was, or nothing drawn when there is nothing to draw.
+pub fn end_tick(m: &Mod) {
+    let (drew, panels, shown) = {
+        let mut held = ui();
+        let Some(u) = held.as_mut() else { return };
+        (
+            std::mem::take(&mut u.drew),
+            u.panels.iter().any(Option::is_some),
+            u.shown,
+        )
+    };
+    if drew {
+        return;
+    }
+    if panels && usable(m) {
+        frame(m, false, |_, _, _| {});
+        if let Some(u) = ui().as_mut() {
+            u.drew = false;
+        }
+    } else if shown {
+        hide();
+    }
 }
 
 /// A server joined: it goes first in the browser's history.
@@ -300,7 +356,7 @@ mod tests {
 /// What the player asked for comes back.
 pub fn browse(m: &Mod, view: &browser::View) -> Vec<browser::Action> {
     let mut actions = Vec::new();
-    frame(m, |ui, u, dir| {
+    frame(m, true, |ui, u, dir| {
         actions.clear();
         u.browser.show(ui, view, dir, &mut actions);
     });
@@ -315,7 +371,7 @@ pub fn settings(m: &Mod, view: &settings::View) -> Vec<settings::Action> {
         .unwrap_or(false)
         .then(|| settings::pressed_key(m))
         .flatten();
-    frame(m, |ui, u, dir| {
+    frame(m, true, |ui, u, dir| {
         actions.clear();
         u.settings
             .show(ui, view, &mut u.browser, dir, chosen, &mut actions);
@@ -330,7 +386,7 @@ pub fn settings(m: &Mod, view: &settings::View) -> Vec<settings::Action> {
 /// Builds the console for this frame; a line to run comes back.
 pub fn console(m: &Mod, view: &console::View) -> Vec<console::Action> {
     let mut actions = Vec::new();
-    frame(m, |ui, u, _| {
+    frame(m, true, |ui, u, _| {
         actions.clear();
         u.console.show(ui, view, &mut actions);
     });
@@ -359,13 +415,15 @@ fn with_settings<R>(f: impl FnOnce(&mut settings::State) -> R) -> Option<R> {
 /// handed to be drawn.
 /// `build` may run more than once in a frame (egui asks for another pass):
 /// it starts from nothing each time.
-fn frame(m: &Mod, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &std::path::Path)) {
+/// With `screen` (a menu or the console, which has the keys) the size keys
+/// work and egui's cursor is drawn; without, only the panels are.
+fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &std::path::Path)) {
     let mut held = ui();
     let Some(u) = held.as_mut() else { return };
     let status = sixm_egui::status();
     let Some(size) = status.size else { return };
     // Ctrl and + or - (or 0 for the default) change the size while it is shown.
-    if m.key_down(CONTROL) {
+    if screen && m.key_down(CONTROL) {
         let now = u.browser.size();
         let wanted = if m.key_pressed(0xBB) || m.key_pressed(0x6B) {
             store::step_size(now, true)
@@ -387,9 +445,21 @@ fn frame(m: &Mod, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &std::path::Path
     context.set_pixels_per_point(points);
     let dir = m.data_dir();
     let output = context.run_ui(raw, |ui| {
+        for (i, surface) in [larp_mod_api::Surface::Menu, larp_mod_api::Surface::Hud]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(panel) = &u.panels[i] {
+                panels::paint(ui, surface, panel);
+            }
+        }
         build(ui, u, &dir);
-        browser::cursor(ui);
+        if screen {
+            browser::cursor(ui);
+        }
     });
+    u.drew = true;
+    u.shown = true;
     let primitives = context.tessellate(output.shapes, output.pixels_per_point);
     sixm_egui::submit(sixm_egui::Frame {
         primitives,

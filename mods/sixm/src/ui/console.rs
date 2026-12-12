@@ -301,11 +301,19 @@ mod tests {
     #[test]
     fn every_command_in_the_help_can_be_suggested() {
         let all = crate::commands();
-        for name in ["menu", "connect", "servers", "join", "name", "ui", "voice", "tp", "bind", "console"] {
-            assert!(all.iter().any(|(n, _)| n == name), "{name} missing from {all:?}");
+        for name in [
+            "menu", "connect", "servers", "join", "name", "ui", "voice", "tp", "bind", "console",
+        ] {
+            assert!(
+                all.iter().any(|(n, _)| n == name),
+                "{name} missing from {all:?}"
+            );
         }
         assert!(all.iter().all(|(n, _)| !n.is_empty() && !n.contains(' ')));
-        assert_eq!(all.iter().find(|(n, _)| n == "ui").unwrap().1, "size [percent]");
+        assert_eq!(
+            all.iter().find(|(n, _)| n == "ui").unwrap().1,
+            "size [percent]"
+        );
     }
 
     #[test]

@@ -60,6 +60,16 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'_' | b'-'))
         && !s.windows(2).any(|w| w == b"  ")
         && !unset_name(name)
+        && !larp_net::names::offensive(name)
+}
+
+/// What to tell the player of a name that cannot be used.
+fn name_note(name: &str) -> &'static str {
+    if larp_net::names::offensive(name) {
+        "That name is not allowed. Choose another."
+    } else {
+        "Enter a valid name (not Player or Unnamed)."
+    }
 }
 
 fn name_refusal(reason: &str) -> Option<&'static str> {
@@ -478,7 +488,7 @@ fn submit_name(m: &Mod, input: &str) {
         return;
     };
     let note = if !valid_name(input) {
-        Some("Enter a valid name (not Player or Unnamed).")
+        Some(name_note(input))
     } else if let Err(e) = net::set_name(m, input) {
         m.log(&format!("menu: could not save character name: {e}"));
         Some("Could not save that name on this PC.")
@@ -667,7 +677,8 @@ pub fn tick(m: &Mod) {
     let chord = keys::pad_pressed(m,keys::Action::Menu);
     // The name asked for at first stays until one is saved.
     let naming = is_open() && with(|s| s.egui && s.setup.as_ref().is_some_and(|p| p.server.is_none())) && unset_name(&net::name(m));
-    if keys::pressed(m,keys::Action::Menu) && !console::is_open() && !naming && !choosing_keys() {
+    if keys::pressed(m,keys::Action::Menu) && !console::is_open() && !naming && !choosing_keys()
+        && (is_open() || !crate::resources::resource_typing()) {
         set_open_for_name(m, !is_open());
     }
     if !is_open() {
@@ -1066,7 +1077,7 @@ fn setup_tick(m: &Mod) {
                 .map(|e| (e.server.clone(), e.input.trim().to_owned()))
         }) {
             let note = if !valid_name(&input) {
-                Some("Enter a valid name (not Player or Unnamed).")
+                Some(name_note(&input))
             } else if let Err(e) = net::set_name(m, &input) {
                 m.log(&format!("menu: could not save character name: {e}"));
                 Some("Could not save that name on this PC.")
