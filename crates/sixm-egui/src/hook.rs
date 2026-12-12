@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows_core::{HRESULT, IUnknown, Interface};
 use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
@@ -62,6 +63,107 @@ impl Drop for Call {
 
 pub fn installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
+}
+
+/// The presents as the system's library has them, under every hook, and
+/// where in the vtable they are kept.
+static PRESENT_REAL: AtomicUsize = AtomicUsize::new(0);
+static PRESENT1_REAL: AtomicUsize = AtomicUsize::new(0);
+static PRESENT_SLOT: AtomicUsize = AtomicUsize::new(0);
+static PRESENT1_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+fn u16_at(b: &[u8], at: usize) -> Option<usize> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// The pointer a 64-bit library's file holds at `rva`, as an offset from
+/// where the library is loaded: what a vtable slot held before any hook.
+fn in_file(file: &[u8], rva: usize) -> Option<usize> {
+    let pe = u32_at(file, 0x3C)?;
+    if file.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let sections = u16_at(file, pe + 6)?;
+    let optional = pe + 24;
+    if u16_at(file, optional)? != 0x20B {
+        return None;
+    }
+    let base = u64_at(file, optional + 24)?;
+    let size = u32_at(file, optional + 56)? as u64;
+    let table = optional + u16_at(file, pe + 20)?;
+    for i in 0..sections {
+        let at = table + i * 40;
+        let (start, raw_size, raw) = (
+            u32_at(file, at + 12)?,
+            u32_at(file, at + 16)?,
+            u32_at(file, at + 20)?,
+        );
+        if rva >= start && rva + 8 <= start + raw_size {
+            let offset = u64_at(file, raw + (rva - start))?.checked_sub(base)?;
+            return (offset < size).then_some(offset as usize);
+        }
+    }
+    None
+}
+
+/// The method the library that owns the vtable slot `slot` put there,
+/// whatever hooks have been written over it since. Hooks that save "what
+/// was there" can come to call each other in a ring (ours over the host's,
+/// then the host's again over ours for the next swap chain); this is the
+/// way out of the ring.
+unsafe fn pristine(slot: *const usize) -> Option<usize> {
+    // SAFETY: plain queries about the module the slot is in.
+    unsafe {
+        let mut module = std::ptr::null_mut();
+        let flags =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if GetModuleHandleExW(flags, slot.cast(), &mut module) == 0 || module.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 1024];
+        let len = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
+        if len == 0 || len >= path.len() {
+            return None;
+        }
+        let file = std::fs::read(String::from_utf16(&path[..len]).ok()?).ok()?;
+        let offset = in_file(&file, (slot as usize).checked_sub(module as usize)?)?;
+        Some(module as usize + offset)
+    }
+}
+
+/// What a present of ours calls next. `original` is what the slot held
+/// when we were put in. The real method is called instead when we are
+/// being taken out, when this present is already inside another of ours,
+/// and when the slot now holds `original` itself: that hook was laid over
+/// us after we were laid over it, so it calls us and we must not call it.
+fn next(
+    original: &AtomicUsize,
+    real: &AtomicUsize,
+    slot: &AtomicUsize,
+    hook: usize,
+    outermost: bool,
+) -> usize {
+    let original = original.load(Ordering::Acquire);
+    let real = real.load(Ordering::Acquire);
+    let slot = slot.load(Ordering::Acquire);
+    if real == 0 || slot == 0 {
+        return original;
+    }
+    // SAFETY: a slot of a vtable in a library that stays loaded.
+    let now = unsafe { (slot as *const usize).read_volatile() };
+    if !outermost || OFF.load(Ordering::Acquire) || (now != hook && now == original) {
+        real
+    } else {
+        original
+    }
 }
 
 /// Puts `hook` in `object`'s vtable at `index`, keeping what was there.
@@ -142,6 +244,20 @@ pub fn install() -> Result<(), String> {
             let chain = factory
                 .CreateSwapChainForHwnd(&queue, HWND(window), &desc, None, None)
                 .map_err(|e| format!("egui: no swap chain of our own: {e}"))?;
+            let vtable = *(chain.as_raw() as *const *const usize);
+            for (index, real, slot) in [
+                (SLOT_PRESENT, &PRESENT_REAL, &PRESENT_SLOT),
+                (SLOT_PRESENT1, &PRESENT1_REAL, &PRESENT1_SLOT),
+            ] {
+                let at = vtable.add(index);
+                let Some(method) = pristine(at) else {
+                    return Err(
+                        "egui: the presents under the hooks already there were not found".into(),
+                    );
+                };
+                real.store(method, Ordering::Release);
+                slot.store(at as usize, Ordering::Release);
+            }
             let ok = patch(
                 queue.as_raw(),
                 SLOT_EXECUTE,
@@ -313,7 +429,13 @@ unsafe extern "system" fn present(chain: *mut c_void, interval: u32, flags: u32)
     // SAFETY: draws on the chain presenting, then the method as it was.
     unsafe {
         draw(chain, flags, outermost);
-        let original: Present = std::mem::transmute(PRESENT.load(Ordering::Acquire));
+        let original: Present = std::mem::transmute(next(
+            &PRESENT,
+            &PRESENT_REAL,
+            &PRESENT_SLOT,
+            present as *const () as usize,
+            outermost,
+        ));
         original(chain, interval, flags)
     }
 }
@@ -329,7 +451,51 @@ unsafe extern "system" fn present1(
     // SAFETY: as `present`.
     unsafe {
         draw(chain, flags, outermost);
-        let original: Present1 = std::mem::transmute(PRESENT1.load(Ordering::Acquire));
+        let original: Present1 = std::mem::transmute(next(
+            &PRESENT1,
+            &PRESENT1_REAL,
+            &PRESENT1_SLOT,
+            present1 as *const () as usize,
+            outermost,
+        ));
         original(chain, interval, flags, parameters)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_file;
+
+    /// A library file with one section at `rva` 0x1000, kept at 0x400 in the file.
+    fn library(base: u64, pointer: u64) -> Vec<u8> {
+        let mut file = vec![0u8; 0x600];
+        file[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        file[0x80..0x84].copy_from_slice(b"PE\0\0");
+        file[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        file[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        let optional = 0x98;
+        file[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        file[optional + 24..optional + 32].copy_from_slice(&base.to_le_bytes());
+        file[optional + 56..optional + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+        let section = optional + 240;
+        file[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        file[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        file[section + 20..section + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        file[0x410..0x418].copy_from_slice(&pointer.to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn a_slot_is_read_from_the_library_file_as_it_was_before_any_hook() {
+        let base = 0x1_8000_0000;
+        let file = library(base, base + 0x2040);
+        assert_eq!(in_file(&file, 0x1010), Some(0x2040));
+        // Outside every section, across a section's end, and a pointer that
+        // is not into the library.
+        assert_eq!(in_file(&file, 0x2000), None);
+        assert_eq!(in_file(&file, 0x11FC), None);
+        assert_eq!(in_file(&library(base, base + 0x9000), 0x1010), None);
+        assert_eq!(in_file(&library(base, 0x10), 0x1010), None);
+        assert_eq!(in_file(b"MZ", 0x1010), None);
     }
 }
