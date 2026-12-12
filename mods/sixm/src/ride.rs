@@ -366,10 +366,6 @@ pub(crate) enum RemoteMatch {
 }
 
 impl RemoteMatch {
-    pub(crate) fn is_active(self) -> bool {
-        !matches!(self, RemoteMatch::None)
-    }
-
     pub(crate) fn object_id(self) -> Option<u32> {
         match self {
             RemoteMatch::None => None,
@@ -383,12 +379,14 @@ impl RemoteMatch {
 /// Matches `local` against actively-driven remote copies by exact handle first,
 /// then by identical `model` within [`OVERLAP_RADIUS_M`] (2 m) ONLY when the
 /// vehicle is newly entered and has no local ownership or object binding of its own.
-/// Never matches a vehicle the local player already owns or is already driving.
+/// Never matches a vehicle the local player owns. A car the local player was
+/// taken to be driving still matches exactly (the real driver's state may come
+/// late), but never by overlap.
 pub(crate) fn match_active_remote(
     local: LocalVehicle,
     remotes: &[RemoteCandidate],
 ) -> RemoteMatch {
-    if local.owned || local.driving {
+    if local.owned {
         return RemoteMatch::None;
     }
     if let Some(exact) = remotes
@@ -401,6 +399,7 @@ pub(crate) fn match_active_remote(
         };
     }
     if local.bound
+        || local.driving
         || local.model == 0
         || !local.pos.x.is_finite()
         || !local.pos.y.is_finite()
@@ -478,26 +477,32 @@ impl LocalDriveTracker {
             driving: self.is_driving(car),
         };
         let matched = match_active_remote(local, remotes);
-        if sampled_seat == -1 && !matched.is_active() {
-            self.car = Some(car);
-        } else if self.car != Some(car) || sampled_seat != -1 {
-            self.car = None;
+        match matched {
+            // Someone else is the driver after all: an earlier sample never outranks them.
+            RemoteMatch::Exact { .. } => self.car = None,
+            RemoteMatch::None if sampled_seat == -1 => self.car = Some(car),
+            _ if self.car != Some(car) || sampled_seat != -1 => self.car = None,
+            _ => {}
         }
         matched
     }
 }
 
 /// Pure seat-protection helper: when the local player sits in an actively-driven
-/// remote copy (or an overlapping same-model vehicle within 2 m), never report
-/// driver seat `-1` and preserve the remote shared-object parent if known.
+/// remote copy, never report driver seat `-1` and preserve the remote
+/// shared-object parent if known. A same-model car merely within 2 m is a
+/// different car: it only holds off takeover and reports the sampled seat and
+/// parent unchanged, never a seat in or a parent of the other car.
 pub(crate) fn clamp_protected_seat(
     matched: RemoteMatch,
     sampled_seat: i8,
     seat_parent: u32,
     remembered_passenger_seat: Option<i8>,
 ) -> (i8, u32, bool) {
-    if !matched.is_active() {
-        return (sampled_seat, seat_parent, false);
+    match matched {
+        RemoteMatch::None => return (sampled_seat, seat_parent, false),
+        RemoteMatch::Overlapping { .. } => return (sampled_seat, seat_parent, true),
+        RemoteMatch::Exact { .. } => {}
     }
     let seat = if sampled_seat >= 0 {
         sampled_seat
@@ -787,7 +792,8 @@ fn local_vehicle_ownership(view: &View, car: Guid, seat_parent: u32) -> (bool, b
 
 /// Protects local state reporting when the local player is inside an actively-driven
 /// remote copy, or freshly enters an unbound vehicle overlapping one within 2 m.
-/// Never acts on a car the local player already owns, binds, or is driving.
+/// Never acts on a car the local player owns; one it was taken to be driving
+/// is still checked every sample, so the real driver's late state wins.
 pub(crate) fn protect_local_seat(
     m: &Mod,
     view: Option<&View>,
@@ -802,7 +808,7 @@ pub(crate) fn protect_local_seat(
         return (sampled_seat, seat_parent, false);
     };
     let (owned, bound) = local_vehicle_ownership(view, car, seat_parent);
-    if owned || (sampled_seat == -1 && ride_state().local_driver.is_driving(car)) {
+    if owned {
         let mut s = ride_state();
         if sampled_seat == -1 {
             s.local_driver.mark_driving(car);
@@ -844,6 +850,28 @@ fn warp_passenger(m: &Mod, me: Guid, car: Guid, seat: i32, driver: Option<Guid>)
 
 fn free_seat(m: &Mod, car: Guid) -> Option<i32> {
     (0..world::passenger_seats(m, car)).find(|&s| world::seat_occupant(m, car, s) == Some(None))
+}
+
+/// The seat a retried warp may use: `seat` while it is still confirmed empty,
+/// else another free passenger seat, else none (the retry is cancelled).
+fn retry_seat(m: &Mod, car: Guid, seat: i32) -> Option<i32> {
+    if seat >= 0 && world::seat_occupant(m, car, seat) == Some(None) {
+        Some(seat)
+    } else {
+        free_seat(m, car)
+    }
+}
+
+/// Finds a free passenger seat on `car` first and only then makes its driver
+/// liked and the exclusive driver, so a full car is left exactly as it was.
+fn claim_seat(m: &Mod, me: Guid, car: Guid) -> Option<(i32, Option<Guid>)> {
+    let seat = free_seat(m, car)?;
+    let driver = world::ped_in_seat(m, car, -1).filter(|&d| d != me);
+    if let Some(drv) = driver {
+        world::make_liked(m, drv);
+        world::set_exclusive_driver(m, car, drv);
+    }
+    Some((seat, driver))
 }
 
 /// Rescues `me` out of driver seat `-1` into a free passenger seat on `car`.
@@ -896,10 +924,11 @@ fn advance_pending_warp(m: &Mod) {
             ride_state().pending = (pw.retries_left > 0).then_some(pw);
         }
         WarpStep::RetryWarp(seat) => {
-            let target = if world::seat_occupant(m, pw.car, seat) == Some(None) {
-                seat
-            } else {
-                free_seat(m, pw.car).unwrap_or(seat)
+            // Someone took the seat (and every other one) since the last try:
+            // give up rather than end our tasks and warp at an occupied seat.
+            let Some(target) = retry_seat(m, pw.car, seat) else {
+                ride_state().pending = None;
+                return;
             };
             pw.seat = target;
             warp_passenger(m, me, pw.car, target, pw.driver);
@@ -941,7 +970,7 @@ fn guard_driver_seat(m: &Mod) {
         return;
     }
     let (owned, bound) = local_vehicle_ownership(&view, car, 0);
-    if owned || ride_state().local_driver.is_driving(car) {
+    if owned {
         ride_state().local_driver.mark_driving(car);
         return;
     }
@@ -1017,13 +1046,9 @@ pub fn get_in(m: &Mod) -> Result<String, String> {
         return Err("you are in a car already".into());
     }
     let (car, kind) = beside(m, me).ok_or("no other player's car beside you")?;
-    let driver = world::ped_in_seat(m, car, -1).filter(|&d| d != me);
-    if let Some(drv) = driver {
-        world::make_liked(m, drv);
-        world::set_exclusive_driver(m, car, drv);
-    }
-    let Some(seat) = free_seat(m, car) else {
-        if driver.is_some() {
+    let Some((seat, driver)) = claim_seat(m, me, car) else {
+        // A climb-in from an earlier press must not go on to the driver's door.
+        if world::ped_in_seat(m, car, -1).is_some_and(|d| d != me) {
             world::end_tasks(m, me);
         }
         return Err("no free seat".into());
@@ -1604,7 +1629,7 @@ mod tests {
         );
         assert!(!tracker.is_driving(dup_car));
         assert_eq!(rescue_target_for_match(m_overlap), None);
-        assert_eq!(clamp_protected_seat(m_overlap, -1, 0, None), (0, 77, true));
+        assert_eq!(clamp_protected_seat(m_overlap, -1, 0, None), (-1, 0, true));
 
         // 5. Freshly entering the EXACT remote copy rescues within that same entity only.
         let m_exact = tracker.evaluate(
@@ -1642,7 +1667,10 @@ mod tests {
         );
         assert_eq!(clamp_protected_seat(m_exact, -1, 0, None), (0, 42, true));
         assert_eq!(clamp_protected_seat(m_exact, -1, 0, Some(2)), (2, 42, true));
-        assert_eq!(clamp_protected_seat(m_overlap, -1, 99, None), (0, 99, true));
+        assert_eq!(
+            clamp_protected_seat(m_overlap, -1, 99, None),
+            (-1, 99, true)
+        );
         assert_eq!(clamp_protected_seat(m_exact, 1, 0, None), (1, 42, true));
     }
 
@@ -1653,6 +1681,8 @@ mod tests {
         occupants: HashMap<i32, Guid>,
         missing: HashSet<Guid>,
         clear_excl_supported: bool,
+        player: Option<Guid>,
+        in_vehicle: Option<Guid>,
         calls: Vec<(u64, Vec<u64>)>,
     }
     impl Default for MockHost {
@@ -1663,6 +1693,8 @@ mod tests {
                 occupants: HashMap::new(),
                 missing: HashSet::new(),
                 clear_excl_supported: true,
+                player: None,
+                in_vehicle: None,
                 calls: Vec::new(),
             }
         }
@@ -1721,6 +1753,30 @@ mod tests {
                     let seat = slice[4] as i32;
                     h.occupants.retain(|_, p| *p != ped);
                     h.occupants.insert(seat, ped);
+                    if h.player == Some(ped) {
+                        h.in_vehicle = Some(Guid {
+                            low: slice[2],
+                            high: slice[3],
+                        });
+                    }
+                }
+                n::PLAYER_PED_ID => {
+                    let Some(ped) = h.player else { return false };
+                    unsafe {
+                        out.write(ped.low);
+                        out.add(1).write(ped.high);
+                    }
+                }
+                n::IS_PED_IN_ANY_VEHICLE => unsafe {
+                    out.write(u64::from(h.in_vehicle.is_some()));
+                },
+                n::GET_VEHICLE_PED_IS_USING => {
+                    if let Some(car) = h.in_vehicle {
+                        unsafe {
+                            out.write(car.low);
+                            out.add(1).write(car.high);
+                        }
+                    }
                 }
                 n::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS => {
                     return h.clear_excl_supported;
@@ -1977,5 +2033,253 @@ mod tests {
         assert_eq!(clamp_protected_seat(matched, -1, 77, None), (-1, 77, false));
 
         reset(&m);
+    }
+
+    fn calls_of(hash: u64) -> usize {
+        MOCK.with_borrow(|h| h.calls.iter().filter(|(c, _)| *c == hash).count())
+    }
+
+    #[test]
+    fn retry_cancels_when_someone_takes_the_last_seat_first() {
+        let _guard = RIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Mod::new(&MOCK_API, "ride-retry-test").unwrap();
+        let me = Guid { low: 10, high: 1 };
+        let friend = Guid { low: 20, high: 1 };
+        let stranger = Guid { low: 30, high: 1 };
+        let car = Guid { low: 50, high: 2 };
+        let seat_taker = |s: i32| Guid {
+            low: 100 + s as u64,
+            high: 1,
+        };
+
+        // Four seats (driver + 0..3); seats 0 and 1 taken, seat 2 the warp's target.
+        MOCK.with_borrow_mut(|h| {
+            *h = MockHost::default();
+            h.passengers = Some(3);
+            h.player = Some(me);
+            h.occupants.insert(-1, friend);
+            h.occupants.insert(0, seat_taker(0));
+            h.occupants.insert(1, seat_taker(1));
+        });
+        reset(&m);
+        let pending = PendingWarp {
+            car,
+            seat: 2,
+            driver: Some(friend),
+            retries_left: WARP_RETRY_TICKS,
+        };
+
+        // Someone else takes seat 2, the last one, just before the retry.
+        ride_state().pending = Some(pending);
+        MOCK.with_borrow_mut(|h| {
+            h.occupants.insert(2, stranger);
+            h.calls.clear();
+        });
+        assert_eq!(retry_seat(&m, car, 2), None);
+        advance_pending_warp(&m);
+        assert_eq!(ride_state().pending, None);
+        assert_eq!(calls_of(n::CLEAR_PED_TASKS), 0);
+        assert_eq!(calls_of(n::SET_PED_INTO_VEHICLE), 0);
+        assert_eq!(calls_of(n::SET_VEHICLE_EXCLUSIVE_DRIVER), 0);
+        MOCK.with_borrow(|h| {
+            assert_eq!(h.occupants.get(&2), Some(&stranger));
+            assert_eq!(h.in_vehicle, None);
+        });
+
+        // With seat 2 taken but seat 1 freed, the retry moves to seat 1 instead.
+        ride_state().pending = Some(pending);
+        MOCK.with_borrow_mut(|h| {
+            h.occupants.remove(&1);
+            h.calls.clear();
+        });
+        assert_eq!(retry_seat(&m, car, 2), Some(1));
+        advance_pending_warp(&m);
+        assert_eq!(ride_state().pending, None);
+        assert_eq!(
+            ride_state().last_passenger.map(|(c, s, _)| (c, s)),
+            Some((car, 1))
+        );
+        MOCK.with_borrow(|h| {
+            assert_eq!(h.occupants.get(&1), Some(&me));
+            assert_eq!(h.occupants.get(&2), Some(&stranger));
+            assert!(
+                h.calls
+                    .iter()
+                    .all(|(c, a)| *c != n::SET_PED_INTO_VEHICLE || a[4] as i32 == 1)
+            );
+        });
+        reset(&m);
+    }
+
+    #[test]
+    fn nearby_same_model_car_never_reports_a_seat_or_parent_in_it() {
+        let remote_car = Guid { low: 100, high: 1 };
+        let near_car = Guid { low: 200, high: 1 };
+        let model = 0x65a4_6d35_b8a9_cfad;
+        let remotes = [RemoteCandidate {
+            car: remote_car,
+            model,
+            pos: Vector3::new(10.0, 20.0, 5.0),
+            object_id: Some(77),
+            driver_active: true,
+        }];
+
+        // Freshly in an unbound identical car 1.5 m from the friend's: an overlap.
+        let mut tracker = LocalDriveTracker::default();
+        let near = Vector3::new(11.5, 20.0, 5.0);
+        for (sampled, remembered) in [(-1, None), (-1, Some(2)), (1, None), (1, Some(3))] {
+            let matched = tracker.evaluate(near_car, model, near, sampled, false, false, &remotes);
+            assert!(matches!(matched, RemoteMatch::Overlapping { .. }));
+            assert_eq!(rescue_target_for_match(matched), None);
+            // Takeover is held off, but the sampled seat and parent go out unchanged:
+            // never seat 0 or the other car's object id 77.
+            let (seat, parent, hold) = clamp_protected_seat(matched, sampled, 0, remembered);
+            assert_eq!((seat, parent, hold), (sampled, 0, true));
+            assert_ne!(parent, 77);
+            let (seat, parent, _) = clamp_protected_seat(matched, sampled, 9, remembered);
+            assert_eq!((seat, parent), (sampled, 9));
+        }
+        assert!(!tracker.is_driving(near_car));
+    }
+
+    #[test]
+    fn exact_match_overrides_an_earlier_driving_sample() {
+        let car = Guid { low: 300, high: 1 };
+        let near_car = Guid { low: 301, high: 1 };
+        let model = 0x65a4_6d35_b8a9_cfad;
+        let at = Vector3::new(10.0, 20.0, 5.0);
+        let copy = |driver_active| RemoteCandidate {
+            car,
+            model,
+            pos: at,
+            object_id: Some(77),
+            driver_active,
+        };
+        let mut tracker = LocalDriveTracker::default();
+
+        // One sample in seat -1 before the real driver's state arrives: "driving".
+        assert_eq!(
+            tracker.evaluate(car, model, at, -1, false, true, &[copy(false)]),
+            RemoteMatch::None
+        );
+        assert!(tracker.is_driving(car));
+        assert_eq!(
+            match_active_remote(
+                LocalVehicle {
+                    car,
+                    model,
+                    pos: at,
+                    owned: false,
+                    bound: true,
+                    driving: true,
+                },
+                &[copy(true)]
+            ),
+            RemoteMatch::Exact {
+                car,
+                object_id: Some(77)
+            }
+        );
+
+        // The real driver's update arrives late: the exact match wins.
+        let matched = tracker.evaluate(car, model, at, -1, false, true, &[copy(true)]);
+        assert_eq!(
+            matched,
+            RemoteMatch::Exact {
+                car,
+                object_id: Some(77)
+            }
+        );
+        assert!(!tracker.is_driving(car));
+        assert_eq!(rescue_target_for_match(matched), Some(car));
+        assert_eq!(clamp_protected_seat(matched, -1, 0, None), (0, 77, true));
+        // And keeps winning on every later sample.
+        assert!(matches!(
+            tracker.evaluate(car, model, at, -1, false, true, &[copy(true)]),
+            RemoteMatch::Exact { .. }
+        ));
+        assert!(!tracker.is_driving(car));
+
+        // An earlier overlap decision does not outrank it either.
+        let overlap_remote = [RemoteCandidate {
+            car: near_car,
+            ..copy(true)
+        }];
+        assert!(matches!(
+            tracker.evaluate(car, model, at, -1, false, false, &overlap_remote),
+            RemoteMatch::Overlapping { .. }
+        ));
+        assert!(matches!(
+            tracker.evaluate(car, model, at, -1, false, false, &[copy(true)]),
+            RemoteMatch::Exact { .. }
+        ));
+
+        // A car really ours never matches, and a driven car never matches by overlap.
+        tracker.clear();
+        assert_eq!(
+            tracker.evaluate(car, model, at, -1, true, true, &[copy(true)]),
+            RemoteMatch::None
+        );
+        tracker.mark_driving(car);
+        assert_eq!(
+            tracker.evaluate(car, model, at, -1, false, false, &overlap_remote),
+            RemoteMatch::None
+        );
+        assert!(tracker.is_driving(car));
+    }
+
+    #[test]
+    fn full_car_leaves_its_driver_untouched() {
+        let _guard = RIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Mod::new(&MOCK_API, "ride-claim-test").unwrap();
+        let me = Guid { low: 10, high: 1 };
+        let friend = Guid { low: 20, high: 1 };
+        let car = Guid { low: 60, high: 2 };
+
+        // Driver + three passenger seats, all taken.
+        MOCK.with_borrow_mut(|h| {
+            *h = MockHost::default();
+            h.passengers = Some(3);
+            h.player = Some(me);
+            h.occupants.insert(-1, friend);
+            for s in 0..3 {
+                h.occupants.insert(
+                    s,
+                    Guid {
+                        low: 100 + s as u64,
+                        high: 1,
+                    },
+                );
+            }
+        });
+        assert_eq!(claim_seat(&m, me, car), None);
+        assert_eq!(calls_of(n::SET_VEHICLE_EXCLUSIVE_DRIVER), 0);
+        assert_eq!(calls_of(n::SET_PED_RELATIONSHIP_GROUP_HASH), 0);
+        assert_eq!(calls_of(n::SET_PED_CONFIG_FLAG), 0);
+
+        // A seat frees up: the seat is found first, then the driver is protected.
+        MOCK.with_borrow_mut(|h| {
+            h.occupants.remove(&1);
+            h.calls.clear();
+        });
+        assert_eq!(claim_seat(&m, me, car), Some((1, Some(friend))));
+        MOCK.with_borrow(|h| {
+            let found = h
+                .calls
+                .iter()
+                .position(|(c, a)| *c == n::GET_PED_IN_VEHICLE_SEAT && a[2] as i32 == 1)
+                .expect("seat 1 queried");
+            let liked = h
+                .calls
+                .iter()
+                .position(|(c, _)| *c == n::SET_PED_RELATIONSHIP_GROUP_HASH)
+                .expect("liked");
+            let excl = h
+                .calls
+                .iter()
+                .position(|(c, a)| *c == n::SET_VEHICLE_EXCLUSIVE_DRIVER && a[2] == friend.low)
+                .expect("exclusive driver");
+            assert!(found < liked && found < excl);
+        });
     }
 }
