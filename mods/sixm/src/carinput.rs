@@ -892,6 +892,18 @@ fn release_with(
 fn tick_retries_with(
     store: &Mutex<Option<Store>>,
     now: Instant,
+    attempt: impl FnMut(Guid, [f32; 4]) -> ReleaseOutcome,
+) {
+    tick_retries_checked(store, now, |_| true, attempt);
+}
+
+/// Retries queued releases. `park_ok` is asked again at every attempt: a queued
+/// "leave it parked" release goes out neutral once the local player may be driving
+/// (or that is unknown), so a takeover between attempts never gets a handbrake.
+fn tick_retries_checked(
+    store: &Mutex<Option<Store>>,
+    now: Instant,
+    mut park_ok: impl FnMut(Guid) -> bool,
     mut attempt: impl FnMut(Guid, [f32; 4]) -> ReleaseOutcome,
 ) {
     let due: Vec<(Guid, PendingRelease)> = {
@@ -917,7 +929,14 @@ fn tick_retries_with(
         }
         ready
     };
-    for (veh, pending) in due {
+    for (veh, mut pending) in due {
+        if pending.leave_parked && !park_ok(veh) {
+            pending.leave_parked = false;
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(p) = guard.as_mut().and_then(|s| s.pending_releases.get_mut(&veh)) {
+                p.leave_parked = false;
+            }
+        }
         let outcome = attempt(veh, neutral_vals(pending.leave_parked));
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(s) = guard.as_mut() else {
@@ -955,9 +974,15 @@ pub fn release(veh: Guid, leave_parked: bool, remove: bool) {
 }
 
 /// Retries queued neutral releases on the game thread up to
-/// [`CI_RELEASE_MAX_ATTEMPTS`] or [`CI_RELEASE_RETRY_WINDOW`].
-pub fn tick() {
-    tick_retries_with(&STORE, Instant::now(), try_release_live);
+/// [`CI_RELEASE_MAX_ATTEMPTS`] or [`CI_RELEASE_RETRY_WINDOW`]. Whether a release
+/// may still leave the car parked is checked again at each attempt.
+pub fn tick(m: &Mod) {
+    tick_retries_checked(
+        &STORE,
+        Instant::now(),
+        |veh| crate::drive::may_leave_parked(crate::drive::local_driver_now(m, veh)),
+        try_release_live,
+    );
 }
 
 #[cfg(test)]
@@ -1291,6 +1316,64 @@ mod tests {
         assert!(!step(None, &mut writes));
         assert_eq!(writes, writes_before);
         assert!(store.lock().unwrap().as_ref().unwrap().states.get(&veh).unwrap().fallback);
+    }
+
+    #[test]
+    fn a_local_takeover_between_attempts_gets_no_handbrake_from_the_retry() {
+        let veh = Guid { low: 43, high: 7 };
+        let t0 = Instant::now();
+        let store = Mutex::new(Some(Store {
+            states: HashMap::from([(
+                veh,
+                CarInputState { active: true, engine_primed: true, defs_probed: true, ..Default::default() },
+            )]),
+            pending_releases: HashMap::new(),
+        }));
+        let mut writes = Vec::new();
+        // A parked release (handbrake on) fails once and is queued.
+        assert!(!release_with(&store, veh, true, false, t0, |_, vals| {
+            writes.push(vals);
+            ReleaseOutcome::Retry
+        }));
+        assert_eq!(writes, vec![[0.0, 0.0, 0.0, 1.0]]);
+        // The local player takes the wheel before the retry: it goes out neutral,
+        // and stays neutral on later attempts even if the check could not be made.
+        let mut asked = 0;
+        tick_retries_checked(
+            &store,
+            t0 + Duration::from_millis(16),
+            |_| {
+                asked += 1;
+                false
+            },
+            |_, vals| {
+                writes.push(vals);
+                ReleaseOutcome::Retry
+            },
+        );
+        assert_eq!(asked, 1);
+        tick_retries_checked(&store, t0 + Duration::from_millis(32), |_| true, |_, vals| {
+            writes.push(vals);
+            ReleaseOutcome::Written
+        });
+        assert_eq!(writes[1..], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]);
+        assert!(store.lock().unwrap().as_ref().unwrap().pending_releases.is_empty());
+
+        // No takeover: the queued retry keeps the car parked.
+        let store = Mutex::new(Some(Store {
+            states: HashMap::from([(
+                veh,
+                CarInputState { active: true, engine_primed: true, defs_probed: true, ..Default::default() },
+            )]),
+            pending_releases: HashMap::new(),
+        }));
+        let mut last = None;
+        let _ = release_with(&store, veh, true, false, t0, |_, _| ReleaseOutcome::Retry);
+        tick_retries_checked(&store, t0 + Duration::from_millis(16), |_| true, |_, vals| {
+            last = Some(vals);
+            ReleaseOutcome::Written
+        });
+        assert_eq!(last, Some([0.0, 0.0, 0.0, 1.0]));
     }
 
     #[test]

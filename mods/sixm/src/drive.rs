@@ -200,6 +200,12 @@ pub fn forget_brake(car:Guid) {
 /// seat or the car's driver seat could not be read). `occupied` is the car
 /// we sit in (`Some(None)` on foot, `None` unread); `driver_is_me` reads the
 /// driver seat and is only asked when we sit in `veh`.
+/// Whether the local player drives `veh` right now; `None` when that cannot be read.
+pub fn local_driver_now(m: &Mod, veh: Guid) -> Option<bool> {
+    let me = larp_mod_api::game::player_ped(m)?;
+    crate::world::seat_occupant(m, veh, -1).map(|d| d == Some(me))
+}
+
 pub fn local_driver(occupied: Option<Option<Guid>>, veh: Guid, driver_is_me: impl FnOnce() -> Option<bool>) -> Option<bool> {
     match occupied? {
         Some(car) if car == veh => driver_is_me(),

@@ -232,7 +232,7 @@ fn main(m: Mod) {
             return;
         }
         puppets::collect_retired(&ticker);
-        carinput::tick();
+        carinput::tick(&ticker);
         drive::tick(&ticker);
         timed(&ticker, "spawns", || tick(&ticker));
         timed(&ticker, "net", || net::tick(&ticker));
@@ -285,7 +285,7 @@ fn main(m: Mod) {
         net::away(&unloader);
         net::disconnect_and_clear(&unloader);
         puppets::finish_unload(&unloader);
-        carinput::tick();
+        carinput::tick(&unloader);
         drive::tick(&unloader);
         // The DLL has no more ticks for retirement. As with remote replicas,
         // return ownership instead of immediately deleting locally spawned entities.
