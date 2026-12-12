@@ -136,9 +136,9 @@ The server list's abuse limits in `apps/sixm-list` (per-address rate limits,
 server caps, the trusted client address) are ported from GotTwoApples
 (https://github.com/TideOPL/GotTwoApples) by TideOPL (GPL-3.0-or-later); each
 such file names its source in its header.
-Parts of the server, server list, vehicle and player code are ported from
-GotTwoApples (https://github.com/TideOPL/GotTwoApples) by TideOPL and
-contributors (GPL-3.0-or-later); each such file names its source in its header.
+Remote player model swaps and paced clothing applies are ported from
+GotTwoApples (https://github.com/TideOPL/GotTwoApples) by TideOPL
+(GPL-3.0-or-later); each such file names its source in its header.
 
 ## Launcher development
 
