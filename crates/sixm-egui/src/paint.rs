@@ -61,6 +61,10 @@ struct Slot {
     indices: Option<(ID3D12Resource, u64)>,
     /// Buffers the frame's texture changes were sent from.
     sent: Vec<ID3D12Resource>,
+    /// Texture views given up in this frame: earlier frames still in flight
+    /// may read them, so they are free again only when this slot comes
+    /// round (its frame, and so every one before it, done).
+    freed: Vec<u32>,
     done: u64,
 }
 
@@ -81,7 +85,12 @@ struct Gpu {
     view_size: usize,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    /// The value the next frame will signal.
     next: u64,
+    /// The last value really signalled: what to wait for. A frame that
+    /// failed raised `next` but signalled nothing, and a wait for a value
+    /// never signalled would never return.
+    signalled: u64,
     slots: Vec<Slot>,
     textures: HashMap<TextureId, Texture>,
     free: Vec<u32>,
@@ -109,7 +118,7 @@ static PAINTER: Mutex<Option<Painter>> = Mutex::new(None);
 pub fn release() {
     let mut held = PAINTER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(gpu) = held.as_mut().and_then(|p| p.gpu.as_mut()) {
-        gpu.wait(gpu.next);
+        gpu.wait(gpu.signalled);
     }
     *held = None;
 }
@@ -454,6 +463,7 @@ impl Gpu {
                     vertices: None,
                     indices: None,
                     sent: Vec::new(),
+                    freed: Vec::new(),
                     done: 0,
                 });
             }
@@ -474,6 +484,7 @@ impl Gpu {
                 list,
                 fence,
                 next: 0,
+                signalled: 0,
                 slots,
                 textures: HashMap::new(),
                 free: (0..TEXTURES).rev().collect(),
@@ -503,17 +514,16 @@ impl Gpu {
             let [w, h] = image.size;
             let fresh = self.textures.get(&id).is_none_or(|t| t.size != image.size);
             if fresh {
-                let place = match self.textures.remove(&id) {
-                    Some(old) => {
-                        // Still in use by frames in flight: kept until this slot comes round again.
-                        self.slots[slot].sent.push(old.resource);
-                        old.place
-                    }
-                    None => match self.free.pop() {
-                        Some(place) => place,
-                        None => return Ok(()),
-                    },
+                // Always a view of its own: frames in flight may still read
+                // the old one, which is not written over.
+                let Some(place) = self.free.pop() else {
+                    return Ok(());
                 };
+                if let Some(old) = self.textures.remove(&id) {
+                    // Still in use by frames in flight: kept until this slot comes round again.
+                    self.slots[slot].sent.push(old.resource);
+                    self.slots[slot].freed.push(old.place);
+                }
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Width: w as u64,
@@ -612,6 +622,18 @@ impl Gpu {
     }
 }
 
+/// The command list being recorded, closed when dropped unless taken out.
+struct Recording(Option<ID3D12GraphicsCommandList>);
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some(list) = self.0.take() {
+            // SAFETY: our own list, open; nothing of it is sent.
+            let _ = unsafe { list.Close() };
+        }
+    }
+}
+
 /// `bytes` in a buffer of the slot's, grown when too small.
 unsafe fn fill(
     device: &ID3D12Device,
@@ -687,7 +709,7 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
             .is_none_or(|g| g.queue != queue.as_raw() as usize || g.format != format)
         {
             if let Some(old) = painter.gpu.take() {
-                old.wait(old.next);
+                old.wait(old.signalled);
             }
             painter.gpu = Some(Gpu::new(&queue, format)?);
             // A new device has none of the textures.
@@ -704,10 +726,15 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         let index = g.next as usize % SLOTS;
         g.wait(g.slots[index].done);
         g.slots[index].sent.clear();
+        let freed = std::mem::take(&mut g.slots[index].freed);
+        g.free.extend(freed);
         g.slots[index].allocator.Reset().map_err(text)?;
         g.list
             .Reset(&g.slots[index].allocator, None)
             .map_err(text)?;
+        // Closed again if this frame fails before it is sent, so the next
+        // frame's reset finds it closed.
+        let mut open = Recording(Some(g.list.clone()));
 
         for id in changed.drain() {
             match images.get(&id) {
@@ -715,7 +742,7 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
                 None => {
                     if let Some(old) = g.textures.remove(&id) {
                         g.slots[index].sent.push(old.resource);
-                        g.free.push(old.place);
+                        g.slots[index].freed.push(old.place);
                     }
                 }
             }
@@ -822,9 +849,11 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
             D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PRESENT,
         )]);
+        open.0 = None;
         g.list.Close().map_err(text)?;
         queue.ExecuteCommandLists(&[Some(g.list.cast::<ID3D12CommandList>().map_err(text)?)]);
         queue.Signal(&g.fence, g.next).map_err(text)?;
+        g.signalled = g.next;
         g.slots[index].done = g.next;
         crate::DRAWN.fetch_add(1, Ordering::Relaxed);
         Ok(())
