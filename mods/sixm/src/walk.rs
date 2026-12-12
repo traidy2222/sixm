@@ -1,11 +1,14 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/ped/loco.rs and mp/src/sync/players/track.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/ped/loco.rs and mp/src/sync/players/track.rs, by TideOPL, GPL-3.0-or-later.
 
 //! On-foot movement smoothing: cubic Hermite interpolation with a chord-velocity
 //! guard, analog gait (`CTravelSpeed::SpeedToMBR`), EMA heading smoothing,
 //! far-horizon waypoints, bounded sprint move-rate catch-up, animating-only
-//! soft position convergence, 3-step idle turns, and a friend-first order budget.
+//! soft position convergence, 3-step idle turns, and isolated per-frame
+//! player/traffic order pools. Teleporting remains exclusively on sixm's
+//! guarded snap path in `puppets.rs`.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use larp_mod_api::{Args, Guid, Mod, Vector3, natives as n};
@@ -16,11 +19,6 @@ use crate::world;
 /// Maximum segment gap (s) for cubic Hermite curving; wider gaps use linear interpolation.
 pub const CURVE_MAX_GAP_S: f32 = 1.0;
 
-/// Minimum on-foot teleport threshold in metres (`max(4.5 m, speed * 0.3 s)`).
-pub const ON_FOOT_SNAP_MIN_M: f32 = 4.5;
-/// Velocity lookahead multiplier (seconds) for on-foot teleport threshold.
-pub const ON_FOOT_SNAP_SPEED_S: f32 = 0.3;
-
 /// Standing arrival tolerance (m, flat).
 pub const ARRIVE_M: f32 = 0.45;
 /// Hysteresis speeds (m/s) for moving vs standing transitions.
@@ -28,9 +26,6 @@ pub const MOVING_ON_MPS: f32 = 0.35;
 pub const MOVING_OFF_MPS: f32 = 0.25;
 /// Verified minimum MoveBlendRatio for walking gait.
 pub const WALK_MIN_MBR: f32 = 0.101;
-/// Minimum error (m) and progress threshold (m) for stuck detection.
-pub const STUCK_MIN_M: f32 = 2.0;
-pub const STUCK_MOVE_M: f32 = 0.1;
 /// Standing distance above which copy runs back to stand spot.
 pub const RUN_TO_STAND_M: f32 = 3.0;
 /// Verified "no final heading" sentinel for `TASK_GO_STRAIGHT_TO_COORD`.
@@ -39,10 +34,15 @@ pub const GO_STRAIGHT_NO_HEADING: f32 = 40000.0;
 pub const CMD_ID_GO_STRAIGHT: u32 = 0x4E;
 /// Exponential smoothing factor for moving travel direction.
 pub const DIR_EMA_ALPHA: f32 = 0.4;
-/// Soft convergence bounds (m).
+/// Soft convergence bounds (m) and grounded vertical-speed ceiling (m/s).
 pub const CONVERGE_MIN_M: f32 = 0.05;
 pub const CONVERGE_MAX_STEP_M: f32 = 0.05;
 pub const CONVERGE_Z_DEADBAND_M: f32 = 0.25;
+/// Maximum vertical gap (m) soft convergence may trim; matches sixm's 0.75 m
+/// stacked-surface / ledge guard so convergence never lifts or drops across floors.
+pub const CONVERGE_Z_MAX_M: f32 = 0.75;
+/// Vertical speed ceiling (m/s) for soft convergence; matches `player_airborne`.
+pub const CONVERGE_MAX_VZ_MPS: f32 = 0.8;
 pub const CONVERGE_MIN_ORDER_AGE_FRAMES: u64 = 2;
 pub const CONVERGE_MIN_ACTUAL_SPEED_MPS: f32 = 0.25;
 pub const CONVERGE_MIN_MBR: f32 = 0.25;
@@ -73,22 +73,35 @@ pub const DEFAULT_FRIEND_ORDERS_PER_FRAME: u32 = 16;
 pub const DEFAULT_TRAFFIC_ORDERS_PER_FRAME: u32 = 6;
 
 /// Verified build RVAs and offsets (guarded by `crate::pool::title()`).
+/// Each function is called only while its first 16 bytes match this build
+/// (`crate::pool::matches_code`), as for every other raw title call.
 const RVA_PED_SPEED_TO_MBR_INNER: usize = 0x051F_7CD0;
+const SPEED_TO_MBR_BYTES: [u8; 16] =
+    [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x68];
 const RVA_GET_PED_CURRENT_MBR: usize = 0x04BE_9FE0;
+const GET_CURRENT_MBR_BYTES: [u8; 16] =
+    [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x72];
 const OFF_PED_ENTITY_ID: usize = 0x9C;
 const VTABLE_SET_POSITION: usize = 0x178;
+/// This build's `SetPosition` overrides: what slot 0x178 holds in every entity
+/// vtable whose slot 0xA8 is the skeleton accessor `pool.rs` verifies. A ped's
+/// slot must name one of them, with these entry bytes, or the trim is skipped.
+const SET_POSITION_TARGETS: [(usize, [u8; 16]); 3] = [
+    (0x01A5_7430, [0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x8A, 0x9C, 0x24, 0xD0, 0x00, 0x00]),
+    (0x052A_E150, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58]),
+    (0x052A_E040, [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x66, 0x83, 0xB9, 0xC0, 0x00, 0x00, 0x00, 0x0A, 0x48]),
+];
+
+/// `fn_addr` is one of this build's `SetPosition` overrides, with its code intact.
+fn is_set_position(base: usize, fn_addr: usize) -> bool {
+    let Some(rva) = fn_addr.checked_sub(base) else { return false };
+    SET_POSITION_TARGETS
+        .iter()
+        .any(|(at, bytes)| *at == rva && crate::pool::matches_code(*at, bytes))
+}
 
 #[repr(C, align(16))]
 struct Vec4A([f32; 4]);
-
-/// Speed-scaled on-foot correction threshold (m): `max(4.5 m, speed * 0.3 s)`.
-#[inline]
-pub fn correction_threshold_m(speed_mps: f32) -> f32 {
-    if !speed_mps.is_finite() || speed_mps <= 0.0 {
-        return ON_FOOT_SNAP_MIN_M;
-    }
-    (speed_mps * ON_FOOT_SNAP_SPEED_S).max(ON_FOOT_SNAP_MIN_M)
-}
 
 /// Tuning parameters for on-foot copy locomotion.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,7 +114,6 @@ pub struct LocoSettings {
     pub renew_deg: f32,
     pub min_frames: u32,
     pub turn_deg: f32,
-    pub stuck_frames: u32,
     pub walk_mps: f32,
     pub run_mps: f32,
     pub sprint_mps: f32,
@@ -122,7 +134,6 @@ impl LocoSettings {
         renew_deg: 20.0,
         min_frames: 8,
         turn_deg: 12.0,
-        stuck_frames: 30,
         walk_mps: 1.5,
         run_mps: 4.0,
         sprint_mps: 7.0,
@@ -151,7 +162,6 @@ impl LocoSettings {
             renew_deg: f(self.renew_deg, 2.0, 90.0, d.renew_deg),
             min_frames: self.min_frames.clamp(1, 60),
             turn_deg: f(self.turn_deg, 5.0, 45.0, d.turn_deg),
-            stuck_frames: self.stuck_frames.clamp(4, 240),
             walk_mps,
             run_mps,
             sprint_mps,
@@ -181,20 +191,23 @@ impl Default for LocoSettings {
 }
 
 // ---------------------------------------------------------------------------
-// Separate per-frame order budget: friends always served first, isolated from traffic
+// Separate per-frame order pools: players and ambient traffic cannot starve each other
 // ---------------------------------------------------------------------------
 
-/// Priority class of a ped copy requesting a movement task order.
+/// Pool class of a ped copy requesting a movement task order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PedOrderTier {
-    /// Remote player copies — dedicated budget, always served before traffic.
+    /// Remote player copies — dedicated per-frame order pool.
     Friend = 0,
-    /// Shared ambient traffic ped copies — independent budget that cannot starve friends.
+    /// Shared ambient traffic ped copies — independent pool that cannot consume player slots.
     Traffic = 1,
 }
 
-/// Per-frame movement task order budget with strictly separate pools for
-/// remote friends and ambient traffic peds.
+/// Per-frame movement task order budget with two independent pools for
+/// remote player copies (`friend_cap`) and ambient traffic peds (`traffic_cap`).
+/// Remote players are ticked in `puppets::tick` before ambient NPCs in
+/// `puppets::tick_npcs`; this budget keeps their per-frame caps separate so
+/// traffic bursts cannot starve remote players.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PedOrderBudget {
     frame: u64,
@@ -305,24 +318,6 @@ impl PedOrderBudget {
     pub const fn traffic_deferred(&self) -> u32 {
         self.traffic_deferred
     }
-}
-
-/// Returns indices into `items` stably partitioned so every [`PedOrderTier::Friend`]
-/// precedes every [`PedOrderTier::Traffic`].
-#[allow(dead_code)]
-pub fn prioritize_ped_indices<T>(items: &[T], tier_of: impl Fn(&T) -> PedOrderTier) -> Vec<usize> {
-    let mut order = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        if tier_of(item) == PedOrderTier::Friend {
-            order.push(idx);
-        }
-    }
-    for (idx, item) in items.iter().enumerate() {
-        if tier_of(item) == PedOrderTier::Traffic {
-            order.push(idx);
-        }
-    }
-    order
 }
 
 // ---------------------------------------------------------------------------
@@ -537,7 +532,7 @@ pub fn soft_converge(
     if !err.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let dz = if err[2].abs() >= CONVERGE_Z_DEADBAND_M {
+    let dz = if err[2].abs() >= CONVERGE_Z_DEADBAND_M && err[2].abs() <= CONVERGE_Z_MAX_M {
         err[2]
     } else {
         0.0
@@ -635,7 +630,6 @@ pub struct LocoInput {
     pub remote_mbr: Option<f32>,
     pub here: [f32; 3],
     pub here_heading_deg: f32,
-    pub snapped: bool,
     pub task_ended: bool,
     pub actual_speed_mps: Option<f32>,
     pub actual_mbr: Option<f32>,
@@ -652,19 +646,11 @@ impl Default for LocoInput {
             remote_mbr: None,
             here: [0.0; 3],
             here_heading_deg: 0.0,
-            snapped: false,
             task_ended: false,
             actual_speed_mps: None,
             actual_mbr: None,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapReason {
-    Jumped,
-    Far,
-    Stuck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -682,8 +668,6 @@ pub enum TurnOrder {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LocoPlan {
-    pub snap: Option<SnapReason>,
-    pub snap_threshold_m: f32,
     pub go: Option<GoOrder>,
     pub turn: Option<TurnOrder>,
     pub speed: Option<f32>,
@@ -714,8 +698,6 @@ pub struct Walker {
     last_task: Option<u64>,
     turn_since: Option<(u64, f32)>,
     turn_achieve: Option<(u64, f32)>,
-    stuck_ref: Option<[f32; 3]>,
-    stuck_frames: u32,
     task_ended_streak: u8,
 }
 
@@ -726,12 +708,10 @@ impl Walker {
         self.dir_ema = None;
         self.turn_since = None;
         self.turn_achieve = None;
-        self.stuck_ref = None;
-        self.stuck_frames = 0;
         self.task_ended_streak = 0;
     }
 
-    /// Full reset when handing control back from ragdoll / vehicle / air mode.
+    /// Full reset when handing control back from ragdoll / vehicle / air / guarded snap.
     pub fn reset_handback(&mut self) {
         self.forget();
         self.last_task = None;
@@ -771,31 +751,9 @@ impl Walker {
         dir
     }
 
-    fn stuck(&mut self, s: &LocoSettings, i: &LocoInput, err_m: f32, off_xy: f32) -> bool {
-        let wants = self.moving || off_xy > ARRIVE_M;
-        let settled = self
-            .order
-            .is_some_and(|o| i.frame.saturating_sub(o.frame) >= u64::from(s.stuck_frames));
-        let actively_moving = i
-            .actual_speed_mps
-            .is_some_and(|v| v.is_finite() && v >= 0.5);
-        if !wants || !settled || err_m < STUCK_MIN_M || actively_moving {
-            self.stuck_ref = None;
-            self.stuck_frames = 0;
-            return false;
-        }
-        match self.stuck_ref {
-            Some(r) if dist_3d(r, i.here) < STUCK_MOVE_M => self.stuck_frames += 1,
-            _ => {
-                self.stuck_ref = Some(i.here);
-                self.stuck_frames = 0;
-            }
-        }
-        self.stuck_frames >= s.stuck_frames
-    }
-
-    /// Computes this frame's movement plan using the speed-scaled correction
-    /// threshold `max(4.5 m, speed * 0.3 s)` and separate [`PedOrderBudget`].
+    /// Computes this frame's movement plan using isolated [`PedOrderBudget`] pools.
+    /// Never teleports on its own: hard position snaps stay on sixm's single guarded
+    /// `SNAP_ON_FOOT + speed` path in `puppets.rs`.
     pub fn plan(
         &mut self,
         s: &LocoSettings,
@@ -811,8 +769,10 @@ impl Walker {
         let err_m = (err[0] * err[0] + err[1] * err[1] + err[2] * err[2]).sqrt();
         let off_xy = err[0].hypot(err[1]);
         let v = speed_xy(i.vel);
-        let speed_3d = vec3_len(i.vel);
-        let snap_threshold_m = correction_threshold_m(speed_3d);
+        if !err_m.is_finite() || !v.is_finite() {
+            self.forget();
+            return LocoPlan::default();
+        }
         let dt_s = sanitize_dt(i.dt_s);
 
         let mbr_moving = i
@@ -826,7 +786,6 @@ impl Walker {
 
         let mut plan = LocoPlan {
             err_m,
-            snap_threshold_m,
             remote_mbr: i.remote_mbr,
             ..LocoPlan::default()
         };
@@ -842,59 +801,11 @@ impl Walker {
             self.task_ended_streak = 0;
         }
 
-        let snap = if i.snapped {
-            Some(SnapReason::Jumped)
-        } else if !err_m.is_finite() || err_m > snap_threshold_m {
-            Some(SnapReason::Far)
-        } else if self.stuck(s, i, err_m, off_xy) {
-            Some(SnapReason::Stuck)
-        } else {
-            None
-        };
-
-        if let Some(why) = snap {
-            self.forget();
-            self.last_task = None;
-            plan.snap = Some(why);
-            if self.moving && v > 1e-3 {
-                let raw_dir = [i.vel[0] / v, i.vel[1] / v];
-                self.dir_ema = Some(raw_dir);
-                let dir_deg = heading_of(raw_dir);
-                let lead = lead_point(s, i.pos, i.vel);
-                let horiz = horizon_m(s, v);
-                let target = [
-                    lead[0] + raw_dir[0] * horiz,
-                    lead[1] + raw_dir[1] * horiz,
-                    lead[2],
-                ];
-                plan.speed = Some(v);
-                if budget.take(i.frame, tier) {
-                    self.order = Some(ActiveOrder {
-                        frame: i.frame,
-                        origin: lead,
-                        target,
-                        dir: raw_dir,
-                        dir_deg,
-                        moving: true,
-                    });
-                    self.last_task = Some(i.frame);
-                    plan.go = Some(GoOrder {
-                        target,
-                        heading_deg: None,
-                    });
-                } else {
-                    plan.deferred = true;
-                }
-            } else {
-                plan.speed = Some(0.0);
-            }
-            return plan;
-        }
-
         let free = self
             .last_task
             .is_none_or(|f| i.frame.saturating_sub(f) >= u64::from(s.min_frames));
         let copy_animating = is_copy_animating(i.actual_speed_mps, i.actual_mbr);
+        let grounded_vz = i.vel[2].is_finite() && i.vel[2].abs() <= CONVERGE_MAX_VZ_MPS;
 
         if self.moving && v > 1e-3 {
             self.turn_since = None;
@@ -965,6 +876,7 @@ impl Walker {
                 .order
                 .is_some_and(|o| i.frame.saturating_sub(o.frame) >= CONVERGE_MIN_ORDER_AGE_FRAMES);
             if copy_animating
+                && grounded_vz
                 && settled_order
                 && plan.go.is_none()
                 && !plan.task_restarted
@@ -1030,7 +942,12 @@ impl Walker {
             let settled_order = self
                 .order
                 .is_some_and(|o| i.frame.saturating_sub(o.frame) >= CONVERGE_MIN_ORDER_AGE_FRAMES);
-            if copy_animating && settled_order && !plan.task_restarted && !i.task_ended {
+            if copy_animating
+                && grounded_vz
+                && settled_order
+                && !plan.task_restarted
+                && !i.task_ended
+            {
                 plan.converge = soft_converge(s, i.here, i.pos, dt_s);
             }
         }
@@ -1095,11 +1012,30 @@ impl Walker {
 // Per-puppet state and game-thread execution helpers
 // ---------------------------------------------------------------------------
 
-/// Shared per-frame order budget (friends first in `puppets::tick`, traffic in `tick_npcs`).
+/// Shared per-frame order pools (players in `puppets::tick`, ambient NPCs in `tick_npcs`).
 static ORDER_BUDGET: Mutex<PedOrderBudget> = Mutex::new(PedOrderBudget::new(
     DEFAULT_FRIEND_ORDERS_PER_FRAME,
     DEFAULT_TRAFFIC_ORDERS_PER_FRAME,
 ));
+
+/// One-shot probe flags so each raw engine helper logs its first live result once per run.
+static SPEED_TO_MBR_LOGGED: AtomicBool = AtomicBool::new(false);
+static CURRENT_MBR_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+static CURRENT_MBR_OK_LOGGED: AtomicBool = AtomicBool::new(false);
+static CURRENT_MBR_LIVE_LOGGED: AtomicBool = AtomicBool::new(false);
+static SET_POS_LIGHT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn log_probe_once(
+    m: &Mod,
+    seen: &AtomicBool,
+    event: impl FnOnce() -> String,
+    line: impl FnOnce() -> String,
+) {
+    if !seen.swap(true, Ordering::Relaxed) {
+        crate::stats::event(event());
+        m.log(&line());
+    }
+}
 
 /// Per-puppet on-foot walker state stored on `Puppet`.
 #[derive(Debug, Default)]
@@ -1133,13 +1069,10 @@ impl WalkState {
     }
 }
 
-pub(crate) struct SteerOutcome {
-    pub(crate) doing: &'static str,
-    pub(crate) snapped: bool,
-}
-
 /// Runs one on-foot steering tick through [`Walker`] and executes the resulting plan.
-/// Sixm's floor guards, jump hold, knockdown recovery and aiming paths run before this.
+/// Sixm's floor guards, guarded `SNAP_ON_FOOT + speed` snap, jump hold, knockdown
+/// recovery and aiming paths run before this; this function never snaps on its own
+/// except when `TASK_GO_STRAIGHT_TO_COORD` itself is refused for the run.
 pub(crate) fn steer(
     m: &Mod,
     state: &mut WalkState,
@@ -1147,7 +1080,7 @@ pub(crate) fn steer(
     at: Vector3,
     s: &PlayerState,
     player_replica: bool,
-) -> SteerOutcome {
+) -> &'static str {
     if state.last_ped != Some(ped) {
         state.walker.reset_handback();
         state.loco_boosted = false;
@@ -1167,6 +1100,32 @@ pub(crate) fn steer(
         && script_task_status(m, ped, CMD_ID_GO_STRAIGHT).is_some_and(|st| st >= 3);
     let actual_speed_mps = world::velocity_read(m, ped).map(|v| v.x.hypot(v.y));
     let actual_mbr = read_current_mbr(ped);
+    match actual_mbr {
+        Some(v) => {
+            log_probe_once(
+                m,
+                &CURRENT_MBR_OK_LOGGED,
+                || format!("ev=walk_probe fn=GetPedCurrentMbr ok=1 val={v:.3}"),
+                || format!("walk: GetPedCurrentMbr -> Some({v:.3})"),
+            );
+            if v > 0.05 {
+                log_probe_once(
+                    m,
+                    &CURRENT_MBR_LIVE_LOGGED,
+                    || format!("ev=walk_probe fn=GetPedCurrentMbr phase=moving ok=1 val={v:.3}"),
+                    || format!("walk: GetPedCurrentMbr (moving) -> Some({v:.3})"),
+                );
+            }
+        }
+        None => {
+            log_probe_once(
+                m,
+                &CURRENT_MBR_FAIL_LOGGED,
+                || "ev=walk_probe fn=GetPedCurrentMbr ok=0".to_owned(),
+                || "walk: GetPedCurrentMbr -> None".to_owned(),
+            );
+        }
+    }
 
     let input = LocoInput {
         frame,
@@ -1177,7 +1136,6 @@ pub(crate) fn steer(
         remote_mbr: None,
         here,
         here_heading_deg,
-        snapped: false,
         task_ended,
         actual_speed_mps,
         actual_mbr,
@@ -1194,33 +1152,13 @@ pub(crate) fn steer(
         state.walker.plan(&settings, &input, &mut budget, tier)
     };
 
-    if plan.snap.is_some() {
-        // Respect sixm's stacked-surface floor delay when the target is well above the copy.
-        if player_replica && (s.pos[2] - at.z) > 0.75 {
-            state.clear_boost(m, ped);
-            state.walker.forget();
-            return SteerOutcome {
-                doing: "waiting for player floor",
-                snapped: false,
-            };
-        }
-        state.clear_boost(m, ped);
-        world::set_coords(m, ped, Vector3::new(s.pos[0], s.pos[1], s.pos[2]));
-        world::set_heading(m, ped, s.heading);
-        let moving = plan.go.is_some() || speed_xy(s.velocity) >= MOVING_ON_MPS;
-        let vel = if moving {
-            Vector3::new(s.velocity[0], s.velocity[1], 0.0)
-        } else {
-            Vector3::new(0.0, 0.0, 0.0)
-        };
-        world::set_velocity(m, ped, vel);
-    }
-
     // 1. Go-straight order.
     if let Some(go) = plan.go {
         let initial_mbr = plan
             .speed
-            .map_or(1.0, |v| resolve_mbr(ped, &settings, v, plan.remote_mbr).0)
+            .map_or(1.0, |v| {
+                resolve_mbr(m, ped, &settings, v, plan.remote_mbr).0
+            })
             .clamp(1.0, 3.0);
         if !go_straight(m, ped, go.target, go.heading_deg, initial_mbr) {
             // Task native refused for this run: fall back to direct placement.
@@ -1228,15 +1166,12 @@ pub(crate) fn steer(
             state.clear_boost(m, ped);
             world::set_coords(m, ped, Vector3::new(s.pos[0], s.pos[1], s.pos[2]));
             world::set_heading(m, ped, s.heading);
-            return SteerOutcome {
-                doing: "placed (no go-to native)",
-                snapped: plan.snap.is_some(),
-            };
+            return "placed (no go-to native)";
         }
     }
 
     // 2. Clean stop halt without a new go-straight order.
-    if plan.go.is_none() && plan.snap.is_none() && plan.speed == Some(0.0) {
+    if plan.go.is_none() && plan.speed == Some(0.0) {
         world::end_tasks(m, ped);
     }
 
@@ -1259,7 +1194,7 @@ pub(crate) fn steer(
 
     // 4. Per-frame analog pace update via `SET_PED_DESIRED_MOVE_BLEND_RATIO`.
     if let Some(v) = plan.speed {
-        let (mbr, _) = resolve_mbr(ped, &settings, v, plan.remote_mbr);
+        let (mbr, _) = resolve_mbr(m, ped, &settings, v, plan.remote_mbr);
         let _ = set_desired_mbr(m, ped, mbr.clamp(0.0, 3.0));
     }
 
@@ -1276,12 +1211,27 @@ pub(crate) fn steer(
 
     // 6. Animating-only soft position convergence via light `CEntity::SetPosition(..., bWarp=0)`.
     if let Some(conv) = plan.converge {
-        let _ = set_position_light(ped, conv.pos);
+        let ok = set_position_light(ped, conv.pos);
+        log_probe_once(
+            m,
+            &SET_POS_LIGHT_LOGGED,
+            || {
+                format!(
+                    "ev=walk_probe fn=SetPositionLight ok={} step={:.4}",
+                    u8::from(ok),
+                    conv.step_m
+                )
+            },
+            || {
+                format!(
+                    "walk: SetPositionLight(bWarp=0) ok={ok} step={:.4}m",
+                    conv.step_m
+                )
+            },
+        );
     }
 
-    let doing = if plan.snap.is_some() {
-        "put in place"
-    } else if state.walker.is_moving_order() || speed_xy(s.velocity) >= MOVING_ON_MPS {
+    if state.walker.is_moving_order() || speed_xy(s.velocity) >= MOVING_ON_MPS {
         let spd = plan.speed.unwrap_or_else(|| speed_xy(s.velocity));
         if spd >= settings.sprint_mps * 0.8 {
             "sprinting"
@@ -1294,11 +1244,6 @@ pub(crate) fn steer(
         "closing in"
     } else {
         "standing"
-    };
-
-    SteerOutcome {
-        doing,
-        snapped: plan.snap.is_some(),
     }
 }
 
@@ -1379,6 +1324,7 @@ fn script_task_status(m: &Mod, ped: Guid, cmd_id: u32) -> Option<i32> {
 }
 
 fn resolve_mbr(
+    m: &Mod,
     ped: Guid,
     settings: &LocoSettings,
     speed_mps: f32,
@@ -1389,7 +1335,25 @@ fn resolve_mbr(
     } else {
         None
     };
-    pick_blend(settings, speed_mps, engine_mbr, remote_mbr)
+    let (mbr, from_game) = pick_blend(settings, speed_mps, engine_mbr, remote_mbr);
+    if settings.game_blend && speed_mps.is_finite() && speed_mps > 0.1 {
+        log_probe_once(
+            m,
+            &SPEED_TO_MBR_LOGGED,
+            || {
+                format!(
+                    "ev=walk_probe fn=SpeedToMBR speed={speed_mps:.3} raw={engine_mbr:?} mbr={mbr:.3} used_engine={}",
+                    u8::from(from_game)
+                )
+            },
+            || {
+                format!(
+                    "walk: SpeedToMBR(speed={speed_mps:.3}) -> {engine_mbr:?} (using mbr={mbr:.3}, engine={from_game})"
+                )
+            },
+        );
+    }
+    (mbr, from_game)
 }
 
 /// Calls `CTravelSpeed::SpeedToMBR(ent_id, speed_mps, null) -> f32` on the verified build.
@@ -1399,7 +1363,7 @@ fn speed_to_mbr(ped: Guid, speed_mps: f32) -> Option<f32> {
     }
     let base = crate::pool::title()?;
     let fn_addr = base.checked_add(RVA_PED_SPEED_TO_MBR_INNER)?;
-    if !crate::pool::readable(fn_addr, 8) {
+    if !crate::pool::matches_code(RVA_PED_SPEED_TO_MBR_INNER, &SPEED_TO_MBR_BYTES) {
         return None;
     }
     crate::pool::with_item(ped, |item| {
@@ -1407,8 +1371,9 @@ fn speed_to_mbr(ped: Guid, speed_mps: f32) -> Option<f32> {
         if !crate::pool::readable(id_addr, size_of::<u32>()) {
             return None;
         }
-        // SAFETY: `pool::title()` verified the build and `pool::with_item` holds the native lock
-        // while `item` is a live ped pool slot; `id_addr` and `fn_addr` are committed/readable.
+        // SAFETY: `pool::matches_code` verified the function's entry bytes in the build-checked
+        // title, `pool::with_item` holds the native lock while `item` is a live ped pool slot, and
+        // `id_addr` is readable.
         let ent_id = unsafe { *(id_addr as *const u32) };
         if ent_id == 0 {
             return None;
@@ -1424,13 +1389,14 @@ fn speed_to_mbr(ped: Guid, speed_mps: f32) -> Option<f32> {
 fn read_current_mbr(ped: Guid) -> Option<f32> {
     let base = crate::pool::title()?;
     let fn_addr = base.checked_add(RVA_GET_PED_CURRENT_MBR)?;
-    if !crate::pool::readable(fn_addr, 8) {
+    if !crate::pool::matches_code(RVA_GET_PED_CURRENT_MBR, &GET_CURRENT_MBR_BYTES) {
         return None;
     }
     crate::pool::with_item(ped, |item| {
         let mut mx = 0.0f32;
         let mut my = 0.0f32;
-        // SAFETY: `pool::title()` verified the build and `item` is a live `CPed*` under native lock.
+        // SAFETY: `pool::matches_code` verified the function's entry bytes in the build-checked
+        // title, and `item` is a live `CPed*` under the native lock.
         let f: extern "system" fn(usize, *mut f32, *mut f32) -> u8 =
             unsafe { core::mem::transmute(fn_addr) };
         if f(item, &mut mx, &mut my) != 0 && mx.is_finite() && my.is_finite() {
@@ -1447,12 +1413,16 @@ fn set_position_light(ped: Guid, pos: [f32; 3]) -> bool {
     if !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
         return false;
     }
+    let Some(base) = crate::pool::title() else {
+        return false;
+    };
     crate::pool::with_item(ped, |item| {
         if !crate::pool::readable(item, size_of::<usize>()) {
             return false;
         }
         // SAFETY: `pool::with_item` holds the native lock on a live `CPed*` of the verified build;
-        // every pointer dereference is checked with `pool::readable`.
+        // every pointer dereference is checked with `pool::readable`, and the slot's target is
+        // called only if it is one of this build's `SetPosition` overrides with intact code.
         let vtable = unsafe { *(item as *const usize) };
         let Some(slot_addr) = vtable.checked_add(VTABLE_SET_POSITION) else {
             return false;
@@ -1461,7 +1431,7 @@ fn set_position_light(ped: Guid, pos: [f32; 3]) -> bool {
             return false;
         }
         let fn_addr = unsafe { *(slot_addr as *const usize) };
-        if !crate::pool::readable(fn_addr, 8) {
+        if !is_set_position(base, fn_addr) {
             return false;
         }
         let world_pos = Vec4A([pos[0], pos[1], pos[2], 0.0]);
@@ -1749,16 +1719,200 @@ mod tests {
     }
 
     #[test]
-    fn walker_snap_does_not_lock_out_same_frame_moving_order() {
+    fn walker_defers_large_sprint_lag_and_ledge_drops_to_sixm_snap() {
         let s = LocoSettings::DEFAULT;
         let mut w = Walker::default();
         let mut budget = PedOrderBudget::default();
 
-        let plan = w.plan(
+        // Scenario 1: sprinting player (7 m/s) 5 m ahead — below sixm's SNAP_ON_FOOT + 7 = 13 m.
+        // Walker must catch up via GoOrder + sprint move-rate + soft convergence, never teleport.
+        let p0 = w.plan(
             &s,
             &LocoInput {
                 frame: 10,
-                pos: [0.0, 12.0, 0.0],
+                pos: [0.0, 5.0, 0.0],
+                vel: [0.0, 7.0, 0.0],
+                here: [0.0, 0.0, 0.0],
+                actual_speed_mps: Some(6.0),
+                actual_mbr: Some(2.9),
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Friend,
+        );
+        assert!(
+            p0.go.is_some(),
+            "5 m sprint lag should issue moving GoOrder"
+        );
+        assert!(p0.speed.is_some_and(|v| v > 7.0));
+        assert!(
+            p0.move_rate
+                .is_some_and(|r| r > 1.0 && r <= SPRINT_RATE_ENGINE_MAX)
+        );
+
+        // Once the order settles, animating copy applies bounded soft convergence.
+        let p1 = w.plan(
+            &s,
+            &LocoInput {
+                frame: 13,
+                pos: [0.0, 5.5, 0.0],
+                vel: [0.0, 7.0, 0.0],
+                here: [0.0, 0.5, 0.0],
+                actual_speed_mps: Some(6.2),
+                actual_mbr: Some(2.9),
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Friend,
+        );
+        let conv = p1
+            .converge
+            .expect("settled animating sprinter soft-converges");
+        assert!(conv.step_m <= CONVERGE_MAX_STEP_M + 1e-6);
+
+        // Scenario 2: player walks off a 5 m ledge — airborne vertical velocity suppresses
+        // soft convergence, and even when grounded a > 0.75 m Z drop is never trimmed in Z.
+        let mut w_fall = Walker::default();
+        let _ = w_fall.plan(
+            &s,
+            &LocoInput {
+                frame: 1,
+                pos: [0.5, 0.0, 0.0],
+                vel: [1.0, 0.0, -5.0],
+                here: [0.0, 0.0, 5.0],
+                actual_speed_mps: Some(1.0),
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Friend,
+        );
+        let falling = w_fall.plan(
+            &s,
+            &LocoInput {
+                frame: 5,
+                pos: [0.8, 0.0, 0.0],
+                vel: [1.0, 0.0, -5.0],
+                here: [0.1, 0.0, 5.0],
+                actual_speed_mps: Some(1.0),
+                actual_mbr: Some(1.0),
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Friend,
+        );
+        assert!(
+            falling.converge.is_none(),
+            "airborne ledge drop must not soft-converge"
+        );
+
+        // Even with vz == 0, soft_converge refuses to pull Z across a > 0.75 m ledge gap.
+        let grounded_drop = soft_converge(&s, [0.0, 0.0, 5.0], [0.5, 0.0, 0.0], DEFAULT_DT_S)
+            .expect("XY error still trims");
+        assert_eq!(
+            grounded_drop.pos[2], 5.0,
+            "Z must stay untouched across > 0.75 m drop"
+        );
+        assert!(
+            soft_converge(&s, [0.0, 0.0, 5.0], [0.0, 0.0, 0.0], DEFAULT_DT_S).is_none(),
+            "pure > 0.75 m vertical separation must not soft-converge"
+        );
+
+        // Non-finite coordinates safely return an empty plan.
+        let bad = w.plan(
+            &s,
+            &LocoInput {
+                frame: 20,
+                pos: [f32::NAN, 0.0, 0.0],
+                vel: [0.0, 5.0, 0.0],
+                here: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Friend,
+        );
+        assert_eq!(bad, LocoPlan::default());
+    }
+
+    #[test]
+    fn walker_does_not_stuck_snap_ambient_npc_on_stairs() {
+        let s = LocoSettings::DEFAULT;
+        let mut w = Walker::default();
+        let mut budget = PedOrderBudget::default();
+
+        // Scenario 3: ambient NPC stuck 3 m below a stair landing for 60 frames with zero progress.
+        let first = w.plan(
+            &s,
+            &LocoInput {
+                frame: 1,
+                pos: [0.5, 0.0, 3.0],
+                vel: [0.5, 0.0, 0.2],
+                here: [0.0, 0.0, 0.0],
+                actual_speed_mps: Some(0.0),
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Traffic,
+        );
+        assert!(first.go.is_some());
+
+        for frame in 2..=65 {
+            let p = w.plan(
+                &s,
+                &LocoInput {
+                    frame,
+                    pos: [0.5, 0.0, 3.0],
+                    vel: [0.5, 0.0, 0.2],
+                    here: [0.0, 0.0, 0.0],
+                    actual_speed_mps: Some(0.0),
+                    actual_mbr: Some(0.0),
+                    ..Default::default()
+                },
+                &mut budget,
+                PedOrderTier::Traffic,
+            );
+            assert!(p.converge.is_none());
+            assert!(
+                p.go.is_none(),
+                "frame {frame} should keep normal steering without stuck churn"
+            );
+        }
+
+        // Even if the NPC is walking in place against the stairs (actual_mbr > 0), Z is never lifted across 3 m.
+        let against_wall = w.plan(
+            &s,
+            &LocoInput {
+                frame: 66,
+                pos: [0.5, 0.0, 3.0],
+                vel: [0.5, 0.0, 0.2],
+                here: [0.0, 0.0, 0.0],
+                actual_speed_mps: Some(0.0),
+                actual_mbr: Some(1.0),
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Traffic,
+        );
+        let conv = against_wall
+            .converge
+            .expect("animating copy still trims its flat error");
+        assert_eq!(
+            conv.pos[2], 0.0,
+            "soft_converge must never lift an NPC across a 3 m stair gap"
+        );
+        assert!(conv.step_m <= CONVERGE_MAX_STEP_M + 1e-6);
+    }
+
+    #[test]
+    fn walker_reset_handback_resumes_moving_immediately_after_external_snap() {
+        let s = LocoSettings::DEFAULT;
+        let mut w = Walker::default();
+        let mut budget = PedOrderBudget::default();
+
+        let p0 = w.plan(
+            &s,
+            &LocoInput {
+                frame: 10,
+                pos: [0.0, 1.0, 0.0],
                 vel: [0.0, 6.0, 0.0],
                 here: [0.0, 0.0, 0.0],
                 ..Default::default()
@@ -1766,10 +1920,26 @@ mod tests {
             &mut budget,
             PedOrderTier::Friend,
         );
-        assert_eq!(plan.snap, Some(SnapReason::Far));
+        assert!(p0.go.is_some());
+
+        // Sixm's guarded snap calls WalkState::reset -> Walker::reset_handback().
+        // The very next frame (within min_frames) must issue a fresh moving order immediately.
+        w.reset_handback();
+        let p1 = w.plan(
+            &s,
+            &LocoInput {
+                frame: 11,
+                pos: [0.0, 20.0, 0.0],
+                vel: [0.0, 6.0, 0.0],
+                here: [0.0, 19.8, 0.0],
+                ..Default::default()
+            },
+            &mut budget,
+            PedOrderTier::Friend,
+        );
         assert!(
-            plan.go.is_some(),
-            "moving snap should issue Go on the same frame"
+            p1.go.is_some(),
+            "reset_handback must clear task cooldown so walking resumes on the next tick"
         );
     }
 
@@ -1795,15 +1965,44 @@ mod tests {
         assert_eq!(budget.traffic_used(), 0);
         assert!(budget.take_friend(11));
         assert!(budget.take_traffic(11));
+    }
 
-        // Stable prioritization places every friend before every traffic entry.
-        let tiers = [
-            PedOrderTier::Traffic,
-            PedOrderTier::Friend,
-            PedOrderTier::Traffic,
-            PedOrderTier::Friend,
-        ];
-        assert_eq!(prioritize_ped_indices(&tiers, |&t| t), vec![1, 3, 0, 2]);
+    #[test]
+    fn walker_order_budget_isolates_player_and_traffic_pools() {
+        let s = LocoSettings::DEFAULT;
+        let mut budget = PedOrderBudget::new(2, 1);
+        let moving_at = |frame| LocoInput {
+            frame,
+            pos: [0.0, 1.0, 0.0],
+            vel: [0.0, 4.0, 0.0],
+            here: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+
+        // Traffic pool saturates at 1 order on frame 10 and defers further traffic copies.
+        let mut t1 = Walker::default();
+        let mut t2 = Walker::default();
+        let pt1 = t1.plan(&s, &moving_at(10), &mut budget, PedOrderTier::Traffic);
+        let pt2 = t2.plan(&s, &moving_at(10), &mut budget, PedOrderTier::Traffic);
+        assert!(pt1.go.is_some() && !pt1.deferred);
+        assert!(pt2.go.is_none() && pt2.deferred);
+
+        // On the same frame, player copies still get their full independent pool (cap = 2).
+        let mut f1 = Walker::default();
+        let mut f2 = Walker::default();
+        let mut f3 = Walker::default();
+        let pf1 = f1.plan(&s, &moving_at(10), &mut budget, PedOrderTier::Friend);
+        let pf2 = f2.plan(&s, &moving_at(10), &mut budget, PedOrderTier::Friend);
+        let pf3 = f3.plan(&s, &moving_at(10), &mut budget, PedOrderTier::Friend);
+        assert!(pf1.go.is_some() && !pf1.deferred);
+        assert!(pf2.go.is_some() && !pf2.deferred);
+        assert!(pf3.go.is_none() && pf3.deferred);
+
+        // On frame 11 both pools reset, so previously deferred copies receive orders.
+        let pt2_next = t2.plan(&s, &moving_at(11), &mut budget, PedOrderTier::Traffic);
+        let pf3_next = f3.plan(&s, &moving_at(11), &mut budget, PedOrderTier::Friend);
+        assert!(pt2_next.go.is_some() && !pt2_next.deferred);
+        assert!(pf3_next.go.is_some() && !pf3_next.deferred);
     }
 
     #[test]

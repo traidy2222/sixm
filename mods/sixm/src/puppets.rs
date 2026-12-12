@@ -2811,11 +2811,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         world::end_tasks(m, ped);
         p.walk.reset(m, Some(ped));
     }
-    let outcome = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica);
-    if outcome.snapped {
-        p.snaps += 1;
-    }
-    p.doing = outcome.doing;
+    p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica);
 }
 
 #[path = "puppet_facing.rs"]
