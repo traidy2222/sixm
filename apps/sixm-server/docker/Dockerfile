@@ -1,4 +1,4 @@
-# Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/Dockerfile, by TideOPL and contributors, GPL-3.0-or-later.
+# Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/Dockerfile, by TideOPL, GPL-3.0-or-later.
 # sixm-server for Linux, in a container. Build from the repository's root:
 #   docker build -f apps/sixm-server/docker/Dockerfile -t sixm-server .
 # or use compose.yml beside this file. HOSTING.md, "Docker", has the rest.
@@ -24,5 +24,8 @@ USER sixm
 WORKDIR /data
 VOLUME /data
 EXPOSE 30120/udp
+# SIGINT is the server's clean stop: it tells the list it is gone. Any
+# `docker stop` or `docker restart` sends it, not only compose.
+STOPSIGNAL SIGINT
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
 CMD ["--config=server.toml"]
