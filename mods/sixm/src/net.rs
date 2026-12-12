@@ -243,6 +243,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 fn clear_replicas(m: &Mod) {
     puppets::purge_streamed(m);
     objects::clear(m);
+    crate::vehicle_looks::reset_session();
     crate::damage::clear();
     npcs::release_population(m);
     npcs::clear();
@@ -530,6 +531,7 @@ pub fn tick(m: &Mod) {
                 puppets::ped_admission::reset();
                 combat::reset();
                 crate::outfit::reset();
+                crate::vehicle_looks::reset_session();
                 crate::scene::reset();
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
@@ -593,7 +595,11 @@ pub fn tick(m: &Mod) {
                     m.notify(&format!("sixm: {e}"), 3000);
                     console::line(m, &format!("{e}"), larp_mod_api::Tone::Good);
                 }
-                Event::Joined(_) | Event::Left(_) => console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim),
+                Event::Joined(_) => {
+                    crate::vehicle_looks::note_newcomer_joined();
+                    console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim);
+                }
+                Event::Left(_) => console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim),
                 Event::Disconnected(why) => {
                     crate::menu::join_dropped(why);
                     console::line(m, &format!("{e}"), larp_mod_api::Tone::Warn);

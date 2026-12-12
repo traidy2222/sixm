@@ -101,6 +101,8 @@ pub struct View {
     pub status: String,
     pub street_session: Option<u64>,
     pub street_denied: Option<u32>,
+    /// True when the server advertised full [`crate::VehicleLooks`] support in Welcome.
+    pub vehicle_looks: bool,
     pub id: Option<u32>,
     /// Everyone else, by id.
     pub players: BTreeMap<u32, PlayerInfo>,
@@ -484,6 +486,15 @@ impl Client {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::VehiclePaint { object, epoch, model, paint }));
     }
 
+    /// Sends a versioned full [`crate::VehicleLooks`] baseline or revision for `object`.
+    /// Silently ignored when connected to an older server that did not advertise support.
+    pub fn vehicle_looks(&self, object: u32, looks: crate::VehicleLooks) {
+        if !lock(&self.view).vehicle_looks {
+            return;
+        }
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::VehicleLooks { object, looks }));
+    }
+
     pub fn take(&self, object: u32) {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Take { object }));
     }
@@ -655,10 +666,11 @@ async fn run(
     let nonce = tls::unhex(&nonce).ok_or_else(|| Error::Protocol("challenge not hex".into()))?;
     write_msg(&mut send, &ClientMsg::Proof { signature: identity.sign_hex(&nonce) }).await?;
     let (id, players) = match read_msg::<ServerMsg>(&mut recv).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources,street_session }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks }) => {
             let mut v = lock(&view);
             v.record_world(world, Instant::now());
-            v.street_session=street_session.filter(|_|street);
+            v.street_session = street_session.filter(|_| street);
+            v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
             v.object_poses.clear();
             drop(v);
@@ -926,7 +938,7 @@ mod order_tests {
         assert!(v.states.is_empty() && v.poses.is_empty());
 
         let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, looks: None };
         v.objects.insert(id, object);
         v.heard_motion(id, high, true);
         assert_eq!(v.object_history[&id].len(), 1);
