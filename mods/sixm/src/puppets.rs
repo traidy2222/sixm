@@ -1094,7 +1094,7 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool) {
 /// later, a few at a time. Deleted at once among a burst of others the game's
 /// worker threads read a freed car and faulted (2026-12-09, in a city drive).
 pub(crate) fn retire_car(m: &Mod, car: Guid) {
-    crate::drive::release(car, false);
+    crate::drive::release(m, car, false);
     if retired(car) || !world::exists(m, car) { return; }
     let hidden = if car_is_clear(m, car) {
         hide_car(m, car);
@@ -3268,7 +3268,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     let occupied = occupied_by_us(m);
     let local_rider = occupied == Some(Some(veh));
     if local_rider && game::player_ped(m).is_some_and(|me| world::seat_occupant(m, veh, -1) == Some(Some(me))) {
-        crate::drive::release(veh, false);
+        crate::drive::release(m, veh, false);
         p.ambient_burst = None;
         p.doing = "holding for local driver authority";
         return;
@@ -3276,7 +3276,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     let protect = local_rider || occupied.is_none();
     crate::damage::follow(m, veh, s);
     if crate::damage::wrecked(s) {
-        crate::drive::release(veh, true);
+        crate::drive::release(m, veh, true);
         if p.engine != Some(false) { world::set_engine(m, veh, false); p.engine = Some(false); }
         p.ambient_burst = None;
         p.doing = "replica wreck (no blast)";
@@ -3535,7 +3535,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
         if p.yields == 0 { m.log(&format!("puppet: vehicle {why}")); }
         p.yields += 1;
         p.ambient_burst = None;
-        crate::drive::release(veh, true);
+        crate::drive::release(m, veh, true);
         world::set_velocity(m, veh, Vector3::new(0.0, 0.0, 0.0));
         p.doing = why;
         return;

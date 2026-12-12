@@ -34,6 +34,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use larp_mod_api::{Args, Guid, Mod, natives as n};
 use larp_net::DriverInputs;
@@ -155,8 +156,16 @@ pub const ROAD_CI_KEYS: [u32; 4] = [
 
 /// Read-back tolerance for `carinput` write confirmation (`carinput/NOTES.md` §11.3).
 pub const CI_READBACK_TOLERANCE: f32 = 0.01;
-/// Consecutive checked frames with `won == 0` before running `veh_set_ci_enabled_h`.
+/// Consecutive real misses before running `veh_set_ci_enabled_h`.
 pub const CI_ENABLE_FALLBACK_FRAMES: u32 = 60;
+/// Consecutive real misses after enabling before falling back to legacy controls.
+pub const CI_RECOVERY_FAIL_FRAMES: u32 = 15;
+/// Consecutive unavailable readbacks (`veh_ci_fetch` returning `None`) before falling back.
+pub const CI_MAX_UNAVAILABLE_READS: u32 = 60;
+/// Maximum total neutral-release attempts (initial attempt + queued game-thread retries).
+pub const CI_RELEASE_MAX_ATTEMPTS: u32 = 30;
+/// Maximum wall-clock window for queued neutral-release retries.
+pub const CI_RELEASE_RETRY_WINDOW: Duration = Duration::from_secs(2);
 
 /// Encodes a 32-bit JOAAT key into the 64-bit `hash << 32` format expected by
 /// `veh_ci_store`, `veh_ci_fetch`, and `veh_ci_def_of`.
@@ -248,47 +257,86 @@ pub struct CarInputState {
     pub engine_primed: bool,
     pub defs_probed: bool,
     pub enable_tried: bool,
+    pub fallback: bool,
     pub ranges: [Option<(f32, f32)>; 4],
     pub last_written: Option<[f32; 4]>,
     pub checked_frames: u32,
     pub won_frames: u32,
+    pub consecutive_misses: u32,
+    pub unavailable_reads: u32,
+}
+
+#[inline]
+fn is_neutral(vals: [f32; 4]) -> bool {
+    vals.iter().all(|v| v.abs() <= CI_READBACK_TOLERANCE)
 }
 
 impl CarInputState {
     /// Checks last frame's write against `got` readback (each key clamped to its
-    /// `KeyDef` range) and updates `checked_frames` / `won_frames`.
+    /// `KeyDef` range) and updates consecutive real-miss and unavailable-read
+    /// counters.
+    ///
+    /// Frames where both the clamped write and the readback are neutral are
+    /// ignored so idle `0` readbacks cannot mask a broken writer or switch off
+    /// the 60-frame enable recovery.
     pub fn record_readback(&mut self, got: Option<[f32; 4]>) {
-        let (Some(got), Some(want)) = (got, self.last_written) else {
+        let Some(want) = self.last_written else {
             return;
         };
+        let Some(got) = got else {
+            self.unavailable_reads = self.unavailable_reads.saturating_add(1);
+            return;
+        };
+        self.unavailable_reads = 0;
+
+        let mut expected = [0.0f32; 4];
+        for i in 0..4 {
+            expected[i] = self.ranges[i].map_or(want[i], |(lo, hi)| {
+                if lo <= hi { want[i].clamp(lo, hi) } else { want[i] }
+            });
+        }
+
+        if is_neutral(expected) && is_neutral(got) {
+            return;
+        }
+
         self.checked_frames = self.checked_frames.saturating_add(1);
-        let matched = want
+        let matched = expected
             .iter()
             .zip(got.iter())
-            .zip(self.ranges.iter())
-            .all(|((&w, &g), r)| {
-                let expected = r.map_or(w, |(lo, hi)| if lo <= hi { w.clamp(lo, hi) } else { w });
-                (expected - g).abs() <= CI_READBACK_TOLERANCE
-            });
+            .all(|(&e, &g)| (e - g).abs() <= CI_READBACK_TOLERANCE);
         if matched {
             self.won_frames = self.won_frames.saturating_add(1);
+            self.consecutive_misses = 0;
+        } else {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
         }
     }
 }
 
 /// Pure gate deciding whether the 60-frame readback / `veh_set_ci_enabled_h`
-/// fallback may run. **Never** returns `true` for aircraft, boats, or `Other`.
+/// recovery may run. **Never** returns `true` for aircraft, boats, or `Other`.
 #[inline]
 pub const fn should_run_ci_readback_enable(
     live_class: VehicleClass,
-    checked_frames: u32,
-    won_frames: u32,
+    consecutive_misses: u32,
     enable_tried: bool,
 ) -> bool {
     live_class.is_road_or_bike()
         && !enable_tried
-        && checked_frames >= CI_ENABLE_FALLBACK_FRAMES
-        && won_frames == 0
+        && consecutive_misses >= CI_ENABLE_FALLBACK_FRAMES
+}
+
+/// Pure gate deciding whether `carinput` recovery has failed and `apply` must
+/// return `false` so `drive::apply_controls` falls back to legacy controls.
+#[inline]
+pub const fn should_fallback_to_legacy(
+    consecutive_misses: u32,
+    unavailable_reads: u32,
+    enable_tried: bool,
+) -> bool {
+    unavailable_reads >= CI_MAX_UNAVAILABLE_READS
+        || (enable_tried && consecutive_misses >= CI_RECOVERY_FAIL_FRAMES)
 }
 
 fn sanitize(v: f32, lo: f32, hi: f32) -> f32 {
@@ -325,24 +373,21 @@ pub fn available() -> bool {
     })
 }
 
-static STATES: Mutex<Option<HashMap<Guid, CarInputState>>> = Mutex::new(None);
-
-fn state_of(veh: Guid) -> CarInputState {
-    STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(|m| m.get(&veh).copied())
-        .unwrap_or_default()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingRelease {
+    leave_parked: bool,
+    remove: bool,
+    attempts: u32,
+    started_at: Instant,
 }
 
-fn put_state(veh: Guid, st: CarInputState) {
-    STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert_with(HashMap::new)
-        .insert(veh, st);
+#[derive(Default)]
+struct Store {
+    states: HashMap<Guid, CarInputState>,
+    pending_releases: HashMap<Guid, PendingRelease>,
 }
+
+static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
 enum CompLookup {
     /// Live Road/Bike vehicle with a readable control-input component.
@@ -518,87 +563,180 @@ pub fn read_inputs(veh: Guid) -> Option<DriverInputs> {
     .flatten()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyOutcome {
+    /// `write_four` succeeded; persist state and cancel any pending release retry.
+    Applied,
+    /// Recovery/readback failed; persist `fallback = true` and fall back to legacy controls.
+    Fallback,
+    /// Entity is confirmed gone or non-Road/Bike; purge state and any pending release.
+    Gone,
+    /// Transient lookup or lock failure; leave state and any pending release intact.
+    Unavailable,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_step(
+    st: &mut CarInputState,
+    lookup: CompLookup,
+    vals: [f32; 4],
+    mut probe_def: impl FnMut(usize, u32) -> (Option<(f32, f32)>, Option<u8>),
+    mut read_back: impl FnMut(usize) -> Option<[f32; 4]>,
+    mut enable_keys: impl FnMut(&[u32]),
+    mut write_vals: impl FnMut(u32, [f32; 4]),
+) -> ApplyOutcome {
+    let CompLookup::Ready(class, entity_id, comp) = lookup else {
+        return match lookup {
+            CompLookup::Gone => ApplyOutcome::Gone,
+            CompLookup::Unavailable => ApplyOutcome::Unavailable,
+            CompLookup::Ready(..) => unreachable!(),
+        };
+    };
+    if !st.defs_probed {
+        st.defs_probed = true;
+        let mut disabled = [0u32; 4];
+        let mut disabled_n = 0usize;
+        for (idx, hash) in ROAD_CI_KEYS.into_iter().enumerate() {
+            let (range, enabled) = probe_def(comp, hash);
+            if let Some(r) = range {
+                st.ranges[idx] = Some(r);
+            }
+            if enabled == Some(0) {
+                disabled[disabled_n] = hash;
+                disabled_n += 1;
+            }
+        }
+        if disabled_n > 0 {
+            st.enable_tried = true;
+            enable_keys(&disabled[..disabled_n]);
+        }
+    }
+
+    if st.last_written.is_some() {
+        let got = read_back(comp);
+        st.record_readback(got);
+    }
+
+    if should_run_ci_readback_enable(class, st.consecutive_misses, st.enable_tried) {
+        st.enable_tried = true;
+        st.consecutive_misses = 0;
+        enable_keys(&ROAD_CI_KEYS);
+    }
+
+    if should_fallback_to_legacy(st.consecutive_misses, st.unavailable_reads, st.enable_tried) {
+        st.fallback = true;
+        st.last_written = None;
+        return ApplyOutcome::Fallback;
+    }
+
+    write_vals(entity_id, vals);
+    st.active = true;
+    st.last_written = Some(vals);
+    ApplyOutcome::Applied
+}
+
+fn apply_with(
+    store: &Mutex<Option<Store>>,
+    veh: Guid,
+    inputs: DriverInputs,
+    run: impl FnOnce(&mut CarInputState, [f32; 4]) -> ApplyOutcome,
+    prime_engine: impl FnOnce(),
+) -> bool {
+    let mut st = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .and_then(|s| s.states.get(&veh).copied())
+            .unwrap_or_default()
+    };
+    if st.fallback {
+        return false;
+    }
+    let vals = clamp_inputs(inputs);
+    let outcome = run(&mut st, vals);
+    match outcome {
+        ApplyOutcome::Applied => {
+            if !st.engine_primed {
+                st.engine_primed = true;
+                prime_engine();
+            }
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            let s = guard.get_or_insert_with(Store::default);
+            s.pending_releases.remove(&veh);
+            s.states.insert(veh, st);
+            true
+        }
+        ApplyOutcome::Fallback => {
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .get_or_insert_with(Store::default)
+                .states
+                .insert(veh, st);
+            false
+        }
+        ApplyOutcome::Gone => {
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(s) = guard.as_mut() {
+                s.pending_releases.remove(&veh);
+                s.states.remove(&veh);
+            }
+            false
+        }
+        ApplyOutcome::Unavailable => false,
+    }
+}
+
 /// Applies remote [`DriverInputs`] to a Road/Bike copy every frame with
 /// `CI_FORCED` (`0x20000`), including key-def probing, 60-frame readback enable
-/// fallback, and one-time `SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED`.
+/// recovery, fallback to legacy controls after failed recovery or sustained
+/// unavailable readbacks, and one-time `SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED`.
 ///
 /// Returns `true` when the control component accepted the write (so the caller
 /// skips `SET_VEHICLE_STEER_BIAS` and `SET_VEHICLE_HANDBRAKE`). Returns `false`
-/// on aircraft, boats, non-road classes, or unsupported builds.
+/// on aircraft, boats, non-road classes, unsupported builds, or after recovery
+/// fails.
 pub fn apply(m: &Mod, veh: Guid, inputs: DriverInputs) -> bool {
     if !veh.is_some() || !available() {
         return false;
     }
-    let mut st = state_of(veh);
-    let vals = clamp_inputs(inputs);
-    let applied = pool::with_native_lock(|base| {
-        // SAFETY: `available()` verified all entry bytes; `with_native_lock`
-        // holds the native lock; no logging, allocation, or `m.call` occurs
-        // inside this closure.
-        unsafe {
-            let CompLookup::Ready(class, entity_id, comp) = resolve_road_comp(base, veh) else {
-                return false;
-            };
-            if !st.defs_probed {
-                st.defs_probed = true;
-                let mut disabled = [0u32; 4];
-                let mut disabled_n = 0usize;
-                for (idx, hash) in ROAD_CI_KEYS.into_iter().enumerate() {
-                    let (range, enabled) = probe_key_def(base, comp, hash);
-                    if let Some(r) = range {
-                        st.ranges[idx] = Some(r);
-                    }
-                    if enabled == Some(0) {
-                        disabled[disabled_n] = hash;
-                        disabled_n += 1;
-                    }
+    apply_with(
+        &STORE,
+        veh,
+        inputs,
+        |st, vals| {
+            pool::with_native_lock(|base| {
+                // SAFETY: `available()` verified all entry bytes; `with_native_lock`
+                // holds the native lock; no logging, allocation, or `m.call` occurs
+                // inside this closure.
+                unsafe {
+                    apply_step(
+                        st,
+                        resolve_road_comp(base, veh),
+                        vals,
+                        |comp, hash| probe_key_def(base, comp, hash),
+                        |comp| {
+                            Some([
+                                fetch_ci_float(base, comp, CI_KEY_STEERING)?,
+                                fetch_ci_float(base, comp, CI_KEY_THROTTLE)?,
+                                fetch_ci_float(base, comp, CI_KEY_BRAKE)?,
+                                fetch_ci_float(base, comp, CI_KEY_HANDBRAKE)?,
+                            ])
+                        },
+                        |keys| enable_road_keys(base, veh, keys),
+                        |entity_id, v| write_four(base, entity_id, v),
+                    )
                 }
-                if disabled_n > 0 {
-                    st.enable_tried = true;
-                    enable_road_keys(base, veh, &disabled[..disabled_n]);
-                }
-            }
-
-            let got = (|| {
-                Some([
-                    fetch_ci_float(base, comp, CI_KEY_STEERING)?,
-                    fetch_ci_float(base, comp, CI_KEY_THROTTLE)?,
-                    fetch_ci_float(base, comp, CI_KEY_BRAKE)?,
-                    fetch_ci_float(base, comp, CI_KEY_HANDBRAKE)?,
-                ])
-            })();
-            st.record_readback(got);
-
-            if should_run_ci_readback_enable(
-                class,
-                st.checked_frames,
-                st.won_frames,
-                st.enable_tried,
-            ) {
-                st.enable_tried = true;
-                enable_road_keys(base, veh, &ROAD_CI_KEYS);
-            }
-
-            write_four(base, entity_id, vals);
-            st.active = true;
-            st.last_written = Some(vals);
-            true
-        }
-    })
-    .unwrap_or(false);
-
-    if applied {
-        if !st.engine_primed {
-            st.engine_primed = true;
+            })
+            .unwrap_or(ApplyOutcome::Unavailable)
+        },
+        || {
             // Outside the native lock: `m.call` acquires the lock itself.
             m.call(
                 n::SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED,
                 &Args::new().guid(veh).bool(true),
             );
-        }
-        put_state(veh, st);
-    }
-    applied
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,70 +778,186 @@ fn try_release_live(veh: Guid, vals: [f32; 4]) -> ReleaseOutcome {
     .unwrap_or(ReleaseOutcome::Retry)
 }
 
-fn needs_release(map: &mut HashMap<Guid, CarInputState>, veh: Guid, remove: bool) -> bool {
-    match map.get(&veh) {
-        Some(st) if st.active => true,
-        Some(_) => {
-            if remove {
-                map.remove(&veh);
-            }
-            false
-        }
-        None => false,
+fn finalize_state(states: &mut HashMap<Guid, CarInputState>, veh: Guid, remove: bool) {
+    if remove {
+        states.remove(&veh);
+    } else if let Some(st) = states.get_mut(&veh) {
+        st.active = false;
+        st.last_written = None;
     }
 }
 
+fn release_expired(attempts: u32, started_at: Instant, now: Instant) -> bool {
+    attempts >= CI_RELEASE_MAX_ATTEMPTS
+        || now.saturating_duration_since(started_at) >= CI_RELEASE_RETRY_WINDOW
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finish_release(
-    map: &mut HashMap<Guid, CarInputState>,
+    store: &mut Store,
     veh: Guid,
+    leave_parked: bool,
     remove: bool,
+    attempts: u32,
+    started_at: Instant,
+    now: Instant,
     outcome: ReleaseOutcome,
 ) {
     match outcome {
-        ReleaseOutcome::Written | ReleaseOutcome::EntityGone => {
-            if remove {
-                map.remove(&veh);
-            } else if let Some(st) = map.get_mut(&veh) {
-                st.active = false;
-                st.last_written = None;
-            }
+        ReleaseOutcome::Written => {
+            store.pending_releases.remove(&veh);
+            finalize_state(&mut store.states, veh, remove);
+        }
+        ReleaseOutcome::EntityGone => {
+            store.pending_releases.remove(&veh);
+            store.states.remove(&veh);
         }
         ReleaseOutcome::Retry => {
-            if let Some(st) = map.get_mut(&veh) {
+            if let Some(st) = store.states.get_mut(&veh) {
                 st.last_written = None;
+            }
+            if release_expired(attempts, started_at, now) {
+                store.pending_releases.remove(&veh);
+                finalize_state(&mut store.states, veh, remove);
+            } else {
+                store.pending_releases.insert(
+                    veh,
+                    PendingRelease {
+                        leave_parked,
+                        remove,
+                        attempts,
+                        started_at,
+                    },
+                );
             }
         }
     }
 }
 
 fn release_with(
-    states: &Mutex<Option<HashMap<Guid, CarInputState>>>,
+    store: &Mutex<Option<Store>>,
     veh: Guid,
     leave_parked: bool,
     remove: bool,
+    now: Instant,
     attempt: impl FnOnce(Guid, [f32; 4]) -> ReleaseOutcome,
 ) -> bool {
-    let pending = {
-        let mut guard = states.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.as_mut().is_some_and(|map| needs_release(map, veh, remove))
+    let setup = {
+        let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(s) = guard.as_mut() else {
+            return false;
+        };
+        if let Some(prev) = s.pending_releases.get(&veh).copied() {
+            let effective_remove = prev.remove || remove;
+            if release_expired(prev.attempts, prev.started_at, now) {
+                s.pending_releases.remove(&veh);
+                finalize_state(&mut s.states, veh, effective_remove);
+                None
+            } else {
+                Some((prev.attempts, prev.started_at, effective_remove))
+            }
+        } else {
+            match s.states.get(&veh) {
+                Some(st) if st.active => Some((0, now, remove)),
+                Some(_) => {
+                    if remove {
+                        s.states.remove(&veh);
+                    }
+                    None
+                }
+                None => None,
+            }
+        }
     };
-    if !pending {
+    let Some((prev_attempts, started_at, effective_remove)) = setup else {
         return false;
-    }
+    };
     let outcome = attempt(veh, neutral_vals(leave_parked));
-    let mut guard = states.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(map) = guard.as_mut() {
-        finish_release(map, veh, remove, outcome);
+    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(s) = guard.as_mut() {
+        finish_release(
+            s,
+            veh,
+            leave_parked,
+            effective_remove,
+            prev_attempts.saturating_add(1),
+            started_at,
+            now,
+            outcome,
+        );
     }
     outcome != ReleaseOutcome::Retry
 }
 
+fn tick_retries_with(
+    store: &Mutex<Option<Store>>,
+    now: Instant,
+    mut attempt: impl FnMut(Guid, [f32; 4]) -> ReleaseOutcome,
+) {
+    let due: Vec<(Guid, PendingRelease)> = {
+        let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(s) = guard.as_mut() else {
+            return;
+        };
+        if s.pending_releases.is_empty() {
+            return;
+        }
+        let mut expired = Vec::new();
+        let mut ready = Vec::new();
+        for (&veh, &pending) in &s.pending_releases {
+            if release_expired(pending.attempts, pending.started_at, now) {
+                expired.push((veh, pending.remove));
+            } else {
+                ready.push((veh, pending));
+            }
+        }
+        for (veh, remove) in expired {
+            s.pending_releases.remove(&veh);
+            finalize_state(&mut s.states, veh, remove);
+        }
+        ready
+    };
+    for (veh, pending) in due {
+        let outcome = attempt(veh, neutral_vals(pending.leave_parked));
+        let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(s) = guard.as_mut() else {
+            continue;
+        };
+        let Some(current) = s.pending_releases.get(&veh).copied() else {
+            continue;
+        };
+        finish_release(
+            s,
+            veh,
+            current.leave_parked,
+            current.remove,
+            current.attempts.saturating_add(1),
+            current.started_at,
+            now,
+            outcome,
+        );
+    }
+}
+
 /// If `veh` was actively driven via `carinput`, writes neutral inputs once
 /// (`steer=0, throttle=0, brake=0, handbrake=leave_parked`) so `ci_resolve`
-/// clears stale/latched values. Retains the pending release on transient
-/// failure until a neutral write succeeds or the entity is confirmed gone.
+/// clears stale/latched values. Transient failures queue bounded retries
+/// processed by [`tick`] on the game thread.
 pub fn release(veh: Guid, leave_parked: bool, remove: bool) {
-    let _ = release_with(&STATES, veh, leave_parked, remove, try_release_live);
+    let _ = release_with(
+        &STORE,
+        veh,
+        leave_parked,
+        remove,
+        Instant::now(),
+        try_release_live,
+    );
+}
+
+/// Retries queued neutral releases on the game thread up to
+/// [`CI_RELEASE_MAX_ATTEMPTS`] or [`CI_RELEASE_RETRY_WINDOW`].
+pub fn tick() {
+    tick_retries_with(&STORE, Instant::now(), try_release_live);
 }
 
 #[cfg(test)]
@@ -759,32 +1013,22 @@ mod tests {
         assert!(!should_run_ci_readback_enable(
             VehicleClass::Road,
             59,
-            0,
             false
         ));
         assert!(should_run_ci_readback_enable(
             VehicleClass::Road,
             60,
-            0,
             false
         ));
         assert!(should_run_ci_readback_enable(
             VehicleClass::Bike,
             60,
-            0,
             false
         ));
-        // Any won frame or prior enable attempt suppresses fallback.
+        // Prior enable attempt suppresses repeated enable calls.
         assert!(!should_run_ci_readback_enable(
             VehicleClass::Road,
             60,
-            1,
-            false
-        ));
-        assert!(!should_run_ci_readback_enable(
-            VehicleClass::Road,
-            60,
-            0,
             true
         ));
         // Never fires on aircraft, boats, or other.
@@ -794,8 +1038,18 @@ mod tests {
             VehicleClass::Boat,
             VehicleClass::Other,
         ] {
-            assert!(!should_run_ci_readback_enable(cls, 120, 0, false));
+            assert!(!should_run_ci_readback_enable(cls, 120, false));
         }
+
+        // Legacy fallback gate: triggers on post-enable sustained misses or unavailable reads.
+        assert!(!should_fallback_to_legacy(CI_RECOVERY_FAIL_FRAMES, 0, false));
+        assert!(!should_fallback_to_legacy(
+            CI_RECOVERY_FAIL_FRAMES - 1,
+            CI_MAX_UNAVAILABLE_READS - 1,
+            true
+        ));
+        assert!(should_fallback_to_legacy(CI_RECOVERY_FAIL_FRAMES, 0, true));
+        assert!(should_fallback_to_legacy(0, CI_MAX_UNAVAILABLE_READS, false));
     }
 
     #[test]
@@ -810,15 +1064,45 @@ mod tests {
             last_written: Some([0.5, -0.4, 0.25, 1.0]),
             ..Default::default()
         };
-        // Throttle clamped by KeyDef [0.0, 1.0] reads back as 0.0 -> counts as a win.
+        // Throttle clamped by KeyDef [0.0, 1.0] reads back as 0.0 -> real win.
         st.record_readback(Some([0.505, 0.0, 0.25, 1.0]));
-        assert_eq!((st.checked_frames, st.won_frames), (1, 1));
-        // Value outside tolerance does not win.
+        assert_eq!(
+            (st.checked_frames, st.won_frames, st.consecutive_misses, st.unavailable_reads),
+            (1, 1, 0, 0)
+        );
+        // Value outside tolerance is a real miss.
         st.record_readback(Some([0.0, 0.0, 0.0, 0.0]));
-        assert_eq!((st.checked_frames, st.won_frames), (2, 1));
-        // Missing readback does not advance checked_frames.
+        assert_eq!(
+            (st.checked_frames, st.won_frames, st.consecutive_misses, st.unavailable_reads),
+            (2, 1, 1, 0)
+        );
+        // Missing readback increments unavailable_reads without resetting consecutive_misses.
         st.record_readback(None);
-        assert_eq!((st.checked_frames, st.won_frames), (2, 1));
+        assert_eq!(
+            (st.checked_frames, st.won_frames, st.consecutive_misses, st.unavailable_reads),
+            (2, 1, 1, 1)
+        );
+        // Matching neutral write + neutral readback is ignored (does not reset consecutive_misses),
+        // though getting Some(_) clears unavailable_reads.
+        st.last_written = Some([0.0, -0.5, 0.0, 0.0]); // throttle clamps to 0.0 -> neutral
+        st.record_readback(Some([0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(
+            (st.checked_frames, st.won_frames, st.consecutive_misses, st.unavailable_reads),
+            (2, 1, 1, 0)
+        );
+        // Neutral write vs non-neutral readback is a real miss (stale/competing writer).
+        st.record_readback(Some([0.4, 0.0, 0.0, 0.0]));
+        assert_eq!(
+            (st.checked_frames, st.won_frames, st.consecutive_misses, st.unavailable_reads),
+            (3, 1, 2, 0)
+        );
+        // A real non-neutral win resets consecutive_misses.
+        st.last_written = Some([0.5, 0.0, 0.0, 0.0]);
+        st.record_readback(Some([0.5, 0.0, 0.0, 0.0]));
+        assert_eq!(
+            (st.checked_frames, st.won_frames, st.consecutive_misses, st.unavailable_reads),
+            (4, 2, 0, 0)
+        );
     }
 
     #[test]
@@ -833,8 +1117,186 @@ mod tests {
     }
 
     #[test]
-    fn failed_release_retains_pending_state_until_retry_succeeds_or_entity_gone() {
+    fn neutral_then_60_missed_turns_triggers_enable_and_falls_back_on_failed_recovery() {
+        let veh = Guid { low: 11, high: 22 };
+        let neutral = DriverInputs::default();
+        let turn = DriverInputs {
+            steer: 0.6,
+            throttle: 0.4,
+            brake: 0.0,
+            handbrake: false,
+        };
+
+        struct Harness {
+            store: Mutex<Option<Store>>,
+            enable_calls: Vec<Vec<u32>>,
+            writes: Vec<[f32; 4]>,
+            primes: u32,
+        }
+        impl Harness {
+            fn new() -> Self {
+                Self {
+                    store: Mutex::new(None),
+                    enable_calls: Vec::new(),
+                    writes: Vec::new(),
+                    primes: 0,
+                }
+            }
+            fn step(&mut self, veh: Guid, class: VehicleClass, inputs: DriverInputs, got: Option<[f32; 4]>) -> bool {
+                let enable_calls = &mut self.enable_calls;
+                let writes = &mut self.writes;
+                let primes = &mut self.primes;
+                apply_with(
+                    &self.store,
+                    veh,
+                    inputs,
+                    |st, vals| {
+                        apply_step(
+                            st,
+                            CompLookup::Ready(class, 0x4_0001, 0x1000),
+                            vals,
+                            |_, _| (Some((-1.0, 1.0)), Some(1)),
+                            |_| got,
+                            |keys| enable_calls.push(keys.to_vec()),
+                            |_, v| writes.push(v),
+                        )
+                    },
+                    || *primes += 1,
+                )
+            }
+        }
+
+        // 1. Neutral frames, then 60 missed turns -> enable runs -> sustained misses -> fallback.
+        let mut h = Harness::new();
+
+        // Several neutral frames with neutral readback must NOT count as wins or disable recovery.
+        for _ in 0..5 {
+            assert!(h.step(veh, VehicleClass::Road, neutral, Some([0.0, 0.0, 0.0, 0.0])));
+        }
+        assert_eq!(h.primes, 1);
+        assert!(h.enable_calls.is_empty());
+        {
+            let guard = h.store.lock().unwrap();
+            let st = guard.as_ref().unwrap().states.get(&veh).unwrap();
+            assert_eq!((st.checked_frames, st.won_frames, st.consecutive_misses), (0, 0, 0));
+            assert!(!st.enable_tried);
+        }
+
+        // First turning frame: previous write was neutral -> neutral-neutral ignored, writes turn.
+        assert!(h.step(veh, VehicleClass::Road, turn, Some([0.0, 0.0, 0.0, 0.0])));
+        assert!(h.enable_calls.is_empty());
+
+        // 59 missed turn readbacks: still below the 60-frame enable threshold.
+        for _ in 0..(CI_ENABLE_FALLBACK_FRAMES - 1) {
+            assert!(h.step(veh, VehicleClass::Road, turn, Some([0.0, 0.0, 0.0, 0.0])));
+        }
+        assert!(h.enable_calls.is_empty());
+
+        // 60th missed turn readback: enable recovery fires once, still writes to test recovery.
+        assert!(h.step(veh, VehicleClass::Road, turn, Some([0.0, 0.0, 0.0, 0.0])));
+        assert_eq!(h.enable_calls, vec![ROAD_CI_KEYS.to_vec()]);
+
+        // Post-enable misses below CI_RECOVERY_FAIL_FRAMES still give recovery its window.
+        for _ in 0..(CI_RECOVERY_FAIL_FRAMES - 1) {
+            assert!(h.step(veh, VehicleClass::Road, turn, Some([0.0, 0.0, 0.0, 0.0])));
+        }
+        assert_eq!(h.enable_calls.len(), 1);
+        let writes_before_fallback = h.writes.len();
+
+        // Next missed readback exhausts recovery: `apply` returns false and skips writing.
+        assert!(!h.step(veh, VehicleClass::Road, turn, Some([0.0, 0.0, 0.0, 0.0])));
+        assert_eq!(h.writes.len(), writes_before_fallback);
+        {
+            let guard = h.store.lock().unwrap();
+            let st = guard.as_ref().unwrap().states.get(&veh).unwrap();
+            assert!(st.fallback);
+            assert!(st.active);
+            assert_eq!(st.last_written, None);
+        }
+
+        // Subsequent frames return false immediately without touching the component.
+        assert!(!apply_with(
+            &h.store,
+            veh,
+            turn,
+            |_, _| panic!("fallback state must short-circuit without touching component"),
+            || panic!("must not re-prime"),
+        ));
+
+        // 2. Recovery succeeds when readback matches after the 60-frame enable.
+        let mut ok = Harness::new();
+        assert!(ok.step(veh, VehicleClass::Bike, neutral, Some([0.0, 0.0, 0.0, 0.0])));
+        assert!(ok.step(veh, VehicleClass::Bike, turn, Some([0.0, 0.0, 0.0, 0.0])));
+        for _ in 0..CI_ENABLE_FALLBACK_FRAMES {
+            assert!(ok.step(veh, VehicleClass::Bike, turn, Some([0.0, 0.0, 0.0, 0.0])));
+        }
+        assert_eq!(ok.enable_calls.len(), 1);
+        // Enabling fixed it: readback now matches the written turn.
+        assert!(ok.step(veh, VehicleClass::Bike, turn, Some([0.6, 0.4, 0.0, 0.0])));
+        let guard = ok.store.lock().unwrap();
+        let st = guard.as_ref().unwrap().states.get(&veh).unwrap();
+        assert!(!st.fallback);
+        assert_eq!(st.consecutive_misses, 0);
+        assert_eq!(st.won_frames, 1);
+    }
+
+    #[test]
+    fn unavailable_readbacks_are_bounded_and_fall_back() {
+        let veh = Guid { low: 15, high: 26 };
+        let store = Mutex::new(None);
+        let turn = DriverInputs {
+            steer: 0.5,
+            throttle: 0.2,
+            brake: 0.0,
+            handbrake: false,
+        };
+        let mut writes = 0u32;
+        let step = |got: Option<[f32; 4]>, writes: &mut u32| {
+            apply_with(
+                &store,
+                veh,
+                turn,
+                |st, vals| {
+                    apply_step(
+                        st,
+                        CompLookup::Ready(VehicleClass::Road, 0x4_0003, 0x3000),
+                        vals,
+                        |_, _| (Some((-1.0, 1.0)), Some(1)),
+                        |_| got,
+                        |_| panic!("unavailable reads must not call enable_road_keys"),
+                        |_, _| *writes += 1,
+                    )
+                },
+                || {},
+            )
+        };
+
+        // Initial write primes `last_written`.
+        assert!(step(None, &mut writes));
+        // Just below the bound, a valid readback resets `unavailable_reads`.
+        for _ in 0..(CI_MAX_UNAVAILABLE_READS - 1) {
+            assert!(step(None, &mut writes));
+        }
+        assert!(step(Some([0.5, 0.2, 0.0, 0.0]), &mut writes));
+        assert_eq!(
+            store.lock().unwrap().as_ref().unwrap().states.get(&veh).unwrap().unavailable_reads,
+            0
+        );
+
+        // Sustained unavailable readbacks hit the bound and fall back without writing.
+        for _ in 0..(CI_MAX_UNAVAILABLE_READS - 1) {
+            assert!(step(None, &mut writes));
+        }
+        let writes_before = writes;
+        assert!(!step(None, &mut writes));
+        assert_eq!(writes, writes_before);
+        assert!(store.lock().unwrap().as_ref().unwrap().states.get(&veh).unwrap().fallback);
+    }
+
+    #[test]
+    fn queued_release_retries_preserve_parking_cancel_on_reacquire_purge_on_gone_and_stop_at_bound() {
         let veh = Guid { low: 42, high: 7 };
+        let t0 = Instant::now();
         let initial = CarInputState {
             active: true,
             engine_primed: true,
@@ -842,75 +1304,205 @@ mod tests {
             last_written: Some([0.5, 0.8, 0.0, 0.0]),
             ..Default::default()
         };
+        let make_store = |st: CarInputState| {
+            Mutex::new(Some(Store {
+                states: HashMap::from([(veh, st)]),
+                pending_releases: HashMap::new(),
+            }))
+        };
 
-        // Fallback release (`remove = false`): transient failure keeps `active = true`,
-        // then retry succeeds and clears `active` while preserving probed metadata.
-        let states = Mutex::new(Some(HashMap::from([(veh, initial)])));
+        // 1. One failure, then per-tick retry success, preserving `leave_parked = true`.
+        let store = make_store(initial);
         let mut attempts = Vec::new();
-        assert!(!release_with(&states, veh, true, false, |v, vals| {
+        assert!(!release_with(&store, veh, true, true, t0, |v, vals| {
             attempts.push((v, vals));
             ReleaseOutcome::Retry
         }));
         {
-            let guard = states.lock().unwrap();
-            let st = guard.as_ref().unwrap().get(&veh).unwrap();
-            assert!(st.active);
-            assert_eq!(st.last_written, None);
-            assert!(st.engine_primed);
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            assert!(s.states.get(&veh).unwrap().active);
+            assert_eq!(s.states.get(&veh).unwrap().last_written, None);
+            let pending = s.pending_releases.get(&veh).unwrap();
+            assert!(pending.leave_parked);
+            assert!(pending.remove);
+            assert_eq!(pending.attempts, 1);
         }
-        assert!(release_with(&states, veh, false, false, |v, vals| {
+        tick_retries_with(&store, t0 + Duration::from_millis(16), |v, vals| {
             attempts.push((v, vals));
             ReleaseOutcome::Written
-        }));
+        });
         assert_eq!(
             attempts,
-            vec![(veh, [0.0, 0.0, 0.0, 1.0]), (veh, [0.0, 0.0, 0.0, 0.0])]
+            vec![(veh, [0.0, 0.0, 0.0, 1.0]), (veh, [0.0, 0.0, 0.0, 1.0])]
         );
         {
-            let guard = states.lock().unwrap();
-            let st = guard.as_ref().unwrap().get(&veh).unwrap();
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            assert!(!s.states.contains_key(&veh));
+            assert!(s.pending_releases.is_empty());
+        }
+        // Further ticks are a no-op once succeeded.
+        tick_retries_with(&store, t0 + Duration::from_millis(32), |_, _| {
+            panic!("already released")
+        });
+
+        // 2. Fallback release (`remove = false`) preserves probed metadata after retry succeeds.
+        let store = make_store(initial);
+        assert!(!release_with(&store, veh, false, false, t0, |_, _| {
+            ReleaseOutcome::Retry
+        }));
+        tick_retries_with(&store, t0 + Duration::from_millis(16), |v, vals| {
+            assert_eq!((v, vals), (veh, [0.0, 0.0, 0.0, 0.0]));
+            ReleaseOutcome::Written
+        });
+        {
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            let st = s.states.get(&veh).unwrap();
             assert!(!st.active);
             assert!(st.engine_primed);
             assert!(st.defs_probed);
+            assert!(s.pending_releases.is_empty());
         }
-        // Once cleared, a further release is a no-op.
-        assert!(!release_with(&states, veh, false, false, |_, _| {
-            panic!("already released")
-        }));
 
-        // Takeover / retire release (`remove = true`): failed attempt keeps the handle
-        // tracked until retry writes neutral inputs or confirms the entity is gone.
-        let states = Mutex::new(Some(HashMap::from([(veh, initial)])));
-        assert!(!release_with(&states, veh, false, true, |_, _| {
+        // 3. Cancelled on re-acquire (`apply` succeeds), NOT cancelled on `Unavailable`.
+        let store = make_store(initial);
+        assert!(!release_with(&store, veh, true, false, t0, |_, _| {
             ReleaseOutcome::Retry
         }));
-        assert!(states.lock().unwrap().as_ref().unwrap().get(&veh).unwrap().active);
-        assert!(release_with(&states, veh, false, true, |v, vals| {
-            assert_eq!(v, veh);
-            assert_eq!(vals, [0.0, 0.0, 0.0, 0.0]);
-            ReleaseOutcome::Written
-        }));
-        assert!(!states.lock().unwrap().as_ref().unwrap().contains_key(&veh));
-        assert!(!release_with(&states, veh, false, true, |_, _| {
-            panic!("removed after successful release")
-        }));
+        assert!(!apply_with(
+            &store,
+            veh,
+            DriverInputs::default(),
+            |_, _| ApplyOutcome::Unavailable,
+            || {},
+        ));
+        assert!(store.lock().unwrap().as_ref().unwrap().pending_releases.contains_key(&veh));
+        assert!(apply_with(
+            &store,
+            veh,
+            DriverInputs { steer: 0.3, throttle: 0.5, brake: 0.0, handbrake: false },
+            |st, vals| {
+                apply_step(
+                    st,
+                    CompLookup::Ready(VehicleClass::Road, 0x4_0010, 0x4000),
+                    vals,
+                    |_, _| (None, Some(1)),
+                    |_| None,
+                    |_| {},
+                    |_, _| {},
+                )
+            },
+            || {},
+        ));
+        assert!(store.lock().unwrap().as_ref().unwrap().pending_releases.is_empty());
+        tick_retries_with(&store, t0 + Duration::from_millis(16), |_, _| {
+            panic!("cancelled retry must not run")
+        });
 
-        // Confirmed gone also clears the pending release and drops the handle when `remove = true`.
-        let states = Mutex::new(Some(HashMap::from([(veh, initial)])));
-        assert!(!release_with(&states, veh, false, true, |_, _| {
+        // 4. Purged on confirmed destruction (`EntityGone` in retry and `CompLookup::Gone` in apply).
+        let store = make_store(initial);
+        assert!(!release_with(&store, veh, true, false, t0, |_, _| {
             ReleaseOutcome::Retry
         }));
-        assert!(release_with(&states, veh, false, true, |_, _| {
+        tick_retries_with(&store, t0 + Duration::from_millis(16), |_, _| {
             ReleaseOutcome::EntityGone
-        }));
-        assert!(!states.lock().unwrap().as_ref().unwrap().contains_key(&veh));
+        });
+        {
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            assert!(s.pending_releases.is_empty());
+            assert!(!s.states.contains_key(&veh));
+        }
+        tick_retries_with(&store, t0 + Duration::from_millis(32), |_, _| {
+            panic!("purged retry must not run")
+        });
 
-        // Inactive entry with `remove = true` is cleaned up without writing.
-        let inactive = CarInputState { active: false, engine_primed: true, ..Default::default() };
-        let states = Mutex::new(Some(HashMap::from([(veh, inactive)])));
-        assert!(!release_with(&states, veh, false, true, |_, _| {
+        let store = make_store(initial);
+        assert!(!release_with(&store, veh, true, false, t0, |_, _| {
+            ReleaseOutcome::Retry
+        }));
+        assert!(!apply_with(
+            &store,
+            veh,
+            DriverInputs::default(),
+            |st, vals| {
+                apply_step(
+                    st,
+                    CompLookup::Gone,
+                    vals,
+                    |_, _| unreachable!(),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_, _| unreachable!(),
+                )
+            },
+            || {},
+        ));
+        {
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            assert!(s.pending_releases.is_empty());
+            assert!(!s.states.contains_key(&veh));
+        }
+
+        // 5. Retries stop at CI_RELEASE_MAX_ATTEMPTS (30 total attempts).
+        let store = make_store(initial);
+        let mut total_attempts = 0u32;
+        assert!(!release_with(&store, veh, true, true, t0, |_, vals| {
+            assert_eq!(vals, [0.0, 0.0, 0.0, 1.0]);
+            total_attempts += 1;
+            ReleaseOutcome::Retry
+        }));
+        for i in 1..=(CI_RELEASE_MAX_ATTEMPTS + 5) {
+            tick_retries_with(
+                &store,
+                t0 + Duration::from_millis(u64::from(i) * 16),
+                |_, vals| {
+                    assert_eq!(vals, [0.0, 0.0, 0.0, 1.0]);
+                    total_attempts += 1;
+                    ReleaseOutcome::Retry
+                },
+            );
+        }
+        assert_eq!(total_attempts, CI_RELEASE_MAX_ATTEMPTS);
+        {
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            assert!(s.pending_releases.is_empty());
+            assert!(!s.states.contains_key(&veh));
+        }
+
+        // 6. Retries also stop at CI_RELEASE_RETRY_WINDOW (2 s).
+        let store = make_store(initial);
+        let mut time_attempts = 0u32;
+        assert!(!release_with(&store, veh, true, true, t0, |_, _| {
+            time_attempts += 1;
+            ReleaseOutcome::Retry
+        }));
+        tick_retries_with(&store, t0 + CI_RELEASE_RETRY_WINDOW, |_, _| {
+            time_attempts += 1;
+            ReleaseOutcome::Retry
+        });
+        assert_eq!(time_attempts, 1);
+        {
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            assert!(s.pending_releases.is_empty());
+            assert!(!s.states.contains_key(&veh));
+        }
+
+        // 7. Inactive entry with `remove = true` is cleaned up without writing.
+        let inactive = CarInputState {
+            active: false,
+            engine_primed: true,
+            ..Default::default()
+        };
+        let store = make_store(inactive);
+        assert!(!release_with(&store, veh, false, true, t0, |_, _| {
             panic!("inactive vehicle must not write neutral inputs")
         }));
-        assert!(!states.lock().unwrap().as_ref().unwrap().contains_key(&veh));
+        assert!(!store.lock().unwrap().as_ref().unwrap().states.contains_key(&veh));
     }
 }

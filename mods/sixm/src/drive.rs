@@ -132,7 +132,11 @@ pub fn apply_brake(m:&Mod, car:Guid, requested:Option<bool>) {
     sync_brake(guard.get_or_insert_with(HashMap::new),car,requested,|on|
         m.call(n::SET_VEHICLE_HANDBRAKE,&Args::new().guid(car).bool(on)).is_some());
 }
-/// No engine write on transfer to the local driver or retirement.
+fn release_brake(last: &mut HashMap<Guid, bool>, car: Guid, write: impl FnOnce(bool) -> bool) {
+    sync_brake(last, car, None, write);
+    last.remove(&car);
+}
+/// Drops the cached handbrake edge without writing to the engine.
 pub fn forget_brake(car:Guid) {
     if let Some(b)=BRAKES.lock().unwrap_or_else(PoisonError::into_inner).as_mut(){b.remove(&car);}
 }
@@ -197,11 +201,19 @@ pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading
     crate::world::steer(m, veh, angle);
 }
 
-/// Stops driving `car` as a remote copy: forgets legacy handbrake tracking and,
-/// if `carinput` was active on `car`, writes neutral inputs once so stale
-/// controls do not remain latched.
-pub fn release(car: Guid, leave_parked: bool) {
-    forget_brake(car);
+/// Stops driving `car` as a remote copy: releases any legacy native handbrake
+/// SixM previously engaged before forgetting its cache entry, and if `carinput`
+/// was active on `car`, writes neutral inputs once (with bounded game-thread
+/// retries on transient failure) so stale controls do not remain latched.
+pub fn release(m: &Mod, car: Guid, leave_parked: bool) {
+    {
+        let mut guard = BRAKES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = guard.as_mut() {
+            release_brake(last, car, |on| {
+                m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(car).bool(on)).is_some()
+            });
+        }
+    }
     crate::carinput::release(car, leave_parked, true);
 }
 
@@ -407,5 +419,180 @@ mod tests {
         );
         assert_eq!(out, None);
         assert!(!cache.contains_key(&fresh));
+    }
+
+    #[test]
+    fn release_clears_engaged_legacy_handbrake_before_forgetting() {
+        let car = Guid { low: 21, high: 34 };
+        let mut cache = HashMap::new();
+        let mut writes = Vec::new();
+
+        // Untracked car: release does not call SET_VEHICLE_HANDBRAKE.
+        release_brake(&mut cache, car, |_| panic!("untracked car must not write"));
+        assert!(!cache.contains_key(&car));
+
+        // Engaged via legacy path -> release writes false before removing the cache entry.
+        let legacy = PlayerState {
+            speed: 5.0,
+            flags: flags::ENGINE,
+            aim: [0.0, pack(0.0, true), 0.0],
+            ..PlayerState::default()
+        };
+        let out = dispatch_controls(
+            false,
+            &legacy,
+            0.0,
+            |_| panic!("non-road fallback"),
+            |_| {},
+            |req| sync_brake(&mut cache, car, req, |on| { writes.push(on); true }),
+        );
+        assert!(out.is_some());
+        assert_eq!(writes, vec![true]);
+        assert_eq!(cache.get(&car), Some(&true));
+
+        writes.clear();
+        release_brake(&mut cache, car, |on| { writes.push(on); true });
+        assert_eq!(writes, vec![false]);
+        assert!(!cache.contains_key(&car));
+
+        // Subsequent release or unknown input is a no-op once forgotten.
+        release_brake(&mut cache, car, |_| panic!("already released and forgotten"));
+        sync_brake(&mut cache, car, None, |_| panic!("must not touch forgotten car"));
+
+        // Already-released entry (`Some(false)`) is forgotten without a redundant write.
+        cache.insert(car, false);
+        release_brake(&mut cache, car, |_| panic!("already off must not write"));
+        assert!(!cache.contains_key(&car));
+    }
+
+    #[test]
+    fn failed_carinput_recovery_falls_back_to_legacy_steer_and_handbrake() {
+        use crate::carinput::{
+            CI_ENABLE_FALLBACK_FRAMES, CI_RECOVERY_FAIL_FRAMES, CarInputState, VehicleClass,
+            should_fallback_to_legacy, should_run_ci_readback_enable,
+        };
+
+        struct Sim {
+            car: Guid,
+            cache: HashMap<Guid, bool>,
+            ci: CarInputState,
+            enable_runs: u32,
+            releases: Vec<bool>,
+            legacy_brakes: Vec<bool>,
+        }
+        impl Sim {
+            fn tick(&mut self, s: &PlayerState) -> Option<f32> {
+                let ci = &mut self.ci;
+                let enable_runs = &mut self.enable_runs;
+                let releases = &mut self.releases;
+                let cache = &mut self.cache;
+                let legacy_brakes = &mut self.legacy_brakes;
+                let car = self.car;
+                let applied = s.driver_inputs.is_some_and(|inputs| {
+                    if ci.fallback {
+                        return false;
+                    }
+                    if ci.last_written.is_some() {
+                        // Broken writer: readback always returns neutral zeros.
+                        ci.record_readback(Some([0.0, 0.0, 0.0, 0.0]));
+                    }
+                    if should_run_ci_readback_enable(
+                        VehicleClass::Road,
+                        ci.consecutive_misses,
+                        ci.enable_tried,
+                    ) {
+                        ci.enable_tried = true;
+                        ci.consecutive_misses = 0;
+                        *enable_runs += 1;
+                    }
+                    if should_fallback_to_legacy(
+                        ci.consecutive_misses,
+                        ci.unavailable_reads,
+                        ci.enable_tried,
+                    ) {
+                        ci.fallback = true;
+                        ci.last_written = None;
+                        return false;
+                    }
+                    ci.active = true;
+                    ci.last_written = Some([
+                        inputs.steer,
+                        inputs.throttle,
+                        inputs.brake,
+                        if inputs.handbrake { 1.0 } else { 0.0 },
+                    ]);
+                    true
+                });
+                dispatch_controls(
+                    true,
+                    s,
+                    0.0,
+                    |_| applied,
+                    |leave_parked| {
+                        if ci.active {
+                            releases.push(leave_parked);
+                            ci.active = false;
+                            ci.last_written = None;
+                        }
+                    },
+                    |req| sync_brake(cache, car, req, |on| { legacy_brakes.push(on); true }),
+                )
+            }
+        }
+
+        let car = Guid { low: 55, high: 89 };
+        let mut sim = Sim {
+            car,
+            cache: HashMap::new(),
+            ci: CarInputState::default(),
+            enable_runs: 0,
+            releases: Vec::new(),
+            legacy_brakes: Vec::new(),
+        };
+
+        // Neutral frames first do not switch off recovery.
+        let neutral = PlayerState {
+            speed: 0.0,
+            flags: flags::ENGINE,
+            driver_inputs: Some(DriverInputs::default()),
+            ..PlayerState::default()
+        };
+        for _ in 0..3 {
+            assert_eq!(sim.tick(&neutral), None);
+        }
+        assert_eq!(sim.enable_runs, 0);
+
+        // 60 missed turns trigger enable recovery once; component still owns the frame until recovery fails.
+        let turn = PlayerState {
+            speed: 8.0,
+            flags: flags::ENGINE,
+            driver_inputs: Some(DriverInputs {
+                steer: 0.5,
+                throttle: 0.4,
+                brake: 0.0,
+                handbrake: true,
+            }),
+            ..PlayerState::default()
+        };
+        // First turn writes `[0.5, ...]`; next 60 frames observe 60 missed readbacks -> enable fires.
+        for _ in 0..=CI_ENABLE_FALLBACK_FRAMES {
+            assert_eq!(sim.tick(&turn), None);
+        }
+        assert_eq!(sim.enable_runs, 1);
+        assert!(sim.legacy_brakes.is_empty());
+
+        // Post-enable sustained misses fail recovery -> fallback to legacy steer bias + handbrake.
+        for _ in 0..(CI_RECOVERY_FAIL_FRAMES - 1) {
+            assert_eq!(sim.tick(&turn), None);
+        }
+        let fallback_angle = sim.tick(&turn);
+        assert_eq!(fallback_angle, Some(angle(-0.5, 8.0)));
+        assert_eq!(sim.releases, vec![false]);
+        assert_eq!(sim.legacy_brakes, vec![true]);
+        assert_eq!(sim.cache.get(&car), Some(&true));
+
+        // Subsequent frames stay on legacy fallback without re-releasing carinput.
+        assert_eq!(sim.tick(&turn), Some(angle(-0.5, 8.0)));
+        assert_eq!(sim.releases, vec![false]);
     }
 }
