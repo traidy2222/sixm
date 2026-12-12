@@ -4,9 +4,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
+import { request as httpRequest } from "node:http";
 
 import { POST } from "../api/heartbeat.js";
 import { GET } from "../api/servers.js";
+import { createDevServer } from "../dev.js";
 import {
   DEFAULT_LIST_BURST,
   DEFAULT_LIST_RATE_PER_MIN,
@@ -20,7 +22,9 @@ import {
 } from "../lib/limits.js";
 import { KEEP_FOR, fromAddress } from "../lib/listing.js";
 import {
+  PRUNE_KEYS_LUA,
   PUT_SERVER_LUA,
+  REMOVE_SERVER_LUA,
   TOKEN_BUCKET_LUA,
   createMemoryStore,
   createUpstashStore,
@@ -73,9 +77,9 @@ async function withEnv(vars, fn) {
 
 /**
  * Minimal fake Upstash Redis REST `/pipeline` server driven by an explicit clock.
- * Implements the Redis commands and both atomic Lua scripts used by `lib/store.js`.
+ * Implements the Redis commands and atomic Lua scripts used by `lib/store.js`.
  */
-function createFakeUpstash({ token = "test-token", now }) {
+function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
   // key -> { type: "string"|"set", value: string|Set<string>, until: number (ms, Infinity = no expiry) }
   const db = new Map();
 
@@ -215,28 +219,63 @@ function createFakeUpstash({ token = "test-token", now }) {
       }
 
       if (script === PUT_SERVER_LUA) {
-        const [key, val, ttlStr, maxSrvStr, maxIpStr, prefix, ipIdxStr, oldIpIdxStr] = argv;
+        const [
+          key,
+          val,
+          ttlStr,
+          maxSrvStr,
+          maxIpStr,
+          entryPrefix,
+          ipPrefix,
+          ownerIp,
+          beatTimeStr,
+          nowSecStr,
+          minIntervalStr,
+        ] = argv;
         const ttl = Number(ttlStr);
         const maxServers = Number(maxSrvStr);
         const maxPerIp = Number(maxIpStr);
-        const ipIdx = Number(ipIdxStr);
-        const oldIpIdx = Number(oldIpIdxStr);
+        const beatTime = beatTimeStr !== "" && beatTimeStr !== undefined ? Number(beatTimeStr) : null;
+        const nowSec = nowSecStr !== "" && nowSecStr !== undefined ? Number(nowSecStr) : null;
+        const minInterval = minIntervalStr !== "" && minIntervalStr !== undefined ? Number(minIntervalStr) : 0;
 
-        const existing = execCmd(["EXISTS", keys[0]]) === 1;
-        const ipKey = ipIdx > 0 ? keys[ipIdx - 1] : null;
-        const oldIpKey = oldIpIdx > 0 ? keys[oldIpIdx - 1] : null;
+        const curVal = execCmd(["GET", keys[0]]);
+        const existing = curVal !== null;
+
+        if (existing && (beatTime !== null || (minInterval > 0 && nowSec !== null))) {
+          try {
+            const prev = JSON.parse(curVal);
+            if (prev && typeof prev === "object") {
+              if (beatTime !== null && typeof prev.time === "number" && beatTime <= prev.time) {
+                return [0, "old"];
+              }
+              if (minInterval > 0 && nowSec !== null && typeof prev.seen === "number") {
+                const delta = nowSec - prev.seen;
+                if (delta < minInterval) {
+                  return [0, "interval", Math.max(1, Math.ceil(minInterval - delta))];
+                }
+              }
+            }
+          } catch {}
+        }
+
+        let oldOwner = execCmd(["GET", keys[2]]);
+        if (!oldOwner) oldOwner = null;
+
+        const hasIp = Boolean(ownerIp);
+        const ipKey = hasIp ? (keys[3] || `${ipPrefix}${ownerIp}`) : null;
 
         const pruneAndCount = (setKey) => {
           const members = execCmd(["SMEMBERS", setKey]);
           let liveCount = 0;
           for (const m of members) {
-            if (execCmd(["EXISTS", prefix + m]) === 1) liveCount++;
+            if (execCmd(["EXISTS", entryPrefix + m]) === 1) liveCount++;
             else execCmd(["SREM", setKey, m]);
           }
           return liveCount;
         };
 
-        const sameIp = existing && ipKey !== null && execCmd(["SISMEMBER", ipKey, key]) === 1;
+        const sameIp = existing && hasIp && (oldOwner === ownerIp || execCmd(["SISMEMBER", ipKey, key]) === 1);
         if (ipKey !== null && !sameIp) {
           let ipCount = execCmd(["SCARD", ipKey]);
           if (ipCount >= maxPerIp) ipCount = pruneAndCount(ipKey);
@@ -249,12 +288,50 @@ function createFakeUpstash({ token = "test-token", now }) {
         }
         execCmd(["SET", keys[0], val, "EX", String(ttl)]);
         execCmd(["SADD", keys[1], key]);
-        if (oldIpKey !== null && oldIpKey !== ipKey) execCmd(["SREM", oldIpKey, key]);
-        if (ipKey !== null) {
+        if (oldOwner !== null && oldOwner !== ownerIp) {
+          execCmd(["SREM", `${ipPrefix}${oldOwner}`, key]);
+        }
+        if (hasIp) {
+          execCmd(["SET", keys[2], ownerIp, "EX", String(ttl)]);
           execCmd(["SADD", ipKey, key]);
           execCmd(["EXPIRE", ipKey, String(ttl + 60)]);
+        } else {
+          execCmd(["DEL", keys[2]]);
         }
         return [1, "ok"];
+      }
+
+      if (script === REMOVE_SERVER_LUA) {
+        const [key, ipPrefix, beatTimeStr] = argv;
+        const beatTime = beatTimeStr !== "" && beatTimeStr !== undefined ? Number(beatTimeStr) : null;
+        if (beatTime !== null) {
+          const curVal = execCmd(["GET", keys[0]]);
+          if (curVal !== null) {
+            try {
+              const prev = JSON.parse(curVal);
+              if (prev && typeof prev === "object" && typeof prev.time === "number" && beatTime <= prev.time) {
+                return [0, "old"];
+              }
+            } catch {}
+          }
+        }
+        const oldOwner = execCmd(["GET", keys[2]]);
+        execCmd(["DEL", keys[0], keys[2]]);
+        execCmd(["SREM", keys[1], key]);
+        if (oldOwner) execCmd(["SREM", `${ipPrefix}${oldOwner}`, key]);
+        return [1, "ok"];
+      }
+
+      if (script === PRUNE_KEYS_LUA) {
+        const entryPrefix = argv[0];
+        let removed = 0;
+        for (let i = 1; i < argv.length; i++) {
+          const k = argv[i];
+          if (execCmd(["EXISTS", entryPrefix + k]) === 0) {
+            removed += execCmd(["SREM", keys[0], k]);
+          }
+        }
+        return removed;
       }
 
       throw new Error("unexpected EVAL script");
@@ -267,6 +344,7 @@ function createFakeUpstash({ token = "test-token", now }) {
     assert.equal(init.method, "POST");
     assert.equal(init.headers.Authorization, `Bearer ${token}`);
     const commands = JSON.parse(init.body);
+    if (beforePipeline) await beforePipeline(commands);
     const out = commands.map((c) => {
       try {
         return { result: execCmd(c) };
@@ -277,7 +355,7 @@ function createFakeUpstash({ token = "test-token", now }) {
     return new Response(JSON.stringify(out), { status: 200, headers: { "Content-Type": "application/json" } });
   }
 
-  return { fetchImpl, db };
+  return { fetchImpl, db, execCmd };
 }
 
 test("readLimits defaults and env overrides", () => {
@@ -610,3 +688,304 @@ for (const backend of ["memory", "upstash"]) {
     }
   });
 }
+
+test("dev.js HTTP adapter enforces MAX_BODY_BYTES on chunked uploads and destroys oversized requests", async () => {
+  const nowMs = 1_750_000_000_000;
+  setStore(createMemoryStore({ now: () => nowMs }));
+  const srv = createDevServer();
+  await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
+  const { port } = srv.address();
+
+  try {
+    await withEnv({ MAX_BODY_BYTES: "600" }, async () => {
+      // 1. Valid chunked upload under the limit succeeds and strips spoofed Vercel headers.
+      const s = server();
+      const payload = JSON.stringify({ key: s.key, time: Math.floor(nowMs / 1000), ...listing });
+      const sig = sign(null, Buffer.from(payload), s.privateKey).toString("hex");
+      const rawBody = Buffer.from(JSON.stringify({ payload, sig }), "utf8");
+      assert.ok(rawBody.length < 600);
+
+      const okRes = await new Promise((resolve, reject) => {
+        const req = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/api/heartbeat",
+            method: "POST",
+            headers: {
+              "Transfer-Encoding": "chunked",
+              "Content-Type": "application/json",
+              "x-vercel-forwarded-for": "192.0.2.99",
+            },
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+          },
+        );
+        req.on("error", reject);
+        const mid = Math.floor(rawBody.length / 2);
+        req.write(rawBody.subarray(0, mid));
+        req.write(rawBody.subarray(mid));
+        req.end();
+      });
+      assert.equal(okRes.status, 200, okRes.body);
+      assert.equal(JSON.parse(okRes.body).join, "127.0.0.1:30120");
+
+      // 2. Oversized chunked upload gets 413 immediately without waiting for the upload to end,
+      // and the server destroys/closes the request socket.
+      const overRes = await new Promise((resolve, reject) => {
+        let settled = false;
+        let response = null;
+        let reqClosed = false;
+        const req = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/api/heartbeat",
+            method: "POST",
+            headers: { "Transfer-Encoding": "chunked", "Content-Type": "application/json" },
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => {
+              response = { status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") };
+              if ((req.destroyed || reqClosed) && !settled) {
+                settled = true;
+                resolve({ ...response, closed: true });
+              }
+            });
+          },
+        );
+        req.on("close", () => {
+          reqClosed = true;
+          if (response && !settled) {
+            settled = true;
+            resolve({ ...response, closed: true });
+          }
+        });
+        req.on("error", (err) => {
+          // Server closing the socket after flushing 413 may abort our unfinished request stream.
+          if (response && !settled) {
+            settled = true;
+            resolve({ ...response, closed: true });
+          } else if (!settled) {
+            reject(err);
+          }
+        });
+        req.write("a".repeat(250));
+        setTimeout(() => {
+          if (!req.destroyed) req.write("b".repeat(450));
+          // Intentionally do NOT call req.end(): the server must answer 413 and destroy the request.
+        }, 15);
+      });
+      assert.equal(overRes.status, 413);
+      assert.equal(overRes.headers.connection, "close");
+      assert.equal(overRes.closed, true);
+      assert.deepEqual(JSON.parse(overRes.body), { error: "too big" });
+
+      // 3. Oversized Content-Length gets 413 without reading the body.
+      const clRes = await new Promise((resolve, reject) => {
+        let settled = false;
+        const req = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/api/heartbeat",
+            method: "POST",
+            headers: { "Content-Length": "100000", "Content-Type": "application/json" },
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => {
+              if (!settled) {
+                settled = true;
+                resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") });
+              }
+            });
+          },
+        );
+        req.on("error", (err) => {
+          if (!settled) reject(err);
+        });
+        req.flushHeaders();
+      });
+      assert.equal(clRes.status, 413);
+      assert.deepEqual(JSON.parse(clRes.body), { error: "too big" });
+    });
+  } finally {
+    setStore(null);
+    await new Promise((ok) => srv.close(ok));
+  }
+});
+
+test("[upstash] atomic ownership prevents duplicate IP sets across concurrent moves and removals", async () => {
+  let nowMs = 1_750_000_000_000;
+  const now = () => nowMs;
+  let hook = null;
+  const fake = createFakeUpstash({
+    now,
+    beforePipeline: async (cmds) => {
+      if (hook) await hook(cmds);
+    },
+  });
+  setStore(createUpstashStore({ url: "https://fake-upstash.test", token: "test-token", fetchImpl: fake.fetchImpl, now }));
+
+  try {
+    await withEnv({
+      MAX_SERVERS_PER_IP: "1",
+      MAX_SERVERS: "10",
+      HEARTBEAT_MIN_INTERVAL_SECS: "0",
+      HEARTBEAT_BURST: "50",
+      HEARTBEAT_RATE_PER_MIN: "600",
+    }, async () => {
+      const s = server();
+      const t0 = Math.floor(nowMs / 1000);
+
+      // Register under IP A.
+      assert.equal((await POST(beat(s, listing, t0, { "x-real-ip": "203.0.113.60" }))).status, 200);
+      assert.equal(fake.execCmd(["GET", `sixm:owner:${s.key}`]), "203.0.113.60");
+      assert.deepEqual(fake.execCmd(["SMEMBERS", "sixm:ip:203.0.113.60"]), [s.key]);
+
+      // Simulate two concurrent moves (A->B at t0+1, A->C at t0+2) that both read before=A:
+      // when B's PUT_SERVER_LUA is about to execute, interleave C's move first so B becomes stale.
+      let injected = false;
+      hook = async (cmds) => {
+        if (!injected && cmds[0][0] === "EVAL" && cmds[0][1] === PUT_SERVER_LUA) {
+          injected = true;
+          const prevHook = hook;
+          hook = null;
+          const rC = await POST(beat(s, listing, t0 + 2, { "x-real-ip": "203.0.113.62" }));
+          assert.equal(rC.status, 200);
+          hook = prevHook;
+        }
+      };
+      const rB = await POST(beat(s, listing, t0 + 1, { "x-real-ip": "203.0.113.61" }));
+      hook = null;
+      assert.equal(rB.status, 409, "stale concurrent move must be rejected inside Lua");
+      assert.equal(fake.execCmd(["GET", `sixm:owner:${s.key}`]), "203.0.113.62");
+      assert.equal(fake.execCmd(["SCARD", "sixm:ip:203.0.113.60"]), 0);
+      assert.equal(fake.execCmd(["SCARD", "sixm:ip:203.0.113.61"]), 0);
+      assert.deepEqual(fake.execCmd(["SMEMBERS", "sixm:ip:203.0.113.62"]), [s.key]);
+
+      // Now simulate two valid concurrent moves in timestamp order: both read before=C;
+      // D (t0+3) commits right before E (t0+4) runs PUT_SERVER_LUA.
+      // Because Lua reads sixm:owner:<key> itself (D, not stale C), D's IP set is cleaned up!
+      injected = false;
+      hook = async (cmds) => {
+        if (!injected && cmds[0][0] === "EVAL" && cmds[0][1] === PUT_SERVER_LUA) {
+          injected = true;
+          hook = null;
+          const rD = await POST(beat(s, listing, t0 + 3, { "x-real-ip": "203.0.113.63" }));
+          assert.equal(rD.status, 200);
+        }
+      };
+      const rE = await POST(beat(s, listing, t0 + 4, { "x-real-ip": "203.0.113.64" }));
+      assert.equal(rE.status, 200);
+      assert.equal(fake.execCmd(["GET", `sixm:owner:${s.key}`]), "203.0.113.64");
+      assert.equal(fake.execCmd(["SCARD", "sixm:ip:203.0.113.62"]), 0);
+      assert.equal(fake.execCmd(["SCARD", "sixm:ip:203.0.113.63"]), 0);
+      assert.deepEqual(fake.execCmd(["SMEMBERS", "sixm:ip:203.0.113.64"]), [s.key]);
+      // IP D is not blocked by an orphaned entry (MAX_SERVERS_PER_IP=1).
+      assert.equal((await POST(beat(server(), listing, t0 + 4, { "x-real-ip": "203.0.113.63" }))).status, 200);
+
+      // Concurrent stale removal (t0+5) after a newer move (E->F at t0+6) is rejected with 409.
+      injected = false;
+      hook = async (cmds) => {
+        if (!injected && cmds[0][0] === "EVAL" && cmds[0][1] === REMOVE_SERVER_LUA) {
+          injected = true;
+          hook = null;
+          const rF = await POST(beat(s, listing, t0 + 6, { "x-real-ip": "203.0.113.65" }));
+          assert.equal(rF.status, 200);
+        }
+      };
+      const staleGone = await POST(beat(s, { gone: true }, t0 + 5, { "x-real-ip": "203.0.113.64" }));
+      assert.equal(staleGone.status, 409);
+      assert.equal(fake.execCmd(["GET", `sixm:owner:${s.key}`]), "203.0.113.65");
+      assert.deepEqual(fake.execCmd(["SMEMBERS", "sixm:ip:203.0.113.65"]), [s.key]);
+
+      // Concurrent move (F->G at t0+7) just before valid removal (t0+8):
+      // REMOVE_SERVER_LUA reads sixm:owner:<key> (G, not stale F) and frees G's IP set.
+      injected = false;
+      hook = async (cmds) => {
+        if (!injected && cmds[0][0] === "EVAL" && cmds[0][1] === REMOVE_SERVER_LUA) {
+          injected = true;
+          hook = null;
+          const rG = await POST(beat(s, listing, t0 + 7, { "x-real-ip": "203.0.113.66" }));
+          assert.equal(rG.status, 200);
+        }
+      };
+      const validGone = await POST(beat(s, { gone: true }, t0 + 8, { "x-real-ip": "203.0.113.65" }));
+      assert.equal(validGone.status, 200);
+      assert.equal(fake.execCmd(["GET", `sixm:owner:${s.key}`]), null);
+      assert.equal(fake.execCmd(["SCARD", "sixm:ip:203.0.113.65"]), 0);
+      assert.equal(fake.execCmd(["SCARD", "sixm:ip:203.0.113.66"]), 0);
+      // IP G's slot is immediately available for a new server.
+      assert.equal((await POST(beat(server(), listing, t0 + 8, { "x-real-ip": "203.0.113.66" }))).status, 200);
+    });
+  } finally {
+    setStore(null);
+  }
+});
+
+test("[upstash] all() cleanup does not drop a listing renewed between MGET and PRUNE_KEYS_LUA", async () => {
+  let nowMs = 1_750_000_000_000;
+  const now = () => nowMs;
+  let hook = null;
+  const fake = createFakeUpstash({
+    now,
+    beforePipeline: async (cmds) => {
+      if (hook) await hook(cmds);
+    },
+  });
+  setStore(createUpstashStore({ url: "https://fake-upstash.test", token: "test-token", fetchImpl: fake.fetchImpl, now }));
+
+  try {
+    await withEnv({
+      MAX_SERVERS: "1",
+      MAX_SERVERS_PER_IP: "10",
+      HEARTBEAT_BURST: "50",
+      HEARTBEAT_RATE_PER_MIN: "600",
+    }, async () => {
+      const s1 = server();
+      const s2 = server();
+      const t = () => Math.floor(nowMs / 1000);
+
+      // Register s1 and s2 under a larger cap, then let both expire.
+      await withEnv({ MAX_SERVERS: "5" }, async () => {
+        assert.equal((await POST(beat(s1, listing, t(), { "x-real-ip": "203.0.113.70" }))).status, 200);
+        assert.equal((await POST(beat(s2, listing, t(), { "x-real-ip": "203.0.113.71" }))).status, 200);
+      });
+      nowMs += (KEEP_FOR + 5) * 1000;
+
+      // During GET /api/servers, after MGET sees [null, null] and right before PRUNE_KEYS_LUA runs,
+      // renew s1. PRUNE_KEYS_LUA must recheck EXISTS and keep s1 while dropping expired s2.
+      let renewed = false;
+      hook = async (cmds) => {
+        if (!renewed && cmds[0][0] === "EVAL" && cmds[0][1] === PRUNE_KEYS_LUA) {
+          renewed = true;
+          hook = null;
+          const r = await POST(beat(s1, listing, t(), { "x-real-ip": "203.0.113.70" }));
+          assert.equal(r.status, 200);
+        }
+      };
+
+      const firstList = await GET();
+      assert.equal(firstList.status, 200);
+      assert.equal(renewed, true);
+
+      // s1 must remain in sixm:keys (visible to GET and counted against global cap MAX_SERVERS=1),
+      // while expired s2 was pruned.
+      assert.deepEqual(fake.execCmd(["SMEMBERS", "sixm:keys"]), [s1.key]);
+      const secondList = (await (await GET()).json()).servers;
+      assert.equal(secondList.length, 1);
+      assert.equal(secondList[0].key, s1.key);
+      assert.equal((await POST(beat(server(), listing, t(), { "x-real-ip": "203.0.113.72" }))).status, 503);
+    });
+  } finally {
+    setStore(null);
+  }
+});

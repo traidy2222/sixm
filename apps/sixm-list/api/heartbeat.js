@@ -45,7 +45,8 @@ export async function POST(request) {
   if (before && p.time <= before.time) return json(409, { error: "an old heartbeat" });
 
   if (p.gone === true) {
-    await store.remove(p.key, before?.owner || "");
+    const rem = await store.remove(p.key, { beatTime: p.time });
+    if (rem && !rem.ok && rem.reason === "old") return json(409, { error: "an old heartbeat" });
     return json(200, { ok: true, gone: true });
   }
   if (before && now - before.seen < limits.beatMinInterval) {
@@ -55,14 +56,20 @@ export async function POST(request) {
 
   const listing = listingOf(p, ip);
   if (typeof listing === "string") return json(400, { error: listing });
-  const entry = { ...listing, key: p.key, time: p.time, seen: now, since: before?.since ?? now, ...(ip ? { owner: ip } : {}) };
+  const entry = { ...listing, key: p.key, time: p.time, seen: now, since: before?.since ?? now };
   const put = await store.put(p.key, entry, KEEP_FOR, {
     ownerIp: ip,
-    oldOwnerIp: before?.owner || "",
     maxServers: limits.maxServers,
     maxServersPerIp: limits.maxServersPerIp,
+    beatTime: p.time,
+    nowSec: now,
+    minInterval: limits.beatMinInterval,
   });
   if (!put.ok) {
+    if (put.reason === "old") return json(409, { error: "an old heartbeat" });
+    if (put.reason === "interval") {
+      return json(429, { error: `at most one heartbeat every ${limits.beatMinInterval} s` }, { "Retry-After": String(put.retryAfter) });
+    }
     if (put.reason === "ip") return json(429, { error: `at most ${limits.maxServersPerIp} active servers per IP` });
     return json(503, { error: `server list is at capacity (${limits.maxServers} servers)` });
   }

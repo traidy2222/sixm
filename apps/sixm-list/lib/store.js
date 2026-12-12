@@ -9,11 +9,7 @@ import { DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, refillMicrosPerMs } fr
 const URL_ = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
 const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
 
-const KEYS = "sixm:keys";
-const ENTRY_PREFIX = "sixm:srv:";
-const entry = (key) => `${ENTRY_PREFIX}${key}`;
-const ipSet = (ip) => `sixm:ip:${ip}`;
-const rateKey = (bucket, ip) => `sixm:rl:${bucket}:${ip}`;
+const DEFAULT_PREFIX = "sixm:";
 
 const MAX_TRACKED_IPS = 65_536;
 const STALE_BUCKET_MS = 300_000;
@@ -76,10 +72,16 @@ return {0, retry_after}
 `.trim();
 
 /**
- * Atomic server upsert with per-IP and global active-server caps in Redis (Lua 5.1).
- * KEYS: [srv_key, keys_set, (optional ip_set), (optional old_ip_set)]
- * ARGV: [key, json_val, ttl_secs, max_servers, max_per_ip, srv_prefix, ip_idx, old_ip_idx]
- * Returns {1, 'ok'} if stored, or {0, 'ip'|'global'} if a cap was reached.
+ * Atomic server upsert with timestamp/interval validation, owner tracking,
+ * and per-IP / global active-server caps in Redis (Lua 5.1).
+ * KEYS: [srv_key, keys_set, owner_key, (optional ip_set)]
+ * ARGV: [key, json_val, ttl_secs, max_servers, max_per_ip, entry_prefix, ip_prefix, owner_ip, beat_time, now_sec, min_interval]
+ * Returns:
+ *   {1, 'ok'}               stored
+ *   {0, 'old'}              beat_time <= previous entry's time
+ *   {0, 'interval', retry}  now_sec - previous entry's seen < min_interval
+ *   {0, 'ip'}               per-IP active server cap reached
+ *   {0, 'global'}           global active server cap reached
  */
 export const PUT_SERVER_LUA = `
 local key = ARGV[1]
@@ -87,19 +89,51 @@ local val = ARGV[2]
 local ttl = tonumber(ARGV[3])
 local max_servers = tonumber(ARGV[4])
 local max_per_ip = tonumber(ARGV[5])
-local prefix = ARGV[6]
-local ip_idx = tonumber(ARGV[7])
-local old_ip_idx = tonumber(ARGV[8])
+local entry_prefix = ARGV[6]
+local ip_prefix = ARGV[7]
+local owner_ip = ARGV[8]
+local beat_time = tonumber(ARGV[9])
+local now_sec = tonumber(ARGV[10])
+local min_interval = tonumber(ARGV[11]) or 0
 
-local existing = redis.call('EXISTS', KEYS[1]) == 1
-local ip_key = ip_idx > 0 and KEYS[ip_idx] or nil
-local old_ip_key = old_ip_idx > 0 and KEYS[old_ip_idx] or nil
+local cur_val = redis.call('GET', KEYS[1])
+local existing = cur_val ~= false
+
+if existing and (beat_time or (min_interval > 0 and now_sec)) then
+  local ok, prev = pcall(cjson.decode, cur_val)
+  if ok and type(prev) == 'table' then
+    if beat_time and type(prev.time) == 'number' and beat_time <= prev.time then
+      return {0, 'old'}
+    end
+    if min_interval > 0 and now_sec and type(prev.seen) == 'number' then
+      local delta = now_sec - prev.seen
+      if delta < min_interval then
+        local retry = math.ceil(min_interval - delta)
+        if retry < 1 then
+          retry = 1
+        end
+        return {0, 'interval', retry}
+      end
+    end
+  end
+end
+
+local old_owner = redis.call('GET', KEYS[3])
+if not old_owner or old_owner == '' then
+  old_owner = nil
+end
+
+local has_ip = owner_ip ~= nil and owner_ip ~= ''
+local ip_key = nil
+if has_ip then
+  ip_key = KEYS[4] or (ip_prefix .. owner_ip)
+end
 
 local function prune_and_count(set_key)
   local members = redis.call('SMEMBERS', set_key)
   local live = 0
   for _, m in ipairs(members) do
-    if redis.call('EXISTS', prefix .. m) == 1 then
+    if redis.call('EXISTS', entry_prefix .. m) == 1 then
       live = live + 1
     else
       redis.call('SREM', set_key, m)
@@ -108,7 +142,7 @@ local function prune_and_count(set_key)
   return live
 end
 
-local same_ip = existing and ip_key ~= nil and redis.call('SISMEMBER', ip_key, key) == 1
+local same_ip = existing and has_ip and (old_owner == owner_ip or redis.call('SISMEMBER', ip_key, key) == 1)
 
 if ip_key ~= nil and not same_ip then
   local ip_count = redis.call('SCARD', ip_key)
@@ -132,14 +166,70 @@ end
 
 redis.call('SET', KEYS[1], val, 'EX', ttl)
 redis.call('SADD', KEYS[2], key)
-if old_ip_key ~= nil and old_ip_key ~= ip_key then
-  redis.call('SREM', old_ip_key, key)
+if old_owner ~= nil and old_owner ~= owner_ip then
+  redis.call('SREM', ip_prefix .. old_owner, key)
 end
-if ip_key ~= nil then
+if has_ip then
+  redis.call('SET', KEYS[3], owner_ip, 'EX', ttl)
   redis.call('SADD', ip_key, key)
   redis.call('EXPIRE', ip_key, ttl + 60)
+else
+  redis.call('DEL', KEYS[3])
 end
 return {1, 'ok'}
+`.trim();
+
+/**
+ * Atomic server removal in Redis (Lua 5.1).
+ * Reads `sixm:owner:<key>` inside the script so the listing is always removed
+ * from its current per-IP set even across concurrent address changes.
+ * Optionally rejects stale removals when `beat_time <= previous entry's time`.
+ * KEYS: [srv_key, keys_set, owner_key]
+ * ARGV: [key, ip_prefix, beat_time]
+ * Returns {1, 'ok'} if removed, or {0, 'old'} if beat_time <= previous entry's time.
+ */
+export const REMOVE_SERVER_LUA = `
+local key = ARGV[1]
+local ip_prefix = ARGV[2]
+local beat_time = tonumber(ARGV[3])
+
+if beat_time then
+  local cur_val = redis.call('GET', KEYS[1])
+  if cur_val then
+    local ok, prev = pcall(cjson.decode, cur_val)
+    if ok and type(prev) == 'table' and type(prev.time) == 'number' and beat_time <= prev.time then
+      return {0, 'old'}
+    end
+  end
+end
+
+local old_owner = redis.call('GET', KEYS[3])
+redis.call('DEL', KEYS[1], KEYS[3])
+redis.call('SREM', KEYS[2], key)
+if old_owner and old_owner ~= '' then
+  redis.call('SREM', ip_prefix .. old_owner, key)
+end
+return {1, 'ok'}
+`.trim();
+
+/**
+ * Atomic stale-member cleanup for `sixm:keys` in Redis (Lua 5.1).
+ * Rechecks EXISTS for each candidate before SREM so a listing renewed between
+ * MGET and cleanup is never dropped.
+ * KEYS: [keys_set]
+ * ARGV: [entry_prefix, candidate_key_1, ...]
+ * Returns the number of stale keys removed.
+ */
+export const PRUNE_KEYS_LUA = `
+local prefix = ARGV[1]
+local removed = 0
+for i = 2, #ARGV do
+  local k = ARGV[i]
+  if redis.call('EXISTS', prefix .. k) == 0 then
+    removed = removed + redis.call('SREM', KEYS[1], k)
+  end
+end
+return removed
 `.trim();
 
 /** In-memory store (used by `dev.js` and tests). */
@@ -173,6 +263,17 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       const nowMs = now();
       purgeExpired(nowMs);
       const existing = servers.get(key);
+      if (existing) {
+        if (Number.isInteger(opts.beatTime) && typeof existing.value?.time === "number" && opts.beatTime <= existing.value.time) {
+          return { ok: false, reason: "old" };
+        }
+        if (opts.minInterval > 0 && Number.isInteger(opts.nowSec) && typeof existing.value?.seen === "number") {
+          const delta = opts.nowSec - existing.value.seen;
+          if (delta < opts.minInterval) {
+            return { ok: false, reason: "interval", retryAfter: Math.max(1, Math.ceil(opts.minInterval - delta)) };
+          }
+        }
+      }
       const ownerIp = opts.ownerIp || "";
       const maxServers = opts.maxServers ?? DEFAULT_MAX_SERVERS;
       const maxServersPerIp = opts.maxServersPerIp ?? DEFAULT_MAX_SERVERS_PER_IP;
@@ -193,8 +294,13 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return { ok: true };
     },
 
-    async remove(key) {
+    async remove(key, opts = {}) {
+      const m = servers.get(key);
+      if (m && m.until > now() && Number.isInteger(opts?.beatTime) && typeof m.value?.time === "number" && opts.beatTime <= m.value.time) {
+        return { ok: false, reason: "old" };
+      }
       servers.delete(key);
+      return { ok: true };
     },
 
     async all() {
@@ -258,9 +364,19 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
 }
 
 /** Upstash Redis REST store (atomic Lua scripts across serverless instances). */
-export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => Date.now() }) {
+export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => Date.now(), prefix = DEFAULT_PREFIX }) {
+  const baseUrl = url.replace(/\/+$/, "");
+  const keysSet = `${prefix}keys`;
+  const entryPrefix = `${prefix}srv:`;
+  const ownerPrefix = `${prefix}owner:`;
+  const ipPrefix = `${prefix}ip:`;
+  const entry = (key) => `${entryPrefix}${key}`;
+  const ownerKey = (key) => `${ownerPrefix}${key}`;
+  const ipSet = (ip) => `${ipPrefix}${ip}`;
+  const rateKey = (bucket, ip) => `${prefix}rl:${bucket}:${ip}`;
+
   async function redis(commands) {
-    const r = await fetchImpl(`${url}/pipeline`, {
+    const r = await fetchImpl(`${baseUrl}/pipeline`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify(commands),
@@ -282,21 +398,14 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
 
     async put(key, value, seconds, opts = {}) {
       const ownerIp = opts.ownerIp || "";
-      const oldOwnerIp = opts.oldOwnerIp || "";
       const maxServers = opts.maxServers ?? DEFAULT_MAX_SERVERS;
       const maxServersPerIp = opts.maxServersPerIp ?? DEFAULT_MAX_SERVERS_PER_IP;
+      const beatTime = Number.isInteger(opts.beatTime) ? String(opts.beatTime) : "";
+      const nowSec = Number.isInteger(opts.nowSec) ? String(opts.nowSec) : "";
+      const minInterval = Number.isInteger(opts.minInterval) && opts.minInterval > 0 ? opts.minInterval : 0;
 
-      const keys = [entry(key), KEYS];
-      let ipIdx = 0;
-      if (ownerIp) {
-        keys.push(ipSet(ownerIp));
-        ipIdx = keys.length;
-      }
-      let oldIpIdx = 0;
-      if (oldOwnerIp && oldOwnerIp !== ownerIp) {
-        keys.push(ipSet(oldOwnerIp));
-        oldIpIdx = keys.length;
-      }
+      const keys = [entry(key), keysSet, ownerKey(key)];
+      if (ownerIp) keys.push(ipSet(ownerIp));
 
       const [res] = await redis([[
         "EVAL",
@@ -308,26 +417,46 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
         String(seconds),
         String(maxServers),
         String(maxServersPerIp),
-        ENTRY_PREFIX,
-        String(ipIdx),
-        String(oldIpIdx),
+        entryPrefix,
+        ipPrefix,
+        ownerIp,
+        beatTime,
+        nowSec,
+        String(minInterval),
       ]]);
       if (Array.isArray(res) && Number(res[0]) === 1) return { ok: true };
-      return { ok: false, reason: res?.[1] || "global" };
+      const reason = res?.[1] || "global";
+      if (reason === "interval") {
+        return { ok: false, reason, retryAfter: Math.max(1, Number(res?.[2]) || 1) };
+      }
+      return { ok: false, reason };
     },
 
-    async remove(key, ownerIp = "") {
-      const cmds = [["DEL", entry(key)], ["SREM", KEYS, key]];
-      if (ownerIp) cmds.push(["SREM", ipSet(ownerIp), key]);
-      await redis(cmds);
+    async remove(key, opts = {}) {
+      const beatTime = Number.isInteger(opts?.beatTime) ? String(opts.beatTime) : "";
+      const [res] = await redis([[
+        "EVAL",
+        REMOVE_SERVER_LUA,
+        "3",
+        entry(key),
+        keysSet,
+        ownerKey(key),
+        key,
+        ipPrefix,
+        beatTime,
+      ]]);
+      if (Array.isArray(res) && Number(res[0]) === 1) return { ok: true };
+      return { ok: false, reason: res?.[1] || "old" };
     },
 
     async all() {
-      const [keys] = await redis([["SMEMBERS", KEYS]]);
+      const [keys] = await redis([["SMEMBERS", keysSet]]);
       if (!keys || keys.length === 0) return [];
       const [values] = await redis([["MGET", ...keys.map(entry)]]);
       const gone = keys.filter((_, i) => !values[i]);
-      if (gone.length) await redis([["SREM", KEYS, ...gone]]);
+      if (gone.length) {
+        await redis([["EVAL", PRUNE_KEYS_LUA, "1", keysSet, entryPrefix, ...gone]]);
+      }
       return values.filter(Boolean).map((v) => JSON.parse(v));
     },
 
@@ -369,7 +498,7 @@ export const now = () => active.now();
 export const get = (key) => active.get(key);
 /** Keeps `value` for `key` for `seconds`, enforcing optional caps. */
 export const put = (key, value, seconds, opts) => active.put(key, value, seconds, opts);
-export const remove = (key, ownerIp) => active.remove(key, ownerIp);
+export const remove = (key, opts) => active.remove(key, opts);
 /** Every live entry. */
 export const all = () => active.all();
 /** Consume one per-IP rate-limit token. */
