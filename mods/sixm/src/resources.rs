@@ -643,6 +643,9 @@ impl Runtime {
     fn capture(&mut self, m: &Mod, keep: bool) {
         if keep != self.capturing {
             m.capture_input(keep);
+            // Where the runner's capture does not keep the input from the
+            // game (the stock runner with sixm_host), this does.
+            crate::game_input::set_blocked(keep);
             self.capturing = keep;
         }
         if keep {

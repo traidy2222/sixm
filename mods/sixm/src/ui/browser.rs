@@ -250,7 +250,8 @@ impl State {
                     .hint_text("Name")
                     .font(egui::TextStyle::Heading),
             );
-            if first {
+            // The box keeps the keys: nothing else on this screen types.
+            if first || ui.ctx().memory(|memory| memory.focused().is_none()) {
                 edit.request_focus();
             }
             let valid = (naming.valid)(self.name.trim());

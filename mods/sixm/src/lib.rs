@@ -92,6 +92,7 @@ mod roam;
 mod resources;
 mod tp;
 mod ui;
+mod game_input;
 mod update;
 mod vehtrace;
 mod spawn_trace;
@@ -224,6 +225,11 @@ fn main(m: Mod) {
     crashfix::apply(&m);
     direct_create::report(&m);
     story::start(&m);
+    match game_input::install() {
+        Ok(n) => m.log(&format!("input: the runner's input reads held back while sixm holds the input ({n} imports)")),
+        Err(e) => m.log(&format!("input: the runner's input cannot be held back: {e}")),
+    }
+    m.on_unload(game_input::uninstall);
     ui::start(&m);
     m.on_unload(ui::stop);
     let ticker = m.clone();
