@@ -34,16 +34,17 @@ impl Identity {
         if let Some(bytes) = keyfile::read(path)? {
             return Identity::from_pkcs8(&bytes);
         }
-        let id = Identity::generate()?;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| Error::Io(e.to_string()))?;
+            std::fs::create_dir_all(dir).map_err(|e| keyfile::failed(dir, &e))?;
         }
-        if keyfile::write_new(path, &id.pkcs8)? {
-            return Ok(id);
+        let _held = keyfile::hold(path)?;
+        // Another program may have made one while this one waited.
+        if let Some(bytes) = keyfile::read(path)? {
+            return Identity::from_pkcs8(&bytes);
         }
-        // Another program made one just now: that is the key.
-        let bytes = keyfile::read(path)?.ok_or_else(|| Error::Io("the key file went away".into()))?;
-        Identity::from_pkcs8(&bytes)
+        let id = Identity::generate()?;
+        keyfile::write(path, &id.pkcs8)?;
+        Ok(id)
     }
 
     /// The key's PKCS#8 bytes (what [`Identity::load_or_create`] keeps).
@@ -91,5 +92,16 @@ mod tests {
         std::fs::write(&file, b"not a key").unwrap();
         assert!(Identity::load_or_create(&file).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"not a key");
+    }
+
+    #[test]
+    fn programs_starting_at_once_get_one_key() {
+        let file = keyfile::tests::folder("at-once").join("identity.key");
+        let keys: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(|| Identity::load_or_create(&file).unwrap().public_hex())).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| *k == keys[0]));
+        assert_eq!(Identity::load_or_create(&file).unwrap().public_hex(), keys[0]);
     }
 }

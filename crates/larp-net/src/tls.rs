@@ -60,35 +60,32 @@ pub(crate) fn server_config(keep: Option<&std::path::Path>, introduce: bool) -> 
 /// is not there, made (and written there). Players' games know the server by
 /// this certificate: one that can't be read is an error, not a new one.
 fn certificate(keep: Option<&std::path::Path>) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    let key_path = keep.map(|p| {
-        let mut k = p.as_os_str().to_owned();
-        k.push(".key");
-        std::path::PathBuf::from(k)
-    });
-    if let (Some(c), Some(k)) = (keep, &key_path)
-        && let Some(key) = keyfile::read(k).map_err(|e| Error::Io(format!("{}: {e}", k.display())))?
-    {
-        match std::fs::read(c) {
-            Ok(cert) => return Ok((cert, key)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::Io(format!("{}: the certificate is there but can't be read, and is left as it is: {e}", c.display()))),
-        }
+    let Some(cert_path) = keep else { return new_certificate() };
+    let key_path = keyfile::beside(cert_path, ".key");
+    let kept = || Ok::<_, Error>(keyfile::read_open(cert_path)?.zip(keyfile::read(&key_path)?));
+    if let Some(pair) = kept()? {
+        return Ok(pair);
     }
-    let made = rcgen::generate_simple_self_signed(vec!["sixm".to_owned()]).map_err(|e| Error::Tls(e.to_string()))?;
-    let (cert, key) = (made.cert.der().to_vec(), made.signing_key.serialize_der());
-    if let (Some(c), Some(k)) = (keep, &key_path) {
-        // Either is no use without the other.
-        let failed = |p: &std::path::Path, e: String| Error::Io(format!("{}: {e}", p.display()));
-        match std::fs::remove_file(k) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(k, e.to_string())),
-            _ => {}
-        }
-        if !keyfile::write_new(k, &key).map_err(|e| failed(k, e.to_string()))? {
-            return Err(failed(k, "another server is making one here".into()));
-        }
-        std::fs::write(c, &cert).map_err(|e| failed(c, e.to_string()))?;
+    let _held = keyfile::hold(cert_path)?;
+    // Another server may have made them while this one waited.
+    if let Some(pair) = kept()? {
+        return Ok(pair);
     }
+    let (cert, key) = new_certificate()?;
+    // Either is no use without the other. The key goes first and comes last,
+    // so a key that is there always has its own certificate beside it.
+    match std::fs::remove_file(&key_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(keyfile::failed(&key_path, &e)),
+        _ => {}
+    }
+    keyfile::write_open(cert_path, &cert)?;
+    keyfile::write(&key_path, &key)?;
     Ok((cert, key))
+}
+
+fn new_certificate() -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let made = rcgen::generate_simple_self_signed(vec!["sixm".to_owned()]).map_err(|e| Error::Tls(e.to_string()))?;
+    Ok((made.cert.der().to_vec(), made.signing_key.serialize_der()))
 }
 
 /// A client's QUIC configuration that takes any server certificate (checking
@@ -221,5 +218,40 @@ mod tests {
         let again = certificate(Some(&cert)).unwrap();
         assert_ne!(again, made);
         assert_eq!(certificate(Some(&cert)).unwrap(), again);
+    }
+
+    #[test]
+    fn an_unreadable_certificate_is_kept_when_its_key_is_gone() {
+        let cert = keyfile::tests::folder("no-key").join("a.cert");
+        std::fs::create_dir(&cert).unwrap();
+        assert!(certificate(Some(&cert)).is_err());
+        assert!(cert.is_dir());
+        assert!(!keyfile::beside(&cert, ".key").exists());
+    }
+
+    #[test]
+    fn a_failed_start_leaves_no_mixed_pair() {
+        let cert = keyfile::tests::folder("failed-start").join("a.cert");
+        let key = keyfile::beside(&cert, ".key");
+        // Something in the way of either file: no key is left behind.
+        for path in [&cert, &key] {
+            let part = keyfile::beside(path, ".new");
+            std::fs::create_dir(&part).unwrap();
+            assert!(certificate(Some(&cert)).is_err());
+            assert!(!key.exists());
+            std::fs::remove_dir(&part).unwrap();
+        }
+        server_config(Some(&cert), false).unwrap();
+    }
+
+    #[test]
+    fn servers_starting_at_once_share_one_certificate() {
+        let cert = keyfile::tests::folder("servers-at-once").join("a.cert");
+        let pairs: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(|| certificate(Some(&cert)).unwrap())).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(pairs.iter().all(|p| *p == pairs[0]));
+        server_config(Some(&cert), false).unwrap();
     }
 }
