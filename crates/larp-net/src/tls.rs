@@ -62,7 +62,14 @@ pub(crate) fn server_config(keep: Option<&std::path::Path>, introduce: bool) -> 
 fn certificate(keep: Option<&std::path::Path>) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let Some(cert_path) = keep else { return new_certificate() };
     let key_path = keyfile::beside(cert_path, ".key");
-    let kept = || Ok::<_, Error>(keyfile::read_open(cert_path)?.zip(keyfile::read(&key_path)?));
+    // A key being replaced goes first and comes last: the same one before and
+    // after means the certificate read between them is its own.
+    let kept = || -> Result<Option<(Vec<u8>, Vec<u8>)>, Error> {
+        let key = keyfile::read(&key_path)?;
+        let cert = keyfile::read_open(cert_path)?;
+        let same = key == keyfile::read(&key_path)?;
+        Ok(cert.zip(key).filter(|_| same))
+    };
     if let Some(pair) = kept()? {
         return Ok(pair);
     }
@@ -72,8 +79,7 @@ fn certificate(keep: Option<&std::path::Path>) -> Result<(Vec<u8>, Vec<u8>), Err
         return Ok(pair);
     }
     let (cert, key) = new_certificate()?;
-    // Either is no use without the other. The key goes first and comes last,
-    // so a key that is there always has its own certificate beside it.
+    // Either is no use without the other, so what is left of a pair is replaced.
     match std::fs::remove_file(&key_path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(keyfile::failed(&key_path, &e)),
         _ => {}
@@ -242,6 +248,23 @@ mod tests {
             std::fs::remove_dir(&part).unwrap();
         }
         server_config(Some(&cert), false).unwrap();
+    }
+
+    #[test]
+    fn servers_replacing_half_a_pair_at_once_never_mix_two() {
+        let cert = keyfile::tests::folder("half-at-once").join("a.cert");
+        let key = keyfile::beside(&cert, ".key");
+        for round in 0..20 {
+            certificate(Some(&cert)).unwrap();
+            // Only the certificate is left, then only the key.
+            std::fs::remove_file(if round % 2 == 0 { &key } else { &cert }).unwrap();
+            let pairs: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8).map(|_| s.spawn(|| certificate(Some(&cert)).unwrap())).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(pairs.iter().all(|p| *p == pairs[0]));
+            server_config(Some(&cert), false).unwrap();
+        }
     }
 
     #[test]

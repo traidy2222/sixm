@@ -39,12 +39,14 @@ pub(crate) fn write_open(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 
 /// Held while a key is looked for and made, so that of programs starting at
 /// once one makes it and the others read that one. Let go when dropped, or
-/// when the program ends. Where files can't be locked, there is no waiting.
+/// when the program ends. A disk that has no locks at all is used without.
 pub(crate) fn hold(path: &Path) -> Result<File, Error> {
     let lock = beside(path, ".lock");
     let file = File::options().create(true).truncate(false).write(true).open(&lock).map_err(|e| failed(&lock, &e))?;
-    let _ = file.lock();
-    Ok(file)
+    match file.lock() {
+        Err(e) if e.kind() != ErrorKind::Unsupported => Err(failed(&lock, &e)),
+        _ => Ok(file),
+    }
 }
 
 /// Written whole beside `path` first, then moved there: no one reads half a
@@ -84,14 +86,16 @@ pub(crate) fn failed(path: &Path, e: &std::io::Error) -> Error {
 }
 
 /// Takes away what others may do, and leaves the owner's part as it is. Not
-/// every mount lets this be changed: the key still works then.
+/// every mount lets this be changed: the key still works then, and it is said.
 #[cfg(unix)]
 fn make_private(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(mode) = std::fs::metadata(path).map(|m| m.permissions().mode())
         && mode & 0o077 != 0
     {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o700));
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o700)) {
+            eprintln!("warning: others on this machine may read the key in {}, and that could not be changed: {e}", path.display());
+        }
     }
 }
 
