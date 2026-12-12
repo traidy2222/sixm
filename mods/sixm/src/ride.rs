@@ -525,9 +525,10 @@ struct RideState {
     last_rescue: Option<Instant>,
     exclusive: ExclusiveDrivers,
     local_driver: LocalDriveTracker,
-    /// Exclusive-driver access our own entry set (car, driver), outside the
-    /// per-player tracker in `exclusive`; cleared once that driver has left.
-    entry_override: Option<(Guid, Guid)>,
+    /// Exclusive-driver access our own entries set, by car (the driver given it),
+    /// outside the per-player tracker in `exclusive`. Each is kept until it is
+    /// cleared or its car is confirmed gone, so boarding another car forgets none.
+    entry_overrides: HashMap<Guid, Guid>,
 }
 
 static RIDE: LazyLock<Mutex<RideState>> = LazyLock::new(Default::default);
@@ -682,9 +683,7 @@ pub(crate) fn reset(m: &Mod) {
         s.last_rescue = None;
         s.local_driver.clear();
         let mut vehicles = s.exclusive.clear_all();
-        if let Some((car, _)) = s.entry_override.take() {
-            vehicles.push(car);
-        }
+        vehicles.extend(s.entry_overrides.drain().map(|(car, _)| car));
         vehicles
     };
     for veh in vehicles {
@@ -850,7 +849,7 @@ fn warp_passenger(m: &Mod, me: Guid, car: Guid, seat: i32, driver: Option<Guid>)
     {
         world::make_liked(m, drv);
         if world::set_exclusive_driver(m, car, drv) {
-            ride_state().entry_override = Some((car, drv));
+            ride_state().entry_overrides.insert(car, drv);
         }
     }
     world::end_tasks(m, me);
@@ -876,53 +875,53 @@ fn current_driver(m: &Mod, me: Guid, car: Guid) -> Option<Guid> {
     world::ped_in_seat(m, car, -1).filter(|&d| d != me)
 }
 
-/// What to do with the exclusive access our entry set, given who drives now.
+/// What to do with the exclusive access our entry set on one car.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverrideStep {
     Keep,
-    /// The driver left; the per-player tracker no longer holds the car: clear it.
-    Clear(Guid),
-    /// Forget it without clearing (car gone, or the tracker owns the car now).
+    /// The driver left and the per-player tracker does not hold the car: clear it.
+    Clear,
+    /// Forget it without clearing (car confirmed gone, or the tracker owns it now).
     Forget,
 }
 
+/// `existence` and `seat_driver` are `None` when they could not be read: an
+/// unreadable check keeps the entry for the next tick rather than dropping it.
 fn override_step(
-    entry: Option<(Guid, Guid)>,
-    car_exists: bool,
+    driver: Guid,
+    existence: Option<bool>,
     seat_driver: Option<Option<Guid>>,
     tracker_holds: bool,
-) -> Option<OverrideStep> {
-    let (car, drv) = entry?;
-    Some(if !car_exists {
-        OverrideStep::Forget
-    } else if seat_driver.is_none_or(|d| d == Some(drv)) {
-        // Still at the wheel, or the seat could not be read: keep it for now.
-        OverrideStep::Keep
-    } else if tracker_holds {
-        OverrideStep::Forget
-    } else {
-        OverrideStep::Clear(car)
-    })
+) -> OverrideStep {
+    match existence {
+        Some(false) => OverrideStep::Forget,
+        None => OverrideStep::Keep,
+        Some(true) if seat_driver.is_none_or(|d| d == Some(driver)) => OverrideStep::Keep,
+        Some(true) if tracker_holds => OverrideStep::Forget,
+        Some(true) => OverrideStep::Clear,
+    }
 }
 
-/// Clears the exclusive access our entry set once its driver has left the wheel.
+/// Clears the exclusive access our entries set once each driver has left the
+/// wheel; an entry whose clear fails stays for the next tick.
 fn release_entry_override(m: &Mod) {
-    let Some((car, _)) = ride_state().entry_override else {
-        return;
-    };
-    let exists = world::exists(m, car);
-    let seat_driver = if exists { world::seat_occupant(m, car, -1) } else { Some(None) };
-    let step = {
-        let mut s = ride_state();
-        let held = s.exclusive.still_held(car);
-        let step = override_step(s.entry_override, exists, seat_driver, held);
-        if !matches!(step, Some(OverrideStep::Keep) | None) {
-            s.entry_override = None;
+    let entries: Vec<(Guid, Guid)> = ride_state().entry_overrides.iter().map(|(&c, &d)| (c, d)).collect();
+    for (car, driver) in entries {
+        let existence = world::existence(m, car);
+        let seat_driver = if existence == Some(true) { world::seat_occupant(m, car, -1) } else { None };
+        let held = ride_state().exclusive.still_held(car);
+        let done = match override_step(driver, existence, seat_driver, held) {
+            OverrideStep::Keep => false,
+            OverrideStep::Forget => true,
+            OverrideStep::Clear => world::clear_exclusive_drivers(m, car),
+        };
+        if done {
+            let mut s = ride_state();
+            // Only if no newer entry replaced it meanwhile.
+            if s.entry_overrides.get(&car) == Some(&driver) {
+                s.entry_overrides.remove(&car);
+            }
         }
-        step
-    };
-    if let Some(OverrideStep::Clear(car)) = step {
-        world::clear_exclusive_drivers(m, car);
     }
 }
 
@@ -934,7 +933,7 @@ fn claim_seat(m: &Mod, me: Guid, car: Guid) -> Option<(i32, Option<Guid>)> {
     if let Some(drv) = driver {
         world::make_liked(m, drv);
         if world::set_exclusive_driver(m, car, drv) {
-            ride_state().entry_override = Some((car, drv));
+            ride_state().entry_overrides.insert(car, drv);
         }
     }
     Some((seat, driver))
@@ -2128,7 +2127,7 @@ mod tests {
 
         // First attempt: the friend drives, so our entry gives them exclusive access.
         assert_eq!(claim_seat(&m, me, car).map(|(_, d)| d), Some(Some(friend)));
-        assert_eq!(ride_state().entry_override, Some((car, friend)));
+        assert_eq!(ride_state().entry_overrides.get(&car), Some(&friend));
         let pending = PendingWarp { car, seat: 0, driver: Some(friend), retries_left: WARP_RETRY_TICKS };
 
         // The friend gets out before the retry.
@@ -2147,22 +2146,56 @@ mod tests {
         });
         // The access our entry set is cleared now that its driver has left.
         release_entry_override(&m);
-        assert_eq!(ride_state().entry_override, None);
+        assert!(ride_state().entry_overrides.is_empty());
         assert!(calls_of(n::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS) >= 1);
         reset(&m);
     }
 
     #[test]
-    fn our_entry_access_is_kept_while_its_driver_stays_or_the_seat_is_unread() {
-        let (car, drv, other) = (Guid { low: 1, high: 0 }, Guid { low: 2, high: 0 }, Guid { low: 3, high: 0 });
-        let e = Some((car, drv));
-        assert_eq!(override_step(None, true, Some(None), false), None);
-        assert_eq!(override_step(e, true, Some(Some(drv)), false), Some(OverrideStep::Keep));
-        assert_eq!(override_step(e, true, None, false), Some(OverrideStep::Keep));
-        assert_eq!(override_step(e, true, Some(None), false), Some(OverrideStep::Clear(car)));
-        assert_eq!(override_step(e, true, Some(Some(other)), false), Some(OverrideStep::Clear(car)));
-        assert_eq!(override_step(e, true, Some(None), true), Some(OverrideStep::Forget));
-        assert_eq!(override_step(e, false, Some(None), false), Some(OverrideStep::Forget));
+    fn our_entry_access_is_kept_while_its_driver_stays_or_a_check_is_unread() {
+        let (drv, other) = (Guid { low: 2, high: 0 }, Guid { low: 3, high: 0 });
+        assert_eq!(override_step(drv, Some(true), Some(Some(drv)), false), OverrideStep::Keep);
+        assert_eq!(override_step(drv, Some(true), None, false), OverrideStep::Keep);
+        // An unreadable existence check is not proof the car is gone.
+        assert_eq!(override_step(drv, None, None, false), OverrideStep::Keep);
+        assert_eq!(override_step(drv, Some(true), Some(None), false), OverrideStep::Clear);
+        assert_eq!(override_step(drv, Some(true), Some(Some(other)), false), OverrideStep::Clear);
+        assert_eq!(override_step(drv, Some(true), Some(None), true), OverrideStep::Forget);
+        assert_eq!(override_step(drv, Some(false), None, false), OverrideStep::Forget);
+    }
+
+    #[test]
+    fn switching_cars_keeps_the_first_cars_access_until_its_driver_leaves() {
+        let _guard = RIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Mod::new(&MOCK_API, "ride-switch-cars-test").unwrap();
+        let me = Guid { low: 12, high: 1 };
+        let friend = Guid { low: 22, high: 1 };
+        let (first, second) = (Guid { low: 52, high: 2 }, Guid { low: 53, high: 2 });
+        MOCK.with_borrow_mut(|h| {
+            *h = MockHost::default();
+            h.passengers = Some(3);
+            h.player = Some(me);
+            h.occupants.insert(-1, friend);
+            h.clear_excl_supported = true;
+        });
+        reset(&m);
+        // We ride in the first car, then board a second; the first car's driver
+        // is still at its wheel.
+        assert!(claim_seat(&m, me, first).is_some());
+        assert!(claim_seat(&m, me, second).is_some());
+        MOCK.with_borrow_mut(|h| h.calls.clear());
+        release_entry_override(&m);
+        assert_eq!(ride_state().entry_overrides.get(&first), Some(&friend), "the first car's access was forgotten");
+        assert_eq!(ride_state().entry_overrides.get(&second), Some(&friend));
+        assert_eq!(calls_of(n::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS), 0);
+        // The driver leaves: both cars we set access on are cleared, none forgotten.
+        MOCK.with_borrow_mut(|h| {
+            h.occupants.remove(&-1);
+        });
+        release_entry_override(&m);
+        assert!(ride_state().entry_overrides.is_empty());
+        assert_eq!(calls_of(n::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS), 2);
+        reset(&m);
     }
 
     #[test]
