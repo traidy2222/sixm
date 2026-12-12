@@ -110,8 +110,12 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
     return rec;
   }
 
+  // How many times each command ran, scripts' inner commands included.
+  const ops = new Map();
+
   function execCmd(cmd) {
     const op = String(cmd[0]).toUpperCase();
+    ops.set(op, (ops.get(op) || 0) + 1);
     if (op === "GET") {
       const rec = live(cmd[1]);
       return rec && rec.type === "string" ? rec.value : null;
@@ -170,6 +174,40 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
       const s = getSet(cmd[1]);
       return s ? s.size : 0;
     }
+    if (op === "ZADD") {
+      let rec = live(cmd[1]);
+      if (!rec) {
+        rec = { type: "zset", value: new Map(), until: Infinity };
+        db.set(cmd[1], rec);
+      }
+      let added = 0;
+      for (let i = 2; i < cmd.length; i += 2) {
+        if (!rec.value.has(cmd[i + 1])) added++;
+        rec.value.set(cmd[i + 1], Number(cmd[i]));
+      }
+      return added;
+    }
+    if (op === "ZREM") {
+      const rec = live(cmd[1]);
+      if (!rec) return 0;
+      let removed = 0;
+      for (const m of cmd.slice(2)) if (rec.value.delete(m)) removed++;
+      return removed;
+    }
+    if (op === "ZRANGEBYSCORE") {
+      const rec = live(cmd[1]);
+      if (!rec) return [];
+      const lo = cmd[2] === "-inf" ? -Infinity : Number(cmd[2]);
+      const hi = cmd[3] === "+inf" ? Infinity : Number(cmd[3]);
+      let out = [...rec.value].filter(([, s]) => s >= lo && s <= hi).sort((a, b) => a[1] - b[1]).map(([m]) => m);
+      const li = cmd.findIndex((c) => String(c).toUpperCase() === "LIMIT");
+      if (li !== -1) out = out.slice(Number(cmd[li + 1]), Number(cmd[li + 1]) + Number(cmd[li + 2]));
+      return out;
+    }
+    if (op === "ZCARD") {
+      const rec = live(cmd[1]);
+      return rec ? rec.value.size : 0;
+    }
     if (op === "SISMEMBER") {
       const s = getSet(cmd[1]);
       return s && s.has(cmd[2]) ? 1 : 0;
@@ -186,6 +224,7 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
         const cap = Number(argv[1]);
         const rate = Number(argv[2]);
         const ttl = Number(argv[3]);
+        const unit = Number(argv[4]);
         let tokens = cap;
         let lastMs = nowMs;
         const cur = execCmd(["GET", keys[0]]);
@@ -207,13 +246,13 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
           tokens = Math.min(cap, tokens + elapsed * rate);
           lastMs = nowMs;
         }
-        if (tokens >= 1_000_000) {
-          tokens -= 1_000_000;
+        if (tokens >= unit) {
+          tokens -= unit;
           execCmd(["SET", keys[0], `${tokens}:${lastMs}`, "EX", String(ttl)]);
           return [1, 0];
         }
         execCmd(["SET", keys[0], `${tokens}:${lastMs}`, "EX", String(ttl)]);
-        const deficit = 1_000_000 - tokens;
+        const deficit = unit - tokens;
         const waitMs = Math.ceil(deficit / rate);
         return [0, Math.max(1, Math.ceil(waitMs / 1000))];
       }
@@ -231,7 +270,10 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
           beatTimeStr,
           nowSecStr,
           minIntervalStr,
+          nowMsStr,
         ] = argv;
+        const nowMsArg = nowMsStr !== "" && nowMsStr !== undefined ? Number(nowMsStr) : null;
+        const expKey = `${keys[1]}:exp`;
         const ttl = Number(ttlStr);
         const maxServers = Number(maxSrvStr);
         const maxPerIp = Number(maxIpStr);
@@ -286,11 +328,22 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
         }
         if (!existing) {
           let gCount = execCmd(["SCARD", keys[1]]);
-          if (gCount >= maxServers) gCount = pruneAndCount(keys[1]);
+          if (gCount >= maxServers) {
+            if (nowMsArg !== null) {
+              for (const m of execCmd(["ZRANGEBYSCORE", expKey, "-inf", String(nowMsArg), "LIMIT", "0", "512"])) {
+                if (execCmd(["EXISTS", entryPrefix + m]) === 0) {
+                  execCmd(["SREM", keys[1], m]);
+                  execCmd(["ZREM", expKey, m]);
+                }
+              }
+            }
+            gCount = execCmd(["SCARD", keys[1]]);
+          }
           if (gCount >= maxServers) return [0, "global"];
         }
         execCmd(["SET", keys[0], val, "EX", String(ttl)]);
         execCmd(["SADD", keys[1], key]);
+        if (nowMsArg !== null) execCmd(["ZADD", expKey, String(nowMsArg + ttl * 1000), key]);
         if (oldOwner !== null && oldOwner !== ownerIp) {
           execCmd(["SREM", `${ipPrefix}${oldOwner}`, key]);
         }
@@ -321,6 +374,7 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
         const oldOwner = execCmd(["GET", keys[2]]);
         execCmd(["DEL", keys[0], keys[2]]);
         execCmd(["SREM", keys[1], key]);
+        execCmd(["ZREM", `${keys[1]}:exp`, key]);
         if (oldOwner) execCmd(["SREM", `${ipPrefix}${oldOwner}`, key]);
         return [1, "ok"];
       }
@@ -332,6 +386,7 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
           const k = argv[i];
           if (execCmd(["EXISTS", entryPrefix + k]) === 0) {
             removed += execCmd(["SREM", keys[0], k]);
+            execCmd(["ZREM", `${keys[0]}:exp`, k]);
           }
         }
         return removed;
@@ -358,7 +413,7 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
     return new Response(JSON.stringify(out), { status: 200, headers: { "Content-Type": "application/json" } });
   }
 
-  return { fetchImpl, db, execCmd };
+  return { fetchImpl, db, execCmd, ops };
 }
 
 test("readLimits defaults and env overrides", () => {
@@ -507,6 +562,28 @@ test("body limit rejects oversized bodies by UTF-8 byte length", async () => {
 
 // Run the full abuse-limit matrix against both the in-memory store and fake Upstash Redis.
 for (const backend of ["memory", "upstash"]) {
+  test(`[${backend}] a rate of 1 a minute refills exactly one token at 60,000 ms, not before`, async () => {
+    let nowMs = 1_750_000_000_000;
+    const now = () => nowMs;
+    const store = backend === "memory"
+      ? createMemoryStore({ now })
+      : createUpstashStore({ url: "https://fake-upstash.test", token: "test-token", fetchImpl: createFakeUpstash({ now }).fetchImpl, now });
+    const take = () => store.takeToken("hb", "203.0.113.60", 1, 1);
+    assert.deepEqual(await take(), { ok: true });
+    const start = nowMs;
+    nowMs = start + 59_999;
+    const early = await take();
+    assert.equal(early.ok, false, "59,999 ms is not yet a whole token");
+    assert.equal(early.retryAfter, 1, "1 ms short rounds up to a 1 s Retry-After");
+    nowMs = start + 60_000;
+    assert.deepEqual(await take(), { ok: true }, "60,000 ms at 1/min is exactly one token");
+    // The refused try at 59,999 ms took nothing: the next token is due 60 s after the last one.
+    nowMs = start + 119_999;
+    assert.equal((await take()).ok, false);
+    nowMs = start + 120_000;
+    assert.deepEqual(await take(), { ok: true });
+  });
+
   test(`[${backend}] per-IP token bucket limits heartbeats and GET /api/servers and refills over time`, async () => {
     let nowMs = 1_750_000_000_000;
     const now = () => nowMs;
@@ -962,6 +1039,33 @@ test("[upstash] atomic ownership prevents duplicate IP sets across concurrent mo
   } finally {
     setStore(null);
   }
+});
+
+test("[upstash] at the global cap, a new listing checks only listings that have expired", async () => {
+  let nowMs = 1_750_000_000_000;
+  const now = () => nowMs;
+  const fake = createFakeUpstash({ now });
+  const store = createUpstashStore({ url: "https://fake-upstash.test", token: "test-token", fetchImpl: fake.fetchImpl, now });
+  const cap = { maxServers: 2_000, maxServersPerIp: 10_000 };
+  const put = (key) => store.put(key, { key }, KEEP_FOR, { ...cap, ownerIp: "203.0.113.70" });
+
+  // 1,990 listings now, 10 a minute later: the cap is full.
+  for (let i = 0; i < 1_990; i++) assert.deepEqual(await put(`old${i}`), { ok: true });
+  nowMs += 60_000;
+  for (let i = 0; i < 10; i++) assert.deepEqual(await put(`new${i}`), { ok: true });
+  assert.equal((await put("refused")).reason, "global");
+
+  // Once the first 1,990 have expired, a new listing gets in, and the check
+  // touches at most one batch of expired listings, never the live ones.
+  nowMs += (KEEP_FOR - 30) * 1000;
+  fake.ops.clear();
+  assert.deepEqual(await put("fresh"), { ok: true });
+  assert.ok((fake.ops.get("EXISTS") || 0) <= 512, `EXISTS ran ${fake.ops.get("EXISTS")} times`);
+  // The next new listing finds the rest of the expired ones.
+  for (let i = 0; i < 5; i++) assert.deepEqual(await put(`more${i}`), { ok: true });
+  const listed = (await store.all()).map((s) => s.key).sort();
+  assert.equal(listed.length, 16);
+  assert.ok(listed.every((k) => k.startsWith("new") || k === "fresh" || k.startsWith("more")));
 });
 
 test("[upstash] all() cleanup does not drop a listing renewed between MGET and PRUNE_KEYS_LUA", async () => {

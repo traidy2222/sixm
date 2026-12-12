@@ -360,6 +360,7 @@ test("real Upstash Redis executes Lua scripts for caps, rate limits, expiry, own
   } finally {
     const delKeys = [
       `${prefix}keys`,
+      `${prefix}keys:exp`,
       ...[...trackedKeys].flatMap((k) => [`${prefix}srv:${k}`, `${prefix}owner:${k}`]),
       ...[...trackedIps].map((ip) => `${prefix}ip:${ip}`),
       ...trackedBuckets,

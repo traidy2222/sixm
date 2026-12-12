@@ -36,10 +36,16 @@ function envNonNegInt(env, name, fallback) {
   return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
 }
 
-/** Micro-tokens added per millisecond (1 token = 1_000_000 micros). */
-export function refillMicrosPerMs(ratePerMin) {
-  const r = Math.max(1, Math.floor(ratePerMin));
-  return Math.max(1, Math.floor((r * 50) / 3));
+/**
+ * Bucket units in one token. A minute is 60,000 ms, so with a token worth
+ * 60,000 units a rate of N tokens a minute refills exactly N units a
+ * millisecond: no rounding, so 1/min is one token every 60 s, not 62.5 s.
+ */
+export const TOKEN_UNITS = 60_000;
+
+/** Bucket units added per millisecond for a rate in tokens per minute. */
+export function refillUnitsPerMs(ratePerMin) {
+  return Math.max(1, Math.floor(ratePerMin));
 }
 
 /** Read current abuse-limit configuration from environment variables. */
