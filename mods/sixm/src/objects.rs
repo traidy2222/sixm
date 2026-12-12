@@ -104,6 +104,7 @@ struct Local {
     blocked_until: Option<Instant>,
     next_paint_read: Instant,
     paint_playback: crate::vehicle_paint::Playback,
+    local_sync: crate::vehicle_lights::LocalOwnerSync,
 }
 
 struct Objects {
@@ -236,12 +237,14 @@ pub fn unbound_cars(view: &View) -> BTreeMap<u32, Vec<(u64, Vector3)>> {
 pub fn clear(m: &Mod) {
     *street_book()=StreetBook::default(); crate::parked::clear();
     let all: Vec<Local> = std::mem::take(&mut objects().by_id).into_values().collect();
-    for l in all {
+    for mut l in all {
         // A parked car we run is the game's own: it stays.
-        if let Some(g) = l.slot.guid()
-            && !l.street_native && !(l.parked_native && l.parked && l.doing == "ours")
-        {
-            crate::puppets::retire_car(m, g);
+        if let Some(g) = l.slot.guid() {
+            l.copied.stop_horn_and_reset_lights(m, g);
+            crate::vehicle_lights::forget_vehicle(g);
+            if !l.street_native && !(l.parked_native && l.parked && l.doing == "ours") {
+                crate::puppets::retire_car(m, g);
+            }
         }
     }
 }
@@ -283,11 +286,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         ids.iter().filter_map(|id| o.by_id.remove(id)).collect()
     };
     let gone_n = gone.len();
-    for l in gone {
-        if let Some(g) = l.slot.guid()
-            && !l.street_native && !(l.parked_native && l.parked && l.owner == me)
-        {
-            crate::puppets::retire_car(m, g);
+    for mut l in gone {
+        if let Some(g) = l.slot.guid() {
+            l.copied.stop_horn_and_reset_lights(m, g);
+            crate::vehicle_lights::forget_vehicle(g);
+            if !l.street_native && !(l.parked_native && l.parked && l.owner == me) {
+                crate::puppets::retire_car(m, g);
+            }
         }
     }
     phases[0] = began.elapsed();
@@ -376,21 +381,29 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
             Local { slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), steered: None, copied: Default::default(),
-                received: Instant::now(), waited: false, unconfirmed: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default() }
+                received: Instant::now(), waited: false, unconfirmed: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(), local_sync: Default::default() }
         });
         // Taken by a driver, it is parked no more.
         l.parked = net.tag & larp_net::PARKED_TAG != 0;
         if l.owner != net.owner {
             m.log(&format!("objects: {id} now #{}'s{}", net.owner, if net.owner == me { " (ours)" } else { "" }));
+            if let Some(g) = l.slot.guid() {
+                l.copied.stop_horn_and_reset_lights(m, g);
+            }
             l.owner = net.owner;
             l.copied = Default::default();
+            l.local_sync.reset();
         }
         // Where it is: the owner's latest state, else where the server last had it.
         let state = view.object_states.get(id).map(|(s, _)| *s);
         let (pos, heading) = state.map_or((net.pos, net.heading), |s| (s.pos, s.heading));
         let at = Vector3::new(pos[0], pos[1], pos[2]);
         // Ours that the game itself took away is gone, not to be made again.
-        if net.owner == me && (net.street.is_some() || (l.parked && l.parked_native)) && l.slot.guid().is_some_and(|g| world::existence(m, g)==Some(false)) {
+        if net.owner == me && (net.street.is_some() || (l.parked && l.parked_native))
+            && let Some(g) = l.slot.guid()
+            && world::existence(m, g) == Some(false)
+        {
+            crate::vehicle_lights::forget_vehicle(g);
             client.remove_object(*id);
             continue;
         }
@@ -446,6 +459,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         }
         if net.owner == me {
             crate::drive::release(m, veh, false);
+            l.copied.stop_horn_and_reset_lights(m, veh);
             l.doing = "ours";
             // Capture on initial ownership only for now. Do not overwrite the
             // retained owner appearance with a newly generated local copy.
@@ -458,11 +472,34 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     client.vehicle_paint(*id, epoch, net.model, paint);
                 }
             }
-            // A parked car standing still says so once a second.
+            let driving_here = player.is_some_and(|p| {
+                world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1)
+            });
+            let read_switches = |driver_ped: Option<Guid>| crate::vehicle_lights::VehicleSwitchSample {
+                doors: world::open_doors(m, veh),
+                engine: world::engine_running(m, veh),
+                lights: crate::vehicle_lights::sample_local(m, veh, driver_ped, now),
+            };
+            let post_exit_sample = if driving_here {
+                None
+            } else {
+                let other_driver = matches!(world::seat_occupant(m, veh, -1), Some(Some(_)));
+                l.local_sync.poll_post_exit(veh, other_driver, now, || read_switches(None))
+            };
+            // A parked car standing still says so once a second, unless post-exit grace
+            // spotted a door/lights change or scheduled a 250 ms settle tick.
             let every = if l.parked && world::speed(m, veh) < 0.3 { Duration::from_secs(1) } else { SEND_EVERY };
-            if l.last_sent.is_none_or(|t| t.elapsed() >= every)
+            let send_due = post_exit_sample.is_some() || l.last_sent.is_none_or(|t| t.elapsed() >= every);
+            if send_due
                 && let Some(c) = game::coords(m, veh)
             {
+                let switches = post_exit_sample.unwrap_or_else(|| {
+                    let sample = read_switches(driving_here.then_some(player).flatten());
+                    if driving_here {
+                        l.local_sync.note_driver_sample(veh, sample);
+                    }
+                    sample
+                });
                 let vel = world::velocity(m, veh);
                 let mut s = PlayerState {
                     time: start.elapsed().as_millis() as u32,
@@ -471,8 +508,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     speed: world::speed(m, veh),
                     velocity: [vel.x, vel.y, vel.z],
                     vehicle: net.model,
+                    doors: switches.doors,
+                    lights: switches.lights,
                     ..PlayerState::default()
                 };
+                if switches.engine {
+                    s.flags |= larp_net::flags::ENGINE;
+                }
                 if let Some(r) = world::rotation(m, veh) {
                     (s.pitch, s.roll) = (r.x, r.y);
                     if crate::flight::flies(m, s.vehicle) {
@@ -480,7 +522,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     }
                 }
                 s.aim = crate::damage::of(m, veh);
-                if player.is_some_and(|p| world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1)) {
+                if driving_here {
                     s.aim[1] = crate::drive::read(m);
                     s.driver_inputs = crate::drive::read_inputs(m, veh, net.model);
                 }
@@ -489,7 +531,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 s.seq = o.seq;
                 drop(o);
                 client.send_object_state(*id, s);
-                l.last_sent = Some(Instant::now());
+                l.last_sent = Some(now);
             }
         } else {
             if manual(net) && let Some(paint) = net.paint {
@@ -510,6 +552,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 && !crate::ride::is_remotely_driven(m, view, veh, Some(*id));
             if driving {
                 crate::drive::release(m, veh, false);
+                l.copied.stop_horn_and_reset_lights(m, veh);
                 l.doing = "asked for (we drive it)";
                 if l.asked_take.is_none_or(|t| t.elapsed() >= TAKE_EVERY) {
                     client.take(*id);
@@ -517,7 +560,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 }
             } else if let Some(s) = state {
                 let slow_window = l.parked && l.steered.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-                let settled = slow_window && s.speed < 0.3 && parked_copy_settled(
+                let settled = slow_window && s.speed < 0.3 && l.copied.switches_match(veh, &s) && parked_copy_settled(
                     s.speed, game::coords(m, veh).map(|c| c.distance(at)),
                     world::velocity_read(m, veh).map(|v| v.x.hypot(v.y).hypot(v.z)));
                 if !settled {
