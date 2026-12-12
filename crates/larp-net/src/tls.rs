@@ -11,8 +11,8 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
-use crate::Error;
 use crate::proto::{ALPN, VERSION};
+use crate::{Error, keyfile};
 
 #[allow(deprecated)] // ring has no post-quantum key exchange; fine for this.
 fn provider() -> Arc<CryptoProvider> {
@@ -56,8 +56,9 @@ pub(crate) fn server_config(keep: Option<&std::path::Path>, introduce: bool) -> 
     Ok((config, cert_der, key_der))
 }
 
-/// The certificate and its key (DER), read from `keep` or made (and written
-/// there).
+/// The certificate and its key (DER), read from `keep` or, when one of them
+/// is not there, made (and written there). Players' games know the server by
+/// this certificate: one that can't be read is an error, not a new one.
 fn certificate(keep: Option<&std::path::Path>) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let key_path = keep.map(|p| {
         let mut k = p.as_os_str().to_owned();
@@ -65,15 +66,27 @@ fn certificate(keep: Option<&std::path::Path>) -> Result<(Vec<u8>, Vec<u8>), Err
         std::path::PathBuf::from(k)
     });
     if let (Some(c), Some(k)) = (keep, &key_path)
-        && let (Ok(cert), Ok(key)) = (std::fs::read(c), std::fs::read(k))
+        && let Some(key) = keyfile::read(k).map_err(|e| Error::Io(format!("{}: {e}", k.display())))?
     {
-        return Ok((cert, key));
+        match std::fs::read(c) {
+            Ok(cert) => return Ok((cert, key)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(format!("{}: the certificate is there but can't be read, and is left as it is: {e}", c.display()))),
+        }
     }
     let made = rcgen::generate_simple_self_signed(vec!["sixm".to_owned()]).map_err(|e| Error::Tls(e.to_string()))?;
     let (cert, key) = (made.cert.der().to_vec(), made.signing_key.serialize_der());
     if let (Some(c), Some(k)) = (keep, &key_path) {
-        std::fs::write(c, &cert).map_err(|e| Error::Io(format!("{}: {e}", c.display())))?;
-        std::fs::write(k, &key).map_err(|e| Error::Io(format!("{}: {e}", k.display())))?;
+        // Either is no use without the other.
+        let failed = |p: &std::path::Path, e: String| Error::Io(format!("{}: {e}", p.display()));
+        match std::fs::remove_file(k) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(k, e.to_string())),
+            _ => {}
+        }
+        if !keyfile::write_new(k, &key).map_err(|e| failed(k, e.to_string()))? {
+            return Err(failed(k, "another server is making one here".into()));
+        }
+        std::fs::write(c, &cert).map_err(|e| failed(c, e.to_string()))?;
     }
     Ok((cert, key))
 }
@@ -178,4 +191,35 @@ fn alpns() -> Vec<Vec<u8>> {
     let mut out = vec![ALPN.to_vec()];
     out.extend((1..VERSION).rev().map(|v| format!("sixm/{v}").into_bytes()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_certificate_stays_the_servers_own() {
+        let dir = keyfile::tests::folder("certificate");
+        let (cert, key) = (dir.join("a.cert"), dir.join("a.cert.key"));
+        let made = certificate(Some(&cert)).unwrap();
+        assert_eq!(certificate(Some(&cert)).unwrap(), made);
+
+        // There but unreadable (a folder in its place): kept, and said.
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        assert!(certificate(Some(&cert)).is_err());
+        assert_eq!(std::fs::read(&cert).unwrap(), made.0);
+        std::fs::remove_dir(&key).unwrap();
+        std::fs::write(&key, &made.1).unwrap();
+        std::fs::remove_file(&cert).unwrap();
+        std::fs::create_dir(&cert).unwrap();
+        assert!(certificate(Some(&cert)).is_err());
+        assert_eq!(std::fs::read(&key).unwrap(), made.1);
+
+        // Half a pair is no use: both are made again, and then stay.
+        std::fs::remove_dir(&cert).unwrap();
+        let again = certificate(Some(&cert)).unwrap();
+        assert_ne!(again, made);
+        assert_eq!(certificate(Some(&cert)).unwrap(), again);
+    }
 }
