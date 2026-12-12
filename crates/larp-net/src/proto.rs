@@ -4,7 +4,7 @@
 //! little-endian `u32` length and then that much JSON. Positions and the
 //! like go as QUIC datagrams (unreliable, unordered), packed by hand: see
 //! [`Datagram`].
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle.rs & docs/research/carinput/NOTES.md, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle.rs & docs/research/carinput/NOTES.md, by TideOPL, GPL-3.0-or-later.
 
 use serde::{Deserialize, Serialize};
 

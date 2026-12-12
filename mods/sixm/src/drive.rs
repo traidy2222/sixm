@@ -3,7 +3,7 @@
 //!
 //! Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples),
 //! crates/gottwoapples-game/src/vehicle/{read,apply}.rs & docs/research/carinput/NOTES.md,
-//! by TideOPL and contributors, GPL-3.0-or-later.
+//! by TideOPL, GPL-3.0-or-later.
 //!
 //! Newer builds read the four resolved controls (`steering`, `throttle`,
 //! `brake`, `handbrake`) from a Road/Bike vehicle's control-input component
