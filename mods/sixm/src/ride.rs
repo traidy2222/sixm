@@ -1077,8 +1077,8 @@ pub fn tick(m: &Mod) {
     guard_driver_seat(m);
     if keys::pressed(m, keys::Action::Ride) && !crate::resources::holding_input() {
         match get_in(m) {
-            Ok(done) => m.notify(&done, 2000),
-            Err(e) => m.notify(&e, 3000),
+            Ok(done) => crate::ui::notify(&m, &done, 2000),
+            Err(e) => crate::ui::notify(&m, &e, 3000),
         }
     }
 }
