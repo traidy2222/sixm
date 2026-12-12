@@ -223,7 +223,28 @@ fn dispatch_controls(
     release_component: impl FnOnce(bool),
     apply_legacy_brake: impl FnOnce(Option<bool>),
 ) -> Option<f32> {
-    let leave_parked = s.flags & flags::ENGINE == 0 && s.speed <= 1.0;
+    dispatch_controls_with(road_model, force, true, s, guessed, apply_component, release_component, apply_legacy_brake)
+}
+
+/// Whether a release may leave a stopped, engine-off car parked (handbrake on):
+/// only once we know the local player is not driving it. While that is unknown
+/// the release is neutral, so a local takeover is never left holding a brake.
+pub fn may_leave_parked(local_driver: Option<bool>) -> bool {
+    local_driver == Some(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_controls_with(
+    road_model: bool,
+    force: bool,
+    park_ok: bool,
+    s: &PlayerState,
+    guessed: f32,
+    apply_component: impl FnOnce(DriverInputs) -> bool,
+    release_component: impl FnOnce(bool),
+    apply_legacy_brake: impl FnOnce(Option<bool>),
+) -> Option<f32> {
+    let leave_parked = park_ok && s.flags & flags::ENGINE == 0 && s.speed <= 1.0;
     if !force {
         // Stale owner or a local driver we cannot rule out: write no inputs,
         // and let go of any SixM still holds on the car.
@@ -261,9 +282,10 @@ fn dispatch_controls(
 /// Writes nothing, and releases what SixM holds, unless [`may_force`].
 pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading_dead_band: f32, fresh_owner: bool, local_driver: Option<bool>) {
     let road_model = !crate::flight::flies(m, s.vehicle) && !crate::flight::floats(m, s.vehicle);
-    let Some(angle) = dispatch_controls(
+    let Some(angle) = dispatch_controls_with(
         road_model,
         may_force(fresh_owner, local_driver),
+        may_leave_parked(local_driver),
         s,
         guessed,
         |inputs| crate::carinput::apply(m, veh, inputs),
@@ -724,6 +746,33 @@ mod tests {
         }
         assert_eq!(attempts, BRAKE_RELEASE_TRIES);
         assert!(brakes.last.is_empty() && brakes.retries.is_empty());
+    }
+
+    #[test]
+    fn a_handoff_with_unknown_local_authority_releases_a_parked_car_neutrally() {
+        // A stopped, engine-off car while ownership changes hands.
+        let s = PlayerState { speed: 0.0, flags: 0, ..PlayerState::default() };
+        let release = |local_driver: Option<bool>, fresh: bool| {
+            let mut parked = None;
+            let out = dispatch_controls_with(
+                true,
+                may_force(fresh, local_driver),
+                may_leave_parked(local_driver),
+                &s,
+                0.0,
+                |_| panic!("nothing is forced"),
+                |leave_parked| parked = Some(leave_parked),
+                |requested| assert_eq!(requested, None),
+            );
+            assert_eq!(out, None);
+            parked.expect("released")
+        };
+        // Unknown who drives here, or we are taking over: neutral, no handbrake left on.
+        assert!(!release(None, true));
+        assert!(!release(None, false));
+        assert!(!release(Some(true), true));
+        // Known not to be ours and the owner has gone quiet: it may stay parked.
+        assert!(release(Some(false), false));
     }
 
     #[test]

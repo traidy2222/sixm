@@ -3277,7 +3277,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     let protect = local_rider || occupied.is_none();
     crate::damage::follow(m, veh, s);
     if crate::damage::wrecked(s) {
-        crate::drive::release(m, veh, true);
+        crate::drive::release(m, veh, crate::drive::may_leave_parked(local_driver));
         if p.engine != Some(false) { world::set_engine(m, veh, false); p.engine = Some(false); }
         p.ambient_burst = None;
         p.doing = "replica wreck (no blast)";
@@ -3536,7 +3536,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
         if p.yields == 0 { m.log(&format!("puppet: vehicle {why}")); }
         p.yields += 1;
         p.ambient_burst = None;
-        crate::drive::release(m, veh, true);
+        crate::drive::release(m, veh, crate::drive::may_leave_parked(local_driver));
         world::set_velocity(m, veh, Vector3::new(0.0, 0.0, 0.0));
         p.doing = why;
         return;
