@@ -724,7 +724,7 @@ pub fn tick(m: &Mod) {
     if let Some((join, accepted)) = with(|s| s.join_result(connected, Instant::now())) {
         let (_, name) = mode(&join.server.listing.name);
         if accepted {
-            m.notify(
+            crate::ui::notify(&m, 
                 &format!(
                     "sixm: you are in {name}  ({}: servers)",
                     keys::name(m, keys::Action::Menu)
@@ -766,7 +766,7 @@ pub fn tick(m: &Mod) {
             crate::directory::Visible::Waiting => opening_directory(m),
             crate::directory::Visible::Released => set_open(m,false),
             crate::directory::Visible::Failed(_) => {
-                m.notify("SixM settings needs the browser. Use voice or bind in F9 as a fallback.",5000);
+                crate::ui::notify(&m, "SixM settings needs the browser. Use voice or bind in F9 as a fallback.",5000);
                 set_open(m,false);
             }
         }

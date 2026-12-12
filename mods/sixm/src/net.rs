@@ -589,11 +589,11 @@ pub fn tick(m: &Mod) {
             match &e {
                 Event::Refused(reason) => {
                     crate::menu::refused(reason);
-                    m.notify(&format!("sixm: {e}"), 5000);
+                    crate::ui::notify(&m, &format!("sixm: {e}"), 5000);
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Warn);
                 }
                 Event::Connected { .. } => {
-                    m.notify(&format!("sixm: {e}"), 3000);
+                    crate::ui::notify(&m, &format!("sixm: {e}"), 3000);
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Good);
                 }
                 Event::Joined(_) | Event::Left(_) => console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Dim),
@@ -636,9 +636,9 @@ pub fn tick(m: &Mod) {
         };
         if hopeless || n.server.is_none() {
             n.server = None;
-            m.notify(&format!("sixm: disconnected: {why}"), 5000);
+            crate::ui::notify(&m, &format!("sixm: disconnected: {why}"), 5000);
         } else {
-            m.notify(&format!("sixm: disconnected ({why}); trying again in {} s", wait.as_secs()), 5000);
+            crate::ui::notify(&m, &format!("sixm: disconnected ({why}); trying again in {} s", wait.as_secs()), 5000);
             n.retry = Some((Instant::now() + wait, wait));
         }
         drop(n);

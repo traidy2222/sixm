@@ -218,6 +218,134 @@ pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
     }
 }
 
+/// A notification: what it says and how long it shows.
+pub struct Toast {
+    text: String,
+    from: std::time::Instant,
+    lasts: std::time::Duration,
+}
+
+impl Toast {
+    pub fn over(&self, now: std::time::Instant) -> bool {
+        now.duration_since(self.from) >= self.lasts
+    }
+
+    /// 0 to 1: in over a fifth of a second, out over the last half second.
+    fn shown(&self, now: std::time::Instant) -> f32 {
+        let age = now.duration_since(self.from).as_secs_f32();
+        let left = self.lasts.as_secs_f32() - age;
+        (age / 0.2).min(left / 0.5).clamp(0.0, 1.0)
+    }
+}
+
+/// The most notifications shown at once; older ones go first.
+const TOASTS: usize = 4;
+
+/// Adds a notification: `sixm:` before it goes (the card says SixM), and
+/// the same one again only shows longer.
+pub fn add_toast(toasts: &mut Vec<Toast>, text: &str, ms: u32) {
+    let text = strip_prefix(text).chars().take(300).collect::<String>();
+    let lasts = std::time::Duration::from_millis(u64::from(ms.clamp(1000, 20_000)));
+    let now = std::time::Instant::now();
+    if let Some(same) = toasts.iter_mut().find(|t| t.text == text) {
+        // Kept fully shown: no second fade in.
+        same.from = now
+            .checked_sub(std::time::Duration::from_millis(250))
+            .unwrap_or(now);
+        same.lasts = lasts + std::time::Duration::from_millis(250);
+        return;
+    }
+    toasts.push(Toast {
+        text,
+        from: now,
+        lasts,
+    });
+    if toasts.len() > TOASTS {
+        toasts.remove(0);
+    }
+}
+
+fn strip_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    for prefix in ["sixm:", "SixM:", "SIXM:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+/// The notifications on the right of the screen, the newest lowest, just
+/// below the middle of its height.
+pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
+    if toasts.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let screen = ui.max_rect();
+    let painter = ui.painter();
+    let margin = (screen.width() * 0.015).max(16.0);
+    let width = (screen.width() * 0.28).clamp(300.0, 460.0);
+    let body = FontId::proportional(15.0);
+    let label = FontId::proportional(11.0);
+    let mut bottom = screen.top() + screen.height() * 0.62;
+    for toast in toasts.iter().rev() {
+        let fade = toast.shown(now);
+        if fade <= 0.0 {
+            continue;
+        }
+        let alpha = |c: Color32| c.gamma_multiply(fade);
+        let galley = painter.layout(
+            toast.text.clone(),
+            body.clone(),
+            alpha(Color32::from_gray(235)),
+            width - 34.0,
+        );
+        let height = galley.size().y + 8.0 + 14.0 + 4.0 + 12.0;
+        // Slides in from the right as it fades in.
+        let slide = (1.0 - fade) * 24.0;
+        let rect = Rect::from_min_size(
+            egui::pos2(screen.right() - margin - width + slide, bottom - height),
+            vec2(width, height),
+        )
+        .round();
+        painter.rect_filled(
+            rect,
+            8.0,
+            alpha(Color32::from_rgba_unmultiplied(18, 18, 24, 235)),
+        );
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, alpha(Color32::from_white_alpha(28))),
+            egui::StrokeKind::Inside,
+        );
+        let bar = Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(4.0, rect.height() - 20.0));
+        painter.rect_filled(bar, 2.0, alpha(PINK));
+        let x = rect.left() + 18.0;
+        painter.text(
+            egui::pos2(x, rect.top() + 8.0),
+            egui::Align2::LEFT_TOP,
+            "SIXM",
+            label.clone(),
+            alpha(PINK),
+        );
+        painter.galley(
+            egui::pos2(x, rect.top() + 8.0 + 14.0 + 4.0),
+            galley,
+            Color32::WHITE,
+        );
+        // A thin line of the time left.
+        let left = 1.0 - now.duration_since(toast.from).as_secs_f32() / toast.lasts.as_secs_f32();
+        let line = Rect::from_min_size(
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 4.0),
+            vec2((rect.width() - 16.0) * left.clamp(0.0, 1.0), 2.0),
+        );
+        painter.rect_filled(line, 1.0, alpha(PINK.gamma_multiply(0.5)));
+        bottom = rect.top() - 8.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +359,23 @@ mod tests {
         let hud = place(Surface::Hud, screen, size);
         assert!(hud.right() <= screen.right() && hud.left() > 1000.0 && hud.top() < 100.0);
         assert_eq!(height(&Band::Head, 20.0), 40.0);
+    }
+
+    #[test]
+    fn notifications_lose_the_prefix_and_do_not_pile_up() {
+        let mut toasts = Vec::new();
+        add_toast(&mut toasts, "sixm: you are in Test (Free Roam)", 5000);
+        assert_eq!(toasts[0].text, "you are in Test (Free Roam)");
+        add_toast(&mut toasts, "sixm: you are in Test (Free Roam)", 5000);
+        assert_eq!(toasts.len(), 1, "the same one again is one");
+        for n in 0..6 {
+            add_toast(&mut toasts, &format!("note {n}"), 2000);
+        }
+        assert_eq!(toasts.len(), TOASTS);
+        assert_eq!(toasts.last().unwrap().text, "note 5", "the newest stays");
+        assert_eq!(
+            strip_prefix("SixM: your car is ready."),
+            "your car is ready."
+        );
     }
 }

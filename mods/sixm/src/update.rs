@@ -193,7 +193,7 @@ pub fn tick(m: &Mod, playing: bool) {
             m.log(&format!("update: {note}"));
         }
         if notify {
-            m.notify(&note, 8000);
+            crate::ui::notify(&m, &note, 8000);
         }
         if apply {
             install_waiting(m);
@@ -254,7 +254,7 @@ fn install_waiting(m: &Mod) {
         Ok(()) => {
             state().install_failed=false;
             say(m, format!("build {build} written to disk; waiting for the game to reload it"));
-            m.notify(&format!("SixM build {build} installed; reloading"), 6000);
+            crate::ui::notify(&m, &format!("SixM build {build} installed; reloading"), 6000);
         }
         Err(e) => {
             let mut s=state();

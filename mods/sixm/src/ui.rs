@@ -45,6 +45,8 @@ struct Ui {
     notice: Option<(String, std::time::Instant)>,
     /// The note was shown once (the runner's own text taken away).
     greeted: bool,
+    /// Notifications shown now, oldest first.
+    toasts: Vec<panels::Toast>,
 }
 
 static UI: Mutex<Option<Ui>> = Mutex::new(None);
@@ -76,6 +78,7 @@ pub fn start(m: &Mod) {
                 shown: false,
                 notice: None,
                 greeted: false,
+                toasts: Vec::new(),
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -158,6 +161,17 @@ fn clear_host_banner(m: &Mod) {
     }
 }
 
+/// Tells the player something for `ms` milliseconds: a card drawn with
+/// egui, or the runner's text where egui does not draw.
+pub fn notify(m: &Mod, text: &str, ms: u32) {
+    if !usable(m) {
+        return m.notify(text, ms);
+    }
+    if let Some(u) = ui().as_mut() {
+        panels::add_toast(&mut u.toasts, text, ms);
+    }
+}
+
 /// Whole wheel notches turned since the last tick, up positive.
 pub fn take_wheel_notches() -> i32 {
     mouse::take_tick_wheel()
@@ -193,9 +207,11 @@ pub fn end_tick(m: &Mod) {
         {
             u.notice = None;
         }
+        let now = std::time::Instant::now();
+        u.toasts.retain(|t| !t.over(now));
         (
             std::mem::take(&mut u.drew),
-            u.panels.iter().any(Option::is_some) || u.notice.is_some(),
+            u.panels.iter().any(Option::is_some) || u.notice.is_some() || !u.toasts.is_empty(),
             u.shown,
         )
     };
@@ -512,6 +528,7 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
             panels::notice(ui, key, (left.as_secs_f32() / 1.5).min(1.0));
         }
         build(ui, u, &dir);
+        panels::toasts(ui, &u.toasts);
         if screen {
             browser::cursor(ui);
         }
