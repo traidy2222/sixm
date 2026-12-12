@@ -265,11 +265,14 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
         const hasIp = Boolean(ownerIp);
         const ipKey = hasIp ? (keys[3] || `${ipPrefix}${ownerIp}`) : null;
 
-        const pruneAndCount = (setKey) => {
+        const ownerPrefix = keys[2].slice(0, keys[2].length - key.length);
+        const pruneAndCount = (setKey, setIp = null) => {
           const members = execCmd(["SMEMBERS", setKey]);
           let liveCount = 0;
           for (const m of members) {
-            if (execCmd(["EXISTS", entryPrefix + m]) === 1) liveCount++;
+            let keep = execCmd(["EXISTS", entryPrefix + m]) === 1;
+            if (keep && setIp !== null) keep = execCmd(["GET", ownerPrefix + m]) === setIp;
+            if (keep) liveCount++;
             else execCmd(["SREM", setKey, m]);
           }
           return liveCount;
@@ -278,7 +281,7 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
         const sameIp = existing && hasIp && (oldOwner === ownerIp || execCmd(["SISMEMBER", ipKey, key]) === 1);
         if (ipKey !== null && !sameIp) {
           let ipCount = execCmd(["SCARD", ipKey]);
-          if (ipCount >= maxPerIp) ipCount = pruneAndCount(ipKey);
+          if (ipCount >= maxPerIp) ipCount = pruneAndCount(ipKey, ownerIp);
           if (ipCount >= maxPerIp) return [0, "ip"];
         }
         if (!existing) {
@@ -629,6 +632,36 @@ for (const backend of ["memory", "upstash"]) {
         // Expiring all servers frees IP A's slots (prunes stale entries in Redis).
         nowMs += (KEEP_FOR + 5) * 1000;
         assert.equal((await POST(beat(server(), listing, t(), { "x-real-ip": "203.0.113.40" }))).status, 200);
+      });
+    } finally {
+      setStore(null);
+    }
+  });
+
+  test(`[${backend}] a listing that expired on one IP and came back on another does not count against the first`, async () => {
+    let nowMs = 1_750_000_000_000;
+    const now = () => nowMs;
+    if (backend === "memory") {
+      setStore(createMemoryStore({ now }));
+    } else {
+      const fake = createFakeUpstash({ now });
+      setStore(createUpstashStore({ url: "https://fake-upstash.test", token: "test-token", fetchImpl: fake.fetchImpl, now }));
+    }
+    try {
+      await withEnv({ MAX_SERVERS_PER_IP: "1", MAX_SERVERS: "10", HEARTBEAT_BURST: "50", HEARTBEAT_RATE_PER_MIN: "600" }, async () => {
+        const t = () => Math.floor(nowMs / 1000);
+        const a = "203.0.113.50";
+        const b = "203.0.113.51";
+        const moved = server();
+        assert.equal((await POST(beat(moved, listing, t(), { "x-real-ip": a }))).status, 200);
+        // It expires on A; A's set outlives it by a minute.
+        nowMs += (KEEP_FOR + 5) * 1000;
+        // Back from B inside that minute.
+        assert.equal((await POST(beat(moved, listing, t(), { "x-real-ip": b }))).status, 200);
+        // A owns nothing live, so a new server from A fits under a cap of 1.
+        assert.equal((await POST(beat(server(), listing, t(), { "x-real-ip": a }))).status, 200);
+        // And B is full with the one that moved.
+        assert.equal((await POST(beat(server(), listing, t(), { "x-real-ip": b }))).status, 429);
       });
     } finally {
       setStore(null);

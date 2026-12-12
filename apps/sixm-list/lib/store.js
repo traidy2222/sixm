@@ -129,11 +129,22 @@ if has_ip then
   ip_key = KEYS[4] or (ip_prefix .. owner_ip)
 end
 
-local function prune_and_count(set_key)
+-- The owner keys share KEYS[3]'s prefix.
+local owner_prefix = string.sub(KEYS[3], 1, #KEYS[3] - #key)
+
+-- Counts the set's live members and drops the rest. For a per-IP set
+-- (set_ip given) a member only counts while that IP still owns it: the set
+-- outlives its listings by a minute, so a listing that expired here and came
+-- back from another address must not count against this one.
+local function prune_and_count(set_key, set_ip)
   local members = redis.call('SMEMBERS', set_key)
   local live = 0
   for _, m in ipairs(members) do
-    if redis.call('EXISTS', entry_prefix .. m) == 1 then
+    local keep = redis.call('EXISTS', entry_prefix .. m) == 1
+    if keep and set_ip ~= nil then
+      keep = redis.call('GET', owner_prefix .. m) == set_ip
+    end
+    if keep then
       live = live + 1
     else
       redis.call('SREM', set_key, m)
@@ -147,7 +158,7 @@ local same_ip = existing and has_ip and (old_owner == owner_ip or redis.call('SI
 if ip_key ~= nil and not same_ip then
   local ip_count = redis.call('SCARD', ip_key)
   if ip_count >= max_per_ip then
-    ip_count = prune_and_count(ip_key)
+    ip_count = prune_and_count(ip_key, owner_ip)
   end
   if ip_count >= max_per_ip then
     return {0, 'ip'}
