@@ -594,6 +594,68 @@ pub fn set_one(m: &Mod, body: &Value) -> Result<Value, String> {
     let rows = ACTIONS.iter().enumerate().map(|(i, r)| json!({"id":r.1,"key":p[i].key,"pad":p[i].pad})).collect::<Vec<_>>();
     Ok(json!({"ok":true,"rows":rows,"note":note}))
 }
+/// One action as the settings screen shows it.
+pub struct Setting {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// A control inside menus (up, down, accept, ...), not a shortcut.
+    pub menu_control: bool,
+    pub key: String,
+    pub pad: u32,
+    pub pad_name: String,
+    /// Neither the key nor the button differs from the default.
+    pub default: bool,
+}
+
+/// Every action and what it is bound to now.
+pub fn settings(m: &Mod) -> Vec<Setting> {
+    let p = all(m);
+    ACTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, id, label, key, pad))| Setting {
+            id,
+            label,
+            menu_control: modal(a),
+            key: name_of(p[i].key),
+            pad: p[i].pad,
+            pad_name: pad_label(p[i].pad),
+            default: p[i].key == key && p[i].pad == pad,
+        })
+        .collect()
+}
+
+/// The pad buttons and RB/LB chords an action can have, "Unbound" first.
+pub fn pad_choices() -> Vec<(u32, String)> {
+    let mut pads = vec![(0, pad_label(0))];
+    for &(_, b) in BUTTONS {
+        pads.push((b, pad_label(b)));
+        if b & MODS == 0 {
+            for r in [pad::LEFT_SHOULDER, pad::RIGHT_SHOULDER] {
+                pads.push((b | r, pad_label(b | r)));
+            }
+        }
+    }
+    pads
+}
+
+/// Binds `id`'s key (or, with `pad`, its button) to `value` and saves it;
+/// what to tell the player.
+pub fn set(m: &Mod, id: &str, pad: bool, value: u32) -> Result<String, String> {
+    let answer = set_one(m, &json!({"id": id, "field": if pad { "pad" } else { "key" }, "value": value}))?;
+    Ok(answer["note"].as_str().unwrap_or("Saved.").to_owned())
+}
+
+/// Every binding back to its default, saved.
+pub fn reset(m: &Mod) -> Result<(), String> {
+    save(m, defaults())
+}
+
+/// A key's name as the settings show it.
+pub fn key_name(k: u32) -> String {
+    name_of(k)
+}
+
 pub fn command(m: &Mod, action: Option<&str>, key: Option<&str>) -> Result<String, String> {
     let mut p = all(m);
     if let Some(action) = action {

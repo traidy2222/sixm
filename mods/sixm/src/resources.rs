@@ -175,7 +175,7 @@ fn keep(m: &Mod, b: &Bundle) {
 
 fn say(m: &Mod, text: &str, tone: Tone) {
     m.log(&format!("resources: {text}"));
-    console::line(m, text, tone);
+    console::line_from(m, "resources", text, tone);
 }
 
 /// Once a tick, after the network's: takes the queued events, the keys and
@@ -554,9 +554,10 @@ impl Runtime {
         self.stop(m, &name);
         let made = (|| -> Result<Vm, String> {
             let log_m = m.clone();
+            let channel = name.clone();
             let vm = Vm::new(&name, Limits::CLIENT, move |l| {
                 log_m.log(&l);
-                console::line(&log_m, &l, Tone::Text);
+                console::line_from(&log_m, &channel, &l, Tone::Text);
             })?;
             self.api(m, &vm, &b)?;
             if name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER) {

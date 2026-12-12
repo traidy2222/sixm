@@ -6,7 +6,9 @@
 //! the one shown before (the page, or the panel of text).
 
 pub mod browser;
+pub mod console;
 pub mod list;
+pub mod settings;
 pub mod store;
 
 use std::sync::Mutex;
@@ -30,6 +32,8 @@ struct Ui {
     held: [bool; 2],
     said_error: bool,
     browser: browser::State,
+    settings: settings::State,
+    console: console::State,
 }
 
 static UI: Mutex<Option<Ui>> = Mutex::new(None);
@@ -54,6 +58,8 @@ pub fn start(m: &Mod) {
                 held: [false; 2],
                 said_error: false,
                 browser: browser::State::load(&dir),
+                settings: settings::State::default(),
+                console: console::State::default(),
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -293,14 +299,71 @@ mod tests {
 /// Builds the browser for this frame from `view` and hands it to be drawn.
 /// What the player asked for comes back.
 pub fn browse(m: &Mod, view: &browser::View) -> Vec<browser::Action> {
+    let mut actions = Vec::new();
+    frame(m, |ui, u, dir| {
+        actions.clear();
+        u.browser.show(ui, view, dir, &mut actions);
+    });
+    actions
+}
+
+/// Builds the key settings for this frame; what the player changed comes back.
+pub fn settings(m: &Mod, view: &settings::View) -> Vec<settings::Action> {
+    let mut actions = Vec::new();
+    // A key being chosen is taken before anything else sees it.
+    let chosen = with_settings(|s| s.waiting().is_some())
+        .unwrap_or(false)
+        .then(|| settings::pressed_key(m))
+        .flatten();
+    frame(m, |ui, u, dir| {
+        actions.clear();
+        u.settings
+            .show(ui, view, &mut u.browser, dir, chosen, &mut actions);
+    });
+    CHOOSING.store(
+        with_settings(|s| s.waiting().is_some()).unwrap_or(false),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    actions
+}
+
+/// Builds the console for this frame; a line to run comes back.
+pub fn console(m: &Mod, view: &console::View) -> Vec<console::Action> {
+    let mut actions = Vec::new();
+    frame(m, |ui, u, _| {
+        actions.clear();
+        u.console.show(ui, view, &mut actions);
+    });
+    actions
+}
+
+/// Whether the settings are waiting for a key to bind: that key does
+/// nothing else (it does not open or close anything).
+pub fn choosing_key() -> bool {
+    CHOOSING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Leaves any key choice (the settings were closed).
+pub fn stop_choosing() {
+    CHOOSING.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = with_settings(settings::State::cancel);
+}
+
+static CHOOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn with_settings<R>(f: impl FnOnce(&mut settings::State) -> R) -> Option<R> {
+    ui().as_mut().map(|u| f(&mut u.settings))
+}
+
+/// One frame of the interface: the size, the input, `build`, the cursor;
+/// handed to be drawn.
+/// `build` may run more than once in a frame (egui asks for another pass):
+/// it starts from nothing each time.
+fn frame(m: &Mod, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &std::path::Path)) {
     let mut held = ui();
-    let Some(u) = held.as_mut() else {
-        return Vec::new();
-    };
+    let Some(u) = held.as_mut() else { return };
     let status = sixm_egui::status();
-    let Some(size) = status.size else {
-        return Vec::new();
-    };
+    let Some(size) = status.size else { return };
     // Ctrl and + or - (or 0 for the default) change the size while it is shown.
     if m.key_down(CONTROL) {
         let now = u.browser.size();
@@ -322,11 +385,9 @@ pub fn browse(m: &Mod, view: &browser::View) -> Vec<browser::Action> {
     let raw = input(m, u, size, status.window, points);
     let context = u.context.clone();
     context.set_pixels_per_point(points);
-    let mut actions = Vec::new();
     let dir = m.data_dir();
-    let browser = &mut u.browser;
     let output = context.run_ui(raw, |ui| {
-        browser.show(ui, view, &dir, &mut actions);
+        build(ui, u, &dir);
         browser::cursor(ui);
     });
     let primitives = context.tessellate(output.shapes, output.pixels_per_point);
@@ -335,7 +396,6 @@ pub fn browse(m: &Mod, view: &browser::View) -> Vec<browser::Action> {
         textures: output.textures_delta,
         pixels_per_point: output.pixels_per_point,
     });
-    actions
 }
 
 /// The mouse and the clipboard, read from Windows.

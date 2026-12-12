@@ -174,6 +174,21 @@ walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | h
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
 update [now] (this build; load a newer one) | story [on|off] (switch between story mode and free roam; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | drop <id> | fights | spawnpoint [clear]";
 
+/// Every command in [`HELP`]: its name and how it is used (a command with
+/// two forms is there twice).
+pub(crate) fn commands() -> Vec<(String, String)> {
+    HELP.trim_start_matches("sixm:")
+        .split(" | ")
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            let (name, usage) = entry.split_once(' ').unwrap_or((entry, ""));
+            let name = name.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .then(|| (name.to_ascii_lowercase(), usage.trim().to_owned()))
+        })
+        .collect()
+}
+
 const MODEL_WAIT: Duration = Duration::from_secs(15);
 /// How long a made spawn is looked for.
 const FIND_WAIT: Duration = Duration::from_secs(5);

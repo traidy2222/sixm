@@ -11,11 +11,11 @@ use sixm_egui::egui::{self, Color32, RichText};
 use super::list::{self, Filter, Mode, Sort};
 use super::store::{self, Visit};
 
-const PINK: Color32 = Color32::from_rgb(255, 105, 180);
-const DIM: Color32 = Color32::from_rgb(150, 150, 160);
-const GOOD: Color32 = Color32::from_rgb(120, 210, 140);
-const WARN: Color32 = Color32::from_rgb(240, 190, 90);
-const RED: Color32 = Color32::from_rgb(236, 96, 96);
+pub(super) const PINK: Color32 = Color32::from_rgb(255, 105, 180);
+pub(super) const DIM: Color32 = Color32::from_rgb(150, 150, 160);
+pub(super) const GOOD: Color32 = Color32::from_rgb(120, 210, 140);
+pub(super) const WARN: Color32 = Color32::from_rgb(240, 190, 90);
+pub(super) const RED: Color32 = Color32::from_rgb(236, 96, 96);
 
 /// The name being asked for.
 pub struct Naming<'a> {
@@ -169,8 +169,38 @@ fn players(server: &Listed) -> String {
     }
 }
 
+/// The screen dimmed and the panel in its middle, a fixed size that what
+/// is in it never makes grow; the panel's rectangle.
+pub(super) fn panel(ui: &mut egui::Ui) -> egui::Rect {
+    let screen = ui.max_rect();
+    ui.painter()
+        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    let size = egui::vec2(
+        (screen.width() - 60.0).min(1280.0),
+        (screen.height() - 60.0).min(760.0),
+    );
+    let panel = egui::Rect::from_center_size(screen.center(), size).round();
+    let painter = ui.painter();
+    painter.rect_filled(
+        panel,
+        10.0,
+        Color32::from_rgba_unmultiplied(22, 22, 28, 245),
+    );
+    painter.rect_stroke(
+        panel,
+        10.0,
+        egui::Stroke::new(1.0, Color32::from_gray(70)),
+        egui::StrokeKind::Inside,
+    );
+    panel
+}
+
 /// `add` laid out top to bottom in `rect`, and kept inside it.
-fn region<R>(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(super) fn region<R>(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -347,28 +377,7 @@ impl State {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, view: &View, dir: &Path, actions: &mut Vec<Action>) {
-        let screen = ui.max_rect();
-        ui.painter()
-            .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-        // The panel is a fixed size in the middle of the screen; what is in it
-        // never makes it grow.
-        let size = egui::vec2(
-            (screen.width() - 60.0).min(1280.0),
-            (screen.height() - 60.0).min(760.0),
-        );
-        let panel = egui::Rect::from_center_size(screen.center(), size).round();
-        let painter = ui.painter();
-        painter.rect_filled(
-            panel,
-            10.0,
-            Color32::from_rgba_unmultiplied(22, 22, 28, 245),
-        );
-        painter.rect_stroke(
-            panel,
-            10.0,
-            egui::Stroke::new(1.0, Color32::from_gray(70)),
-            egui::StrokeKind::Inside,
-        );
+        let panel = panel(ui);
         region(ui, panel.shrink(20.0), |ui| match &view.naming {
             Some(naming) => self.name_prompt(ui, naming, actions),
             None => {

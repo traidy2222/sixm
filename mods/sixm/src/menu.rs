@@ -102,6 +102,8 @@ struct State {
     directory_retry: Option<Instant>,
     /// The browser is drawn with egui this tick.
     egui: bool,
+    /// The settings' last change: what to tell the player, and whether it was made.
+    settings_note: Option<(String, bool)>,
     /// It has opened by itself, or must not (a server was joined first).
     offered: bool,
     /// The chosen server's key, so a new read keeps the choice.
@@ -322,7 +324,7 @@ fn set_open_for_name(m: &Mod, open: bool) {
 /// Whether the settings page has the keyboard: a key pressed there is being
 /// chosen, and does nothing else.
 pub fn choosing_keys() -> bool {
-    with(|s| s.open && s.rebinds) && crate::directory::ready()
+    with(|s| s.open && s.rebinds) && (crate::directory::ready() || crate::ui::choosing_key())
 }
 
 pub fn open_rebinds(m:&Mod, controls:bool) {
@@ -342,6 +344,7 @@ fn set_open(m: &Mod, open: bool) {
             s.directory_ready = false;
             s.rebinds = false;
             s.egui = false;
+            s.settings_note = None;
         }
         s.offered = true;
         s.confirm = None;
@@ -355,6 +358,7 @@ fn set_open(m: &Mod, open: bool) {
     });
     if !open {
         crate::directory::close();
+        crate::ui::stop_choosing();
         crate::ui::hide();
         hide(m);
     }
@@ -663,7 +667,7 @@ pub fn tick(m: &Mod) {
     let chord = keys::pad_pressed(m,keys::Action::Menu);
     // The name asked for at first stays until one is saved.
     let naming = is_open() && with(|s| s.egui && s.setup.as_ref().is_some_and(|p| p.server.is_none())) && unset_name(&net::name(m));
-    if keys::pressed(m,keys::Action::Menu) && !console::is_open() && !naming && (!with(|s|s.rebinds)||!crate::directory::ready()) {
+    if keys::pressed(m,keys::Action::Menu) && !console::is_open() && !naming && !choosing_keys() {
         set_open_for_name(m, !is_open());
     }
     if !is_open() {
@@ -713,6 +717,10 @@ pub fn tick(m: &Mod) {
     }
 
     if with(|s|s.rebinds) {
+        if crate::ui::usable(m) {
+            with(|s| s.egui = true);
+            return settings_tick(m);
+        }
         crate::ui::hide();
         with(|s| s.egui = false);
         browser_calls(m,&[]);
@@ -867,8 +875,42 @@ fn choose(m: &Mod, server: &Listed) {
     }
 }
 
+/// The key settings as egui draws them.
+fn settings_tick(m: &Mod) {
+    use crate::ui::settings::{Action, View};
+    let rows = keys::settings(m);
+    let pads = keys::pad_choices();
+    let note = with(|s| s.settings_note.clone());
+    let view = View {
+        rows: &rows,
+        pads: &pads,
+        note: note.as_ref().map(|(text, ok)| (text.as_str(), *ok)),
+        back: keys::pad_pressed(m, keys::Action::Back),
+    };
+    for action in crate::ui::settings(m, &view) {
+        let said = match action {
+            Action::Set { id, pad, value } => keys::set(m, id, pad, value).map_err(|e| e.to_string()),
+            Action::Reset => keys::reset(m).map(|()| "Every key and button is back to its default.".to_owned()),
+            Action::Back => {
+                crate::ui::stop_choosing();
+                with(|s| {
+                    s.rebinds = false;
+                    s.settings_note = None;
+                });
+                return;
+            }
+        };
+        with(|s| {
+            s.settings_note = Some(match said {
+                Ok(note) => (note, true),
+                Err(why) => (why, false),
+            })
+        });
+    }
+}
+
 /// What a [`Tone`] looks like where egui draws the note.
-fn rgb(tone: Tone) -> [u8; 3] {
+pub(crate) fn rgb(tone: Tone) -> [u8; 3] {
     match tone {
         Tone::Text | Tone::Heading => [230, 230, 235],
         Tone::Dim => [150, 150, 160],
