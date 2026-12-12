@@ -684,6 +684,20 @@ impl AirTracker {
         self.mode = AirMode::Grounded;
     }
 
+    /// Switches an active jump or climb to the positional fallback (no task), e.g.
+    /// when the copy could not be moved to the take-off spot. Returns whether it did.
+    pub fn force_fallback(&mut self) -> bool {
+        match &mut self.mode {
+            AirMode::Jump { fallback, .. }
+            | AirMode::Climb { fallback, .. }
+            | AirMode::Fall { fallback, .. } => {
+                *fallback = true;
+                true
+            }
+            AirMode::Grounded => false,
+        }
+    }
+
     #[inline]
     pub const fn is_active(&self) -> bool {
         !matches!(self.mode, AirMode::Grounded)
@@ -1120,6 +1134,35 @@ pub enum AirDriveOutcome {
 /// Drives Euphoria ragdoll, queued Jump/Climb/Vault take-offs (with take-off
 /// alignment), and mid-air XY-only follow for a puppet on foot.
 #[allow(clippy::too_many_arguments)]
+/// The positional fallback for an active climb, jump or fall: XYZ convergence
+/// toward the sender, or back to normal movement when too far off.
+#[allow(clippy::too_many_arguments)]
+fn follow_by_position(
+    m: &Mod,
+    air: &mut PuppetAirState,
+    ped: Guid,
+    here: [f32; 3],
+    target: [f32; 3],
+    dt: f32,
+    error: f32,
+    air_snap: f32,
+    tasked: &mut Option<(Instant, f32, f32)>,
+) -> AirDriveOutcome {
+    if error > air_snap {
+        air.tracker.reset();
+        return AirDriveOutcome::Continue;
+    }
+    if let Some(next_p) = air_fallback_xyz(here, target, dt) {
+        let _ = world::set_coords_no_offset(
+            m,
+            ped,
+            Vector3::new(next_p[0], next_p[1], next_p[2]),
+        );
+    }
+    *tasked = None;
+    AirDriveOutcome::Hold(air.tracker.doing_label())
+}
+
 /// A climb or jump task starts only from the take-off spot: when the copy had
 /// to be moved there, the move must have succeeded.
 pub fn takeoff_may_start(needed_align: bool, moved: Option<()>) -> bool {
@@ -1238,10 +1281,14 @@ pub fn drive_air_and_ragdoll(
                 align_heading_deg,
             );
             if !takeoff_may_start(true, moved) {
-                // Not at the take-off spot: no task; the copy follows by position instead.
-                air.tracker.reset();
-                *tasked = None;
-                return AirDriveOutcome::Continue;
+                // Not at the take-off spot: no task; the copy keeps following the
+                // climb or jump by position instead.
+                *aiming = None;
+                if !air.tracker.force_fallback() {
+                    *tasked = None;
+                    return AirDriveOutcome::Continue;
+                }
+                return follow_by_position(m, air, ped, here, s.pos, dt, error, air_snap, tasked);
             }
             if world::climb(m, ped) {
                 *jumps += 1;
@@ -1266,10 +1313,14 @@ pub fn drive_air_and_ragdoll(
                 Some(())
             };
             if !takeoff_may_start(needs_align, moved) {
-                // Not at the take-off spot: no task; the copy follows by position instead.
-                air.tracker.reset();
-                *tasked = None;
-                return AirDriveOutcome::Continue;
+                // Not at the take-off spot: no task; the copy keeps following the
+                // climb or jump by position instead.
+                *aiming = None;
+                if !air.tracker.force_fallback() {
+                    *tasked = None;
+                    return AirDriveOutcome::Continue;
+                }
+                return follow_by_position(m, air, ped, here, s.pos, dt, error, air_snap, tasked);
             }
             if needs_align {
                 if s.velocity[0].hypot(s.velocity[1]) >= JUMP_MOMENTUM_MIN_XY_MPS {
@@ -1303,19 +1354,7 @@ pub fn drive_air_and_ragdoll(
             AirDriveOutcome::Hold(air.tracker.doing_label())
         }
         AirAction::FallbackXyz => {
-            if error > air_snap {
-                air.tracker.reset();
-                return AirDriveOutcome::Continue;
-            }
-            if let Some(next_p) = air_fallback_xyz(here, s.pos, dt) {
-                let _ = world::set_coords_no_offset(
-                    m,
-                    ped,
-                    Vector3::new(next_p[0], next_p[1], next_p[2]),
-                );
-            }
-            *tasked = None;
-            AirDriveOutcome::Hold(air.tracker.doing_label())
+            follow_by_position(m, air, ped, here, s.pos, dt, error, air_snap, tasked)
         }
         AirAction::Landed => {
             *tasked = None;
@@ -1411,6 +1450,45 @@ mod tests {
         }
         q.drop_through(5);
         assert_eq!(q.queue.iter().map(|e| e.time_ms).collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[test]
+    fn failed_alignment_starts_no_task_but_still_follows_the_jump() {
+        let jump_ev = TakeoffEvent {
+            kind: TakeoffKind::Jump,
+            pos: [1.0, 0.0, 0.0],
+            heading_deg: 0.0,
+            time_ms: 100,
+        };
+        let input = |frame: u64, takeoff: Option<TakeoffEvent>| AirInput {
+            frame,
+            now_ms: 100.0 + frame as f64 * 16.0,
+            enabled: true,
+            on_foot: true,
+            blocked: false,
+            takeoff,
+            remote_flags: flags::JUMPING | flags::IN_AIR,
+            remote_vel_z: 3.0,
+            here: [0.5, 0.0, 0.0],
+            copy_jumping: false,
+            copy_climbing_or_vaulting: false,
+            copy_falling: false,
+            copy_in_air: false,
+            can_task_jump: true,
+            can_task_climb: true,
+        };
+        let mut tr = AirTracker::default();
+        assert!(!tr.force_fallback(), "nothing to fall back from while grounded");
+        let p = tr.step(&input(1, Some(jump_ev)));
+        assert!(matches!(p.action, AirAction::TriggerJump { .. }));
+        // The move to the take-off spot failed: no task, but the jump stays tracked
+        // and is followed by position on the next frames.
+        assert!(!takeoff_may_start(true, None));
+        assert!(tr.force_fallback());
+        assert!(tr.is_active());
+        let p = tr.step(&input(2, None));
+        assert_eq!(p.action, AirAction::FallbackXyz);
+        assert!(air_fallback_xyz([0.5, 0.0, 0.0], [1.0, 0.0, 0.5], 1.0 / 60.0).is_some());
     }
 
     #[test]
