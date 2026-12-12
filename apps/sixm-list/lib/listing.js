@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL, GPL-3.0-or-later.
 // Checking a heartbeat: the signature, the time, and what a listing may say.
 // The format is larp-net's `list` module: { payload: "<json>", sig: "<hex>" },
 // the payload signed (Ed25519) by the server's key, which it names.

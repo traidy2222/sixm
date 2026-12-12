@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL, GPL-3.0-or-later.
 // Where listings and rate-limit buckets live: Upstash Redis over its REST API
 // when the deployment has it (Vercel's Upstash integration sets the variables),
 // else memory (for `node dev.js`; on Vercel memory isn't shared between

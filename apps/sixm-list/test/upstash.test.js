@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL, GPL-3.0-or-later.
 // Opt-in integration tests running the real Lua scripts against a Redis REST endpoint.
 // Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to run; skipped otherwise.
 // Uses a unique per-run key prefix and cleans up all test keys in finally.

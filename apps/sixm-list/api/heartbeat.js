@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL, GPL-3.0-or-later.
 // POST /api/heartbeat: a sixm-server says it is up (or, with "gone", that it
 // is going). Only a heartbeat signed by the listing's own key changes it.
 
