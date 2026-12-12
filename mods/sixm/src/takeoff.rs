@@ -445,6 +445,10 @@ fn is_teleport_jump(a: &PlayerState, b: &PlayerState) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct TakeoffQueue {
     last_seq: Option<u32>,
+    /// When the last ingested packet was received. The network view keeps only
+    /// packets it accepted, in arrival order (a sequence restart after a quiet gap
+    /// included), so anything it received later is new here too.
+    last_at: Option<Instant>,
     last_state: Option<PlayerState>,
     queue: VecDeque<TakeoffEvent>,
 }
@@ -453,6 +457,7 @@ impl TakeoffQueue {
     pub fn new() -> Self {
         Self {
             last_seq: None,
+            last_at: None,
             last_state: None,
             queue: VecDeque::with_capacity(TAKEOFF_HISTORY),
         }
@@ -510,10 +515,25 @@ impl TakeoffQueue {
         detected
     }
 
-    /// Scans `history` for any packets newer than the last ingested `seq`.
+    /// Ingests the packets in `history` received after the last ingested one.
+    /// Arrival order is the view's own accepted order, so a sequence restart the
+    /// view took (its quiet-gap rule) is taken here as well; a packet received at
+    /// the same instant still needs a newer sequence number.
     pub fn ingest_history(&mut self, history: &VecDeque<(PlayerState, Instant)>) {
-        for (state, _) in history {
-            self.push_state(*state);
+        for (state, at) in history {
+            match self.last_at {
+                Some(last) if *at < last => continue,
+                Some(last) if *at == last => {
+                    self.push_state(*state);
+                }
+                _ => {
+                    // Received later: accepted by the view, so new, even when
+                    // its sequence number restarted.
+                    self.last_seq = None;
+                    self.push_state(*state);
+                }
+            }
+            self.last_at = Some(*at);
         }
     }
 
@@ -1456,6 +1476,32 @@ mod tests {
         }
         q.drop_through(5);
         assert_eq!(q.queue.iter().map(|e| e.time_ms).collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[test]
+    fn a_restart_the_view_accepted_after_late_old_motion_still_jumps() {
+        let t0 = Instant::now();
+        let mut air = PuppetAirState::new();
+        air.session_replaced();
+        // After Joined a late frame from the old session (sequence 900) arrives
+        // first, and the view takes it.
+        let mut history: VecDeque<(PlayerState, Instant)> =
+            [(foot(900, 9_000, [0.0; 3], 0.0, [0.0; 3], flags::WALKING), t0)].into_iter().collect();
+        air.ingest_history(&history);
+        assert!(air.queue.is_empty());
+        // The new session's frames are refused by the view until its quiet-gap
+        // rule restarts the order a second later; then they land in history.
+        let gap = Duration::from_millis(1_100);
+        history.push_back((foot(1, 100, [0.0; 3], 0.0, [0.0; 3], flags::WALKING), t0 + gap));
+        history.push_back((
+            foot(2, 150, [0.3, 0.0, 0.1], 0.0, [1.0, 0.0, 3.0], flags::JUMPING | flags::IN_AIR),
+            t0 + gap + Duration::from_millis(50),
+        ));
+        air.ingest_history(&history);
+        assert_eq!(air.queue.take_ready(150).map(|e| e.kind), Some(TakeoffKind::Jump));
+        // Reading the same history again adds nothing.
+        air.ingest_history(&history);
+        assert!(air.queue.is_empty());
     }
 
     #[test]
