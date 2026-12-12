@@ -1044,6 +1044,9 @@ fn remove_object(m: &Mod, p: &Puppet) {
 
 fn remove_player(m: &Mod, p: &Puppet) {
     let _freeze = crate::Freeze(m, "remove_player", Instant::now());
+    if let Some(g) = p.ped.guid() {
+        crate::ride::release_driver(m, g);
+    }
     // Stream-out/disconnect can happen before the next identity check in step().
     if let Slot::Have { guid, model } = p.ped
         && world::existence(m, guid) == Some(true)
@@ -1558,6 +1561,11 @@ pub(crate) fn promote_driver_car(m:&Mod,id:u32,object:u32,model:u64,declared:boo
 /// The vehicles of other players' puppets here.
 pub fn vehicles() -> Vec<Guid> {
     puppets().by_player.values().filter_map(|p| p.vehicle.guid()).collect()
+}
+
+/// Other players' private puppet vehicles paired with their owning player id.
+pub fn player_vehicles() -> Vec<(u32, Guid)> {
+    puppets().by_player.iter().filter_map(|(&id, p)| p.vehicle.guid().map(|g| (id, g))).collect()
 }
 
 /// New ambient replicas should not consume spawn slots outside the local scene.
@@ -2343,6 +2351,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     // here the puppet only carries the buffer.
     p.health = s.health;
     if !fight(m, p, ped, s, matches!(entity, EntityRef::Object(_))) {
+        if !matches!(entity, EntityRef::Object(_)) { crate::ride::release_driver(m, ped); }
         // A locally lethal hit must be sent from this guid now, not a later replacement.
         if p.hurt > 0 { struck(m, p, ped, entity); }
         return;
@@ -2473,6 +2482,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         }
         p.riding = Some(host.vehicle);
         let _ = host.player;
+        if !matches!(entity, EntityRef::Object(_)) { crate::ride::sync_driver(m, ped, (!passenger).then_some(host.vehicle)); }
         keep_aboard(m, p, ped, host.vehicle);
         p.doing=p.ride_status;
         return;
@@ -2546,9 +2556,11 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             _ => ("player_copy", 0),
         };
         steer_vehicle(m, p, veh, s, authority_parked, fresh_owner, false, source, object_id);
+        if !matches!(entity, EntityRef::Object(_)) { crate::ride::sync_driver(m, ped, Some(veh)); }
         keep_aboard(m, p, ped, veh);
         return;
     }
+    if !matches!(entity, EntityRef::Object(_)) { crate::ride::sync_driver(m, ped, None); }
     if p.vehicle.guid().is_none() && game::in_any_vehicle(m, ped).unwrap_or(false) {
         // Was riding, now on foot: out where the player is.
         world::set_coords(m, ped, target);
