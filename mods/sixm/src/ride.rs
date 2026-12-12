@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/vehicles.rs & crates/gottwoapples-game/src/vehicle/spawn.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/vehicles.rs & crates/gottwoapples-game/src/vehicle/spawn.rs, by TideOPL, GPL-3.0-or-later.
 
 //! The ride key (H, or pad RB + d-pad right): into a passenger seat of the
 //! nearest car that is another player's here.
@@ -36,6 +36,10 @@ pub const DOUBLE_PRESS_MIN_GAP: Duration = Duration::from_millis(200);
 pub const DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(1_500);
 /// How often exclusive-driver protection is re-asserted while a remote driver sits in seat -1.
 const EXCL_REASSERT_EVERY: Duration = Duration::from_secs(2);
+/// Maximum time an exclusive-driver entry stays active without a refresh from
+/// `puppets::step` before it is pruned automatically so a car can never stay
+/// protected for the rest of the session.
+pub const EXCL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Story protagonist 64-bit model hashes (Lucia and Jason).
 pub const PROTAG_LUCIA: u64 = 0x6b13_b6b4_3f95_9856;
@@ -144,68 +148,197 @@ fn plan_warp_step(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExclAction {
-    None,
-    Set(Guid),
-    Clear(Guid),
-    Swap { old: Guid, new: Guid },
+struct ExclEntry {
+    ped: Guid,
+    veh: Guid,
+    last_seen: Instant,
+    reasserted_at: Instant,
 }
 
-/// Tracks which vehicle each remote player ped currently holds exclusive-driver
-/// protection on, so protection is cleared as soon as the remote driver leaves,
-/// switches vehicles, dies, or despawns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExclAction {
+    None,
+    Set { veh: Guid, ped: Guid },
+    Clear(Guid),
+    Swap { old: Guid, new: Guid, ped: Guid },
+}
+
+/// Tracks which vehicle each remote player (`player_id`) currently holds
+/// exclusive-driver protection on, together with the puppet ped handle and
+/// timestamps. Keyed by stable player id so replacing a puppet's ped never
+/// leaves a stale ped guid stuck for the session; entries also expire after
+/// [`EXCL_TIMEOUT`] without a refresh and are pruned whenever the tracked ped
+/// is no longer alive in seat `-1` of the vehicle.
 #[derive(Default)]
 struct ExclusiveDrivers {
-    by_ped: HashMap<Guid, (Guid, Instant)>,
+    by_player: HashMap<u32, ExclEntry>,
 }
 
 impl ExclusiveDrivers {
-    fn update(&mut self, ped: Guid, driving_veh: Option<Guid>, now: Instant) -> ExclAction {
+    fn still_held(&self, veh: Guid) -> bool {
+        self.by_player.values().any(|e| e.veh == veh)
+    }
+
+    fn update(
+        &mut self,
+        player_id: u32,
+        ped: Guid,
+        driving_veh: Option<Guid>,
+        now: Instant,
+    ) -> ExclAction {
         match driving_veh {
-            Some(veh) => match self.by_ped.get_mut(&ped) {
-                Some((old, at)) if *old == veh => {
-                    if now.saturating_duration_since(*at) >= EXCL_REASSERT_EVERY {
-                        *at = now;
-                        ExclAction::Set(veh)
+            Some(veh) => match self.by_player.get_mut(&player_id) {
+                Some(e) if e.veh == veh && e.ped == ped => {
+                    e.last_seen = now;
+                    if now.saturating_duration_since(e.reasserted_at) >= EXCL_REASSERT_EVERY {
+                        e.reasserted_at = now;
+                        ExclAction::Set { veh, ped }
                     } else {
                         ExclAction::None
                     }
                 }
-                Some((old, at)) => {
-                    let prev = *old;
-                    *old = veh;
-                    *at = now;
-                    ExclAction::Swap {
-                        old: prev,
-                        new: veh,
+                Some(e) if e.veh == veh => {
+                    // Same remote player, same car, replaced puppet ped: re-target immediately.
+                    e.ped = ped;
+                    e.last_seen = now;
+                    e.reasserted_at = now;
+                    ExclAction::Set { veh, ped }
+                }
+                Some(e) => {
+                    let old = e.veh;
+                    e.ped = ped;
+                    e.veh = veh;
+                    e.last_seen = now;
+                    e.reasserted_at = now;
+                    if self.still_held(old) {
+                        ExclAction::Set { veh, ped }
+                    } else {
+                        ExclAction::Swap {
+                            old,
+                            new: veh,
+                            ped,
+                        }
                     }
                 }
                 None => {
-                    self.by_ped.insert(ped, (veh, now));
-                    ExclAction::Set(veh)
+                    self.by_player.insert(
+                        player_id,
+                        ExclEntry {
+                            ped,
+                            veh,
+                            last_seen: now,
+                            reasserted_at: now,
+                        },
+                    );
+                    ExclAction::Set { veh, ped }
                 }
             },
-            None => self
-                .by_ped
-                .remove(&ped)
-                .map_or(ExclAction::None, |(old, _)| ExclAction::Clear(old)),
+            None => match self.by_player.remove(&player_id) {
+                Some(old) if !self.still_held(old.veh) => ExclAction::Clear(old.veh),
+                _ => ExclAction::None,
+            },
         }
     }
 
-    fn release(&mut self, ped: Guid) -> Option<Guid> {
-        self.by_ped.remove(&ped).map(|(veh, _)| veh)
+    fn release(&mut self, player_id: u32) -> Option<Guid> {
+        let old = self.by_player.remove(&player_id)?;
+        (!self.still_held(old.veh)).then_some(old.veh)
+    }
+
+    fn prune_expired(&mut self, now: Instant) -> Vec<Guid> {
+        let mut removed = Vec::new();
+        self.by_player.retain(|_, e| {
+            let keep = now.saturating_duration_since(e.last_seen) <= EXCL_TIMEOUT;
+            if !keep {
+                removed.push(e.veh);
+            }
+            keep
+        });
+        removed.retain(|&veh| !self.still_held(veh));
+        removed.sort_unstable_by_key(|g| (g.high, g.low));
+        removed.dedup();
+        removed
+    }
+
+    fn entries_for(&self, veh: Guid) -> Vec<(u32, Guid)> {
+        self.by_player
+            .iter()
+            .filter(|(_, e)| e.veh == veh)
+            .map(|(&pid, e)| (pid, e.ped))
+            .collect()
+    }
+
+    /// Removes entries that failed a live driver check, matching `(player_id, ped, veh)`
+    /// so a newer replacement written while the lock was released is never disturbed.
+    /// Returns any vehicle that lost its last exclusive-driver entry.
+    fn prune_matching(&mut self, stale: &[(u32, Guid, Guid)]) -> Vec<Guid> {
+        let mut removed = Vec::new();
+        for &(pid, ped, veh) in stale {
+            if self
+                .by_player
+                .get(&pid)
+                .is_some_and(|e| e.ped == ped && e.veh == veh)
+            {
+                self.by_player.remove(&pid);
+                removed.push(veh);
+            }
+        }
+        removed.retain(|&veh| !self.still_held(veh));
+        removed.sort_unstable_by_key(|g| (g.high, g.low));
+        removed.dedup();
+        removed
+    }
+
+    /// Pure liveness check + prune (unit-testable without a game host):
+    /// drops expired entries and any entry for `veh` whose `is_live(ped, veh)` is false,
+    /// returning `(still_protected, vehicles_to_clear)`.
+    #[cfg(test)]
+    fn check_protected(
+        &mut self,
+        veh: Guid,
+        now: Instant,
+        mut is_live: impl FnMut(Guid, Guid) -> bool,
+    ) -> (bool, Vec<Guid>) {
+        let mut to_clear = self.prune_expired(now);
+        let mut stale = Vec::new();
+        let mut live_any = false;
+        for (&pid, e) in &self.by_player {
+            if e.veh == veh {
+                if is_live(e.ped, veh) {
+                    live_any = true;
+                } else {
+                    stale.push((pid, e.ped, veh));
+                }
+            }
+        }
+        if !stale.is_empty() {
+            to_clear.extend(self.prune_matching(&stale));
+            to_clear.sort_unstable_by_key(|g| (g.high, g.low));
+            to_clear.dedup();
+        }
+        (live_any, to_clear)
     }
 
     fn clear_all(&mut self) -> Vec<Guid> {
-        let mut out: Vec<Guid> = self.by_ped.drain().map(|(_, (veh, _))| veh).collect();
+        let mut out: Vec<Guid> = self.by_player.drain().map(|(_, e)| e.veh).collect();
         out.sort_unstable_by_key(|g| (g.high, g.low));
         out.dedup();
         out
     }
+}
 
-    fn is_protected(&self, veh: Guid) -> bool {
-        self.by_ped.values().any(|&(v, _)| v == veh)
-    }
+/// Ownership and control context of the vehicle the local player currently sits in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalVehicle {
+    pub car: Guid,
+    pub model: u64,
+    pub pos: Vector3,
+    /// Locally owned (`crate::is_ours` or a shared object owned by `view.id`).
+    pub owned: bool,
+    /// Already bound to a shared object of its own in `objects` (any owner).
+    pub bound: bool,
+    /// Already established as the vehicle the local player is driving locally.
+    pub driving: bool,
 }
 
 /// A live remote vehicle candidate for the 2 m overlap and active-driver guards.
@@ -247,35 +380,46 @@ impl RemoteMatch {
     }
 }
 
-/// Matches `car` against actively-driven remote copies by exact handle first,
-/// then by identical `model` within [`OVERLAP_RADIUS_M`] (2 m).
+/// Matches `local` against actively-driven remote copies by exact handle first,
+/// then by identical `model` within [`OVERLAP_RADIUS_M`] (2 m) ONLY when the
+/// vehicle is newly entered and has no local ownership or object binding of its own.
+/// Never matches a vehicle the local player already owns or is already driving.
 pub(crate) fn match_active_remote(
-    car: Guid,
-    model: u64,
-    pos: Vector3,
+    local: LocalVehicle,
     remotes: &[RemoteCandidate],
 ) -> RemoteMatch {
-    if let Some(exact) = remotes.iter().find(|r| r.driver_active && r.car == car) {
+    if local.owned || local.driving {
+        return RemoteMatch::None;
+    }
+    if let Some(exact) = remotes
+        .iter()
+        .find(|r| r.driver_active && r.car == local.car)
+    {
         return RemoteMatch::Exact {
             car: exact.car,
             object_id: exact.object_id,
         };
     }
-    if model == 0 || !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+    if local.bound
+        || local.model == 0
+        || !local.pos.x.is_finite()
+        || !local.pos.y.is_finite()
+        || !local.pos.z.is_finite()
+    {
         return RemoteMatch::None;
     }
     remotes
         .iter()
         .filter(|r| {
             r.driver_active
-                && r.car != car
-                && r.model == model
+                && r.car != local.car
+                && r.model == local.model
                 && r.pos.x.is_finite()
                 && r.pos.y.is_finite()
                 && r.pos.z.is_finite()
         })
         .filter_map(|r| {
-            let d = pos.distance(r.pos);
+            let d = local.pos.distance(r.pos);
             (d.is_finite() && d <= OVERLAP_RADIUS_M).then_some((d, r))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -283,6 +427,64 @@ pub(crate) fn match_active_remote(
             remote_car: r.car,
             object_id: r.object_id,
         })
+}
+
+/// Driver-seat rescue only ever warps within the exact remote copy entity,
+/// never across to a different entity matched only by spatial overlap.
+pub(crate) const fn rescue_target_for_match(matched: RemoteMatch) -> Option<Guid> {
+    match matched {
+        RemoteMatch::Exact { car, .. } => Some(car),
+        RemoteMatch::Overlapping { .. } | RemoteMatch::None => None,
+    }
+}
+
+/// Tracks the vehicle the local player is already established as driving locally
+/// (in seat `-1`, not matched as an active remote copy), so driving that car
+/// alongside an identical remote car within 2 m never triggers the overlap guard.
+#[derive(Default, Debug)]
+struct LocalDriveTracker {
+    car: Option<Guid>,
+}
+
+impl LocalDriveTracker {
+    fn is_driving(&self, car: Guid) -> bool {
+        self.car == Some(car)
+    }
+
+    fn mark_driving(&mut self, car: Guid) {
+        self.car = Some(car);
+    }
+
+    fn clear(&mut self) {
+        self.car = None;
+    }
+
+    fn evaluate(
+        &mut self,
+        car: Guid,
+        model: u64,
+        pos: Vector3,
+        sampled_seat: i8,
+        owned: bool,
+        bound: bool,
+        remotes: &[RemoteCandidate],
+    ) -> RemoteMatch {
+        let local = LocalVehicle {
+            car,
+            model,
+            pos,
+            owned,
+            bound,
+            driving: self.is_driving(car),
+        };
+        let matched = match_active_remote(local, remotes);
+        if sampled_seat == -1 && !matched.is_active() {
+            self.car = Some(car);
+        } else if self.car != Some(car) || sampled_seat != -1 {
+            self.car = None;
+        }
+        matched
+    }
 }
 
 /// Pure seat-protection helper: when the local player sits in an actively-driven
@@ -317,6 +519,7 @@ struct RideState {
     last_passenger: Option<(Guid, i8, Instant)>,
     last_rescue: Option<Instant>,
     exclusive: ExclusiveDrivers,
+    local_driver: LocalDriveTracker,
 }
 
 static RIDE: LazyLock<Mutex<RideState>> = LazyLock::new(Default::default);
@@ -358,14 +561,14 @@ pub(super) fn may_board<T>(observed: Option<Option<T>>) -> bool {
 }
 
 /// Keeps `CVehicleSeatManager::SetExclusiveDriver` synced with whether remote
-/// player puppet `ped` is actively driving a vehicle copy.
-pub(crate) fn sync_driver(m: &Mod, ped: Guid, driving_veh: Option<Guid>) {
+/// player `player_id` (currently puppet `ped`) is actively driving a vehicle copy.
+pub(crate) fn sync_driver(m: &Mod, player_id: u32, ped: Guid, driving_veh: Option<Guid>) {
     let action = ride_state()
         .exclusive
-        .update(ped, driving_veh, Instant::now());
+        .update(player_id, ped, driving_veh, Instant::now());
     match action {
         ExclAction::None => {}
-        ExclAction::Set(veh) => {
+        ExclAction::Set { veh, ped } => {
             world::make_liked(m, ped);
             world::set_exclusive_driver(m, veh, ped);
         }
@@ -374,7 +577,7 @@ pub(crate) fn sync_driver(m: &Mod, ped: Guid, driving_veh: Option<Guid>) {
                 world::clear_exclusive_drivers(m, old);
             }
         }
-        ExclAction::Swap { old, new } => {
+        ExclAction::Swap { old, new, ped } => {
             if world::exists(m, old) {
                 world::clear_exclusive_drivers(m, old);
             }
@@ -384,13 +587,71 @@ pub(crate) fn sync_driver(m: &Mod, ped: Guid, driving_veh: Option<Guid>) {
     }
 }
 
-/// Clears exclusive-driver protection when a remote driver ped dies or is removed.
-pub(crate) fn release_driver(m: &Mod, ped: Guid) {
-    if let Some(old) = ride_state().exclusive.release(ped)
+/// Clears exclusive-driver protection when a remote driver's ped is replaced,
+/// retired, killed, or removed.
+pub(crate) fn release_driver(m: &Mod, player_id: u32) {
+    if let Some(old) = ride_state().exclusive.release(player_id)
         && world::exists(m, old)
     {
         world::clear_exclusive_drivers(m, old);
     }
+}
+
+/// Notes that the local player is back on foot, clearing established local-driver tracking.
+pub(crate) fn left_local_vehicle() {
+    ride_state().local_driver.clear();
+}
+
+/// Prunes exclusive-driver entries that have gone past [`EXCL_TIMEOUT`] without a refresh
+/// and clears native exclusive-driver slots on those vehicles.
+fn prune_expired_drivers(m: &Mod) {
+    let expired = ride_state().exclusive.prune_expired(Instant::now());
+    for veh in expired {
+        if world::exists(m, veh) {
+            world::clear_exclusive_drivers(m, veh);
+        }
+    }
+}
+
+/// Verifies whether `veh` has a live, non-expired exclusive-driver entry whose tracked
+/// remote ped still exists and still occupies driver seat `-1` of `veh`. Prunes expired
+/// or stale entries and clears native exclusive-driver slots, never holding `RIDE` across
+/// native calls.
+fn is_vehicle_protected(m: &Mod, veh: Guid) -> bool {
+    let now = Instant::now();
+    let (expired, candidates) = {
+        let mut s = ride_state();
+        let expired = s.exclusive.prune_expired(now);
+        let candidates = s.exclusive.entries_for(veh);
+        (expired, candidates)
+    };
+    for ev in expired {
+        if world::exists(m, ev) {
+            world::clear_exclusive_drivers(m, ev);
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let seat_driver = world::ped_in_seat(m, veh, -1);
+    let mut live_any = false;
+    let mut stale = Vec::new();
+    for (pid, ped) in candidates {
+        if world::exists(m, ped) && seat_driver == Some(ped) {
+            live_any = true;
+        } else {
+            stale.push((pid, ped, veh));
+        }
+    }
+    if !stale.is_empty() {
+        let cleared = ride_state().exclusive.prune_matching(&stale);
+        for cv in cleared {
+            if world::exists(m, cv) {
+                world::clear_exclusive_drivers(m, cv);
+            }
+        }
+    }
+    live_any
 }
 
 /// Clears in-flight warp state on disconnect (when no `&Mod` is available).
@@ -400,6 +661,7 @@ pub(crate) fn clear_pending() {
     s.last_press = None;
     s.last_passenger = None;
     s.last_rescue = None;
+    s.local_driver.clear();
 }
 
 /// Clears pending warps and releases all tracked exclusive-driver locks.
@@ -410,6 +672,7 @@ pub(crate) fn reset(m: &Mod) {
         s.last_press = None;
         s.last_passenger = None;
         s.last_rescue = None;
+        s.local_driver.clear();
         s.exclusive.clear_all()
     };
     for veh in vehicles {
@@ -420,10 +683,10 @@ pub(crate) fn reset(m: &Mod) {
 }
 
 /// Whether any other player is currently driving `veh` (by live driver ped,
-/// exclusive-driver tracker, or peer `PlayerState`).
+/// verified live exclusive-driver entry, or fresh peer `PlayerState`).
 pub(crate) fn is_remotely_driven(m: &Mod, view: &View, veh: Guid, object_id: Option<u32>) -> bool {
     let me = game::player_ped(m);
-    if ride_state().exclusive.is_protected(veh) {
+    if is_vehicle_protected(m, veh) {
         return true;
     }
     if world::ped_in_seat(m, veh, -1).is_some_and(|drv| Some(drv) != me) {
@@ -432,8 +695,10 @@ pub(crate) fn is_remotely_driven(m: &Mod, view: &View, veh: Guid, object_id: Opt
     if let Some(oid) = object_id
         && oid != 0
     {
-        let remote_driver = view.states.iter().any(|(&pid, (st, _))| {
+        let remote_driver = view.states.iter().any(|(&pid, (st, seen))| {
             Some(pid) != view.id
+                && view.players.contains_key(&pid)
+                && seen.elapsed() <= EXCL_TIMEOUT
                 && st.flags & flags::IN_VEHICLE != 0
                 && (st.flags & flags::DRIVER != 0 || st.seat == -1)
                 && st.seat_parent == oid
@@ -469,12 +734,14 @@ fn active_remote_candidates(m: &Mod, view: &View, me: Option<Guid>) -> Vec<Remot
             continue;
         };
         let model = world::model_of(m, car).unwrap_or(0);
-        let owner_driving = view.states.get(&owner_id).is_some_and(|(st, _)| {
-            st.flags & flags::IN_VEHICLE != 0 && (st.flags & flags::DRIVER != 0 || st.seat == -1)
-        });
+        let owner_driving = view.players.contains_key(&owner_id)
+            && view.states.get(&owner_id).is_some_and(|(st, seen)| {
+                seen.elapsed() <= EXCL_TIMEOUT
+                    && st.flags & flags::IN_VEHICLE != 0
+                    && (st.flags & flags::DRIVER != 0 || st.seat == -1)
+            });
         let seat_driver = world::ped_in_seat(m, car, -1).is_some_and(|d| Some(d) != me);
-        let driver_active =
-            owner_driving || seat_driver || ride_state().exclusive.is_protected(car);
+        let driver_active = owner_driving || seat_driver || is_vehicle_protected(m, car);
         push_unique(RemoteCandidate {
             car,
             model,
@@ -484,14 +751,12 @@ fn active_remote_candidates(m: &Mod, view: &View, me: Option<Guid>) -> Vec<Remot
         });
     }
 
-    for (owner_id, car, model) in objects::vehicles(view) {
+    for (_owner_id, car, model) in objects::vehicles(view) {
         let Some(pos) = game::coords(m, car) else {
             continue;
         };
         let oid = objects::object_id_for_vehicle(car);
-        let other_owner = Some(owner_id) != view.id;
-        let driver_active = is_remotely_driven(m, view, car, oid)
-            || (other_owner && world::ped_in_seat(m, car, -1).is_some_and(|d| Some(d) != me));
+        let driver_active = is_remotely_driven(m, view, car, oid);
         push_unique(RemoteCandidate {
             car,
             model,
@@ -503,8 +768,26 @@ fn active_remote_candidates(m: &Mod, view: &View, me: Option<Guid>) -> Vec<Remot
     out
 }
 
-/// Protects local state reporting when the local player is inside (or overlapping
-/// within 2 m of) an actively-driven remote vehicle copy.
+/// Returns `(owned, bound)` for `car` without holding `RIDE`.
+fn local_vehicle_ownership(view: &View, car: Guid, seat_parent: u32) -> (bool, bool) {
+    let oid = if seat_parent != 0 {
+        Some(seat_parent)
+    } else {
+        objects::object_id_for_vehicle(car)
+    };
+    let bound = oid.is_some() || objects::is_object(car);
+    let owned = crate::is_ours(car)
+        || oid.is_some_and(|id| {
+            view.objects
+                .get(&id)
+                .is_some_and(|n| Some(n.owner) == view.id)
+        });
+    (owned, bound)
+}
+
+/// Protects local state reporting when the local player is inside an actively-driven
+/// remote copy, or freshly enters an unbound vehicle overlapping one within 2 m.
+/// Never acts on a car the local player already owns, binds, or is driving.
 pub(crate) fn protect_local_seat(
     m: &Mod,
     view: Option<&View>,
@@ -518,12 +801,28 @@ pub(crate) fn protect_local_seat(
     let Some(view) = view else {
         return (sampled_seat, seat_parent, false);
     };
+    let (owned, bound) = local_vehicle_ownership(view, car, seat_parent);
+    if owned || (sampled_seat == -1 && ride_state().local_driver.is_driving(car)) {
+        let mut s = ride_state();
+        if sampled_seat == -1 {
+            s.local_driver.mark_driving(car);
+        } else {
+            s.local_driver.clear();
+        }
+        return (sampled_seat, seat_parent, false);
+    }
     let remotes = active_remote_candidates(m, view, Some(me));
-    let matched = match_active_remote(car, model, pos, &remotes);
-    let remembered = ride_state()
-        .last_passenger
-        .filter(|(c, _, _)| *c == car)
-        .map(|(_, s, _)| s);
+    let (matched, remembered) = {
+        let mut s = ride_state();
+        let matched = s
+            .local_driver
+            .evaluate(car, model, pos, sampled_seat, owned, bound, &remotes);
+        let remembered = s
+            .last_passenger
+            .filter(|(c, _, _)| *c == car)
+            .map(|(_, seat, _)| seat);
+        (matched, remembered)
+    };
     clamp_protected_seat(matched, sampled_seat, seat_parent, remembered)
 }
 
@@ -621,16 +920,29 @@ fn advance_pending_warp(m: &Mod) {
 }
 
 /// Guards against ever remaining in seat `-1` of an actively-driven remote copy
-/// (exact handle or 2 m same-model overlap), rescuing to a free passenger seat.
+/// (exact handle only — never warps out of a locally owned/driven car or across
+/// entities on a spatial overlap), rescuing to a free passenger seat.
 fn guard_driver_seat(m: &Mod) {
     let Some(view) = net::view() else { return };
     let Some(me) = game::player_ped(m) else {
         return;
     };
     let Some(car) = world::vehicle_of(m, me) else {
+        if game::in_any_vehicle(m, me) == Some(false) {
+            ride_state().local_driver.clear();
+        }
         return;
     };
-    if world::seat_of(m, me, car) != Some(-1) {
+    let seat = world::seat_of(m, me, car);
+    if seat != Some(-1) {
+        if seat.is_some_and(|s| s >= 0) {
+            ride_state().local_driver.clear();
+        }
+        return;
+    }
+    let (owned, bound) = local_vehicle_ownership(&view, car, 0);
+    if owned || ride_state().local_driver.is_driving(car) {
+        ride_state().local_driver.mark_driving(car);
         return;
     }
     let Some(pos) = game::coords(m, car) else {
@@ -638,28 +950,30 @@ fn guard_driver_seat(m: &Mod) {
     };
     let model = world::model_of(m, car).unwrap_or(0);
     let remotes = active_remote_candidates(m, &view, Some(me));
-    let matched = match_active_remote(car, model, pos, &remotes);
-    if !matched.is_active() {
-        return;
-    }
     let now = Instant::now();
-    let due = ride_state()
-        .last_rescue
-        .is_none_or(|at| now.saturating_duration_since(at) >= SEAT0_RESCUE_COOLDOWN);
-    if !due {
-        return;
-    }
-    ride_state().last_rescue = Some(now);
-    let target_car = match matched {
-        RemoteMatch::Exact { car, .. } => car,
-        RemoteMatch::Overlapping { remote_car, .. } => remote_car,
-        RemoteMatch::None => return,
+    let target_car = {
+        let mut s = ride_state();
+        let matched = s
+            .local_driver
+            .evaluate(car, model, pos, -1, owned, bound, &remotes);
+        let Some(target_car) = rescue_target_for_match(matched) else {
+            return;
+        };
+        let due = s
+            .last_rescue
+            .is_none_or(|at| now.saturating_duration_since(at) >= SEAT0_RESCUE_COOLDOWN);
+        if !due {
+            return;
+        }
+        s.last_rescue = Some(now);
+        target_car
     };
     let driver = world::ped_in_seat(m, target_car, -1).filter(|&d| d != me);
     let _ = rescue_from_driver_seat(m, me, target_car, None, driver);
 }
 
 pub fn tick(m: &Mod) {
+    prune_expired_drivers(m);
     advance_pending_warp(m);
     guard_driver_seat(m);
     if keys::pressed(m, keys::Action::Ride) && !crate::resources::holding_input() {
@@ -766,7 +1080,10 @@ mod tests {
         Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION, natives as n,
     };
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::ffi::{c_char, c_void};
+
+    static RIDE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn passenger_grace_never_leaks_to_a_driver_another_car_or_a_later_trip() {
@@ -878,53 +1195,167 @@ mod tests {
     #[test]
     fn exclusive_driver_tracker_sets_reasserts_swaps_and_clears() {
         let mut t = ExclusiveDrivers::default();
+        let pid = 7;
         let ped = Guid { low: 1, high: 1 };
         let car1 = Guid { low: 10, high: 2 };
         let car2 = Guid { low: 20, high: 2 };
         let t0 = Instant::now();
+        let always_live = |_: Guid, _: Guid| true;
 
-        assert_eq!(t.update(ped, Some(car1), t0), ExclAction::Set(car1));
-        assert!(t.is_protected(car1));
         assert_eq!(
-            t.update(ped, Some(car1), t0 + Duration::from_secs(1)),
+            t.update(pid, ped, Some(car1), t0),
+            ExclAction::Set { veh: car1, ped }
+        );
+        assert_eq!(t.check_protected(car1, t0, always_live), (true, vec![]));
+        assert_eq!(
+            t.update(pid, ped, Some(car1), t0 + Duration::from_secs(1)),
             ExclAction::None
         );
         assert_eq!(
-            t.update(ped, Some(car1), t0 + EXCL_REASSERT_EVERY),
-            ExclAction::Set(car1)
+            t.update(pid, ped, Some(car1), t0 + EXCL_REASSERT_EVERY),
+            ExclAction::Set { veh: car1, ped }
         );
         assert_eq!(
-            t.update(ped, Some(car2), t0 + Duration::from_secs(3)),
+            t.update(pid, ped, Some(car2), t0 + Duration::from_secs(3)),
             ExclAction::Swap {
                 old: car1,
-                new: car2
+                new: car2,
+                ped
             }
         );
-        assert!(!t.is_protected(car1));
-        assert!(t.is_protected(car2));
         assert_eq!(
-            t.update(ped, None, t0 + Duration::from_secs(4)),
+            t.check_protected(car1, t0 + Duration::from_secs(3), always_live),
+            (false, vec![])
+        );
+        assert_eq!(
+            t.check_protected(car2, t0 + Duration::from_secs(3), always_live),
+            (true, vec![])
+        );
+        assert_eq!(
+            t.update(pid, ped, None, t0 + Duration::from_secs(4)),
             ExclAction::Clear(car2)
         );
-        assert!(!t.is_protected(car2));
         assert_eq!(
-            t.update(ped, None, t0 + Duration::from_secs(5)),
+            t.check_protected(car2, t0 + Duration::from_secs(4), always_live),
+            (false, vec![])
+        );
+        assert_eq!(
+            t.update(pid, ped, None, t0 + Duration::from_secs(5)),
             ExclAction::None
         );
 
         assert_eq!(
-            t.update(ped, Some(car1), t0 + Duration::from_secs(6)),
-            ExclAction::Set(car1)
+            t.update(pid, ped, Some(car1), t0 + Duration::from_secs(6)),
+            ExclAction::Set { veh: car1, ped }
         );
-        assert_eq!(t.release(ped), Some(car1));
-        assert_eq!(t.release(ped), None);
+        assert_eq!(t.release(pid), Some(car1));
+        assert_eq!(t.release(pid), None);
 
+        let pid2 = 8;
         let ped2 = Guid { low: 2, high: 1 };
-        t.update(ped, Some(car1), t0);
-        t.update(ped2, Some(car2), t0);
+        t.update(pid, ped, Some(car1), t0);
+        t.update(pid2, ped2, Some(car2), t0);
         let cleared = t.clear_all();
         assert_eq!(cleared.len(), 2);
-        assert!(!t.is_protected(car1) && !t.is_protected(car2));
+        assert_eq!(t.check_protected(car1, t0, always_live), (false, vec![]));
+        assert_eq!(t.check_protected(car2, t0, always_live), (false, vec![]));
+    }
+
+    #[test]
+    fn exclusive_driver_ped_replacement_timeout_and_live_seat_prune_never_stick() {
+        let mut t = ExclusiveDrivers::default();
+        let pid = 42;
+        let ped1 = Guid { low: 11, high: 1 };
+        let ped2 = Guid { low: 12, high: 1 };
+        let car = Guid { low: 99, high: 2 };
+        let t0 = Instant::now();
+
+        // 1. Remote player drives `car` with `ped1`, then ped is replaced by `ped2`
+        // (e.g. story character switch or cull/respawn) while driving the same car.
+        assert_eq!(
+            t.update(pid, ped1, Some(car), t0),
+            ExclAction::Set {
+                veh: car,
+                ped: ped1
+            }
+        );
+        assert_eq!(
+            t.update(pid, ped2, Some(car), t0 + Duration::from_millis(500)),
+            ExclAction::Set {
+                veh: car,
+                ped: ped2
+            }
+        );
+        // After the replacement ped leaves, protection is completely cleared (no stale ped1 entry).
+        assert_eq!(
+            t.update(pid, ped2, None, t0 + Duration::from_secs(1)),
+            ExclAction::Clear(car)
+        );
+        assert_eq!(
+            t.check_protected(car, t0 + Duration::from_secs(1), |_, _| true),
+            (false, vec![])
+        );
+
+        // 2. Ped dropped to Slot::None (Gone / Forget / Retire): release by player id clears it.
+        assert_eq!(
+            t.update(pid, ped1, Some(car), t0),
+            ExclAction::Set {
+                veh: car,
+                ped: ped1
+            }
+        );
+        assert_eq!(t.release(pid), Some(car));
+        assert_eq!(t.check_protected(car, t0, |_, _| true), (false, vec![]));
+
+        // 3. Stale entry without refresh expires after EXCL_TIMEOUT so it can never last all session.
+        assert_eq!(
+            t.update(pid, ped1, Some(car), t0),
+            ExclAction::Set {
+                veh: car,
+                ped: ped1
+            }
+        );
+        assert_eq!(
+            t.check_protected(car, t0 + EXCL_TIMEOUT, |p, v| p == ped1 && v == car),
+            (true, vec![])
+        );
+        assert_eq!(
+            t.check_protected(
+                car,
+                t0 + EXCL_TIMEOUT + Duration::from_millis(1),
+                |_, _| true
+            ),
+            (false, vec![car])
+        );
+        assert_eq!(
+            t.check_protected(
+                car,
+                t0 + EXCL_TIMEOUT + Duration::from_millis(2),
+                |_, _| true
+            ),
+            (false, vec![])
+        );
+
+        // 4. Even within timeout, if the tracked ped no longer exists or no longer sits in
+        // driver seat -1 of `car`, check_protected prunes the entry and requests a clear.
+        assert_eq!(
+            t.update(pid, ped1, Some(car), t0),
+            ExclAction::Set {
+                veh: car,
+                ped: ped1
+            }
+        );
+        assert_eq!(
+            t.check_protected(car, t0 + Duration::from_secs(1), |p, v| {
+                // Simulate ped1 no longer occupying seat -1 of `car`.
+                !(p == ped1 && v == car)
+            }),
+            (false, vec![car])
+        );
+        assert_eq!(
+            t.check_protected(car, t0 + Duration::from_secs(1), |_, _| true),
+            (false, vec![])
+        );
     }
 
     #[test]
@@ -1007,17 +1438,32 @@ mod tests {
             },
         ];
 
-        // Exact handle match on actively-driven remote copy.
+        let fresh = |car, model, pos, bound| LocalVehicle {
+            car,
+            model,
+            pos,
+            owned: false,
+            bound,
+            driving: false,
+        };
+
+        // Exact handle match on actively-driven remote copy (even when bound in objects).
         assert_eq!(
-            match_active_remote(remote_car, model, Vector3::new(999.0, 0.0, 0.0), &remotes),
+            match_active_remote(
+                fresh(remote_car, model, Vector3::new(999.0, 0.0, 0.0), true),
+                &remotes
+            ),
             RemoteMatch::Exact {
                 car: remote_car,
                 object_id: Some(77)
             }
         );
-        // Same model within 2.0 m of actively-driven remote copy.
+        // Newly-entered unbound car of the same model within 2.0 m of actively-driven remote copy.
         assert_eq!(
-            match_active_remote(local_car, model, Vector3::new(11.9, 20.0, 5.0), &remotes),
+            match_active_remote(
+                fresh(local_car, model, Vector3::new(11.9, 20.0, 5.0), false),
+                &remotes
+            ),
             RemoteMatch::Overlapping {
                 remote_car,
                 object_id: Some(77)
@@ -1025,15 +1471,16 @@ mod tests {
         );
         // Same model beyond 2.0 m is a separate local car and allowed normally.
         assert_eq!(
-            match_active_remote(local_car, model, Vector3::new(12.1, 20.0, 5.0), &remotes),
+            match_active_remote(
+                fresh(local_car, model, Vector3::new(12.1, 20.0, 5.0), false),
+                &remotes
+            ),
             RemoteMatch::None
         );
         // Different model even at 0.5 m is not matched.
         assert_eq!(
             match_active_remote(
-                local_car,
-                other_model,
-                Vector3::new(10.5, 20.0, 5.0),
+                fresh(local_car, other_model, Vector3::new(10.5, 20.0, 5.0), false),
                 &remotes
             ),
             RemoteMatch::None
@@ -1041,27 +1488,142 @@ mod tests {
         // Empty/parked remote copy (driver_active = false) is never blocked, even at 0 m.
         assert_eq!(
             match_active_remote(
-                parked_remote,
-                model,
-                Vector3::new(50.0, 50.0, 5.0),
+                fresh(parked_remote, model, Vector3::new(50.0, 50.0, 5.0), true),
                 &remotes
             ),
             RemoteMatch::None
         );
         assert_eq!(
-            match_active_remote(local_car, model, Vector3::new(50.2, 50.0, 5.0), &remotes),
+            match_active_remote(
+                fresh(local_car, model, Vector3::new(50.2, 50.0, 5.0), false),
+                &remotes
+            ),
             RemoteMatch::None
         );
         // Non-finite coords never spuriously match.
         assert_eq!(
             match_active_remote(
-                local_car,
-                model,
-                Vector3::new(f32::NAN, 20.0, 5.0),
+                fresh(local_car, model, Vector3::new(f32::NAN, 20.0, 5.0), false),
                 &remotes
             ),
             RemoteMatch::None
         );
+    }
+
+    #[test]
+    fn two_same_model_cars_side_by_side_with_local_player_driving_one_does_nothing() {
+        let remote_car = Guid { low: 100, high: 1 };
+        let local_car = Guid { low: 200, high: 1 };
+        let dup_car = Guid { low: 201, high: 1 };
+        let model = 0x65a4_6d35_b8a9_cfad;
+
+        let remotes = [RemoteCandidate {
+            car: remote_car,
+            model,
+            pos: Vector3::new(10.0, 20.0, 5.0),
+            object_id: Some(77),
+            driver_active: true,
+        }];
+
+        // 1. Locally owned shared car scraping 1.5 m beside friend's identical car: untouched.
+        let owned_side_by_side = LocalVehicle {
+            car: local_car,
+            model,
+            pos: Vector3::new(11.5, 20.0, 5.0),
+            owned: true,
+            bound: true,
+            driving: true,
+        };
+        let m_owned = match_active_remote(owned_side_by_side, &remotes);
+        assert_eq!(m_owned, RemoteMatch::None);
+        assert_eq!(rescue_target_for_match(m_owned), None);
+        assert_eq!(clamp_protected_seat(m_owned, -1, 55, None), (-1, 55, false));
+
+        // 2. Distinct bound shared car (e.g. parked shared car) 1.5 m beside friend's car: untouched.
+        let bound_side_by_side = LocalVehicle {
+            car: local_car,
+            model,
+            pos: Vector3::new(11.5, 20.0, 5.0),
+            owned: false,
+            bound: true,
+            driving: false,
+        };
+        let m_bound = match_active_remote(bound_side_by_side, &remotes);
+        assert_eq!(m_bound, RemoteMatch::None);
+        assert_eq!(rescue_target_for_match(m_bound), None);
+
+        // 3. Unbound street/mission car the local player is ALREADY driving, now racing
+        // side by side within 1.5 m of friend's identical car: LocalDriveTracker remembers
+        // `local_car` so nothing happens on contact.
+        let mut tracker = LocalDriveTracker::default();
+        assert_eq!(
+            tracker.evaluate(
+                local_car,
+                model,
+                Vector3::new(30.0, 20.0, 5.0),
+                -1,
+                false,
+                false,
+                &remotes
+            ),
+            RemoteMatch::None
+        );
+        assert!(tracker.is_driving(local_car));
+        let m_racing = tracker.evaluate(
+            local_car,
+            model,
+            Vector3::new(11.5, 20.0, 5.0),
+            -1,
+            false,
+            false,
+            &remotes,
+        );
+        assert_eq!(m_racing, RemoteMatch::None);
+        assert_eq!(rescue_target_for_match(m_racing), None);
+        assert_eq!(clamp_protected_seat(m_racing, -1, 0, None), (-1, 0, false));
+
+        // 4. After getting out on foot, freshly entering an unbound duplicate entity within 2 m
+        // suppresses seat -1 / enroll_driver via Overlapping, NEVER warps into `remote_car`,
+        // and does not mark the duplicate as locally driven.
+        tracker.clear();
+        let m_overlap = tracker.evaluate(
+            dup_car,
+            model,
+            Vector3::new(11.0, 20.0, 5.0),
+            -1,
+            false,
+            false,
+            &remotes,
+        );
+        assert_eq!(
+            m_overlap,
+            RemoteMatch::Overlapping {
+                remote_car,
+                object_id: Some(77)
+            }
+        );
+        assert!(!tracker.is_driving(dup_car));
+        assert_eq!(rescue_target_for_match(m_overlap), None);
+        assert_eq!(clamp_protected_seat(m_overlap, -1, 0, None), (0, 77, true));
+
+        // 5. Freshly entering the EXACT remote copy rescues within that same entity only.
+        let m_exact = tracker.evaluate(
+            remote_car,
+            model,
+            Vector3::new(10.0, 20.0, 5.0),
+            -1,
+            false,
+            true,
+            &remotes,
+        );
+        assert_eq!(
+            m_exact,
+            RemoteMatch::Exact {
+                car: remote_car,
+                object_id: Some(77)
+            }
+        );
+        assert_eq!(rescue_target_for_match(m_exact), Some(remote_car));
     }
 
     #[test]
@@ -1089,6 +1651,7 @@ mod tests {
         passengers: Option<i32>,
         model_seats: Option<i32>,
         occupants: HashMap<i32, Guid>,
+        missing: HashSet<Guid>,
         clear_excl_supported: bool,
         calls: Vec<(u64, Vec<u64>)>,
     }
@@ -1098,6 +1661,7 @@ mod tests {
                 passengers: Some(15),
                 model_seats: Some(16),
                 occupants: HashMap::new(),
+                missing: HashSet::new(),
                 clear_excl_supported: true,
                 calls: Vec::new(),
             }
@@ -1113,9 +1677,15 @@ mod tests {
                 std::ptr::write_bytes(out, 0, 4);
             }
             match hash {
-                n::DOES_ENTITY_EXIST => unsafe {
-                    out.write(1);
-                },
+                n::DOES_ENTITY_EXIST => {
+                    let guid = Guid {
+                        low: slice[0],
+                        high: slice[1],
+                    };
+                    unsafe {
+                        out.write(u64::from(!h.missing.contains(&guid)));
+                    }
+                }
                 n::IS_ENTITY_DEAD | n::IS_PED_RAGDOLL => unsafe {
                     out.write(0);
                 },
@@ -1215,7 +1785,9 @@ mod tests {
 
     #[test]
     fn warp_and_anti_carjack_preserve_exclusive_driver_and_support_sixteen_seats() {
+        let _guard = RIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let m = Mod::new(&MOCK_API, "ride-test").unwrap();
+        reset(&m);
         let me = Guid { low: 10, high: 1 };
         let friend = Guid { low: 20, high: 1 };
         let bus = Guid { low: 30, high: 2 };
@@ -1304,5 +1876,106 @@ mod tests {
             (8, world::SeatCountSource::ModelInfo)
         );
         assert_eq!(world::passenger_seats(&m, bus), 7);
+        reset(&m);
+    }
+
+    #[test]
+    fn exclusive_driver_ped_replaced_then_released_lets_local_player_drive() {
+        let _guard = RIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Mod::new(&MOCK_API, "ride-excl-test").unwrap();
+        let pid = 9;
+        let me = Guid { low: 10, high: 1 };
+        let ped1 = Guid { low: 21, high: 1 };
+        let ped2 = Guid { low: 22, high: 1 };
+        let car = Guid { low: 40, high: 2 };
+        let model = 0x1234_5678_9abc_def0;
+
+        MOCK.with_borrow_mut(|h| {
+            *h = MockHost::default();
+            h.occupants.insert(-1, ped1);
+        });
+        reset(&m);
+
+        // Remote driver starts driving `car` with `ped1`.
+        sync_driver(&m, pid, ped1, Some(car));
+        assert!(is_vehicle_protected(&m, car));
+
+        // Puppet ped is replaced mid-drive (e.g. character switch or cull/respawn):
+        // old `ped1` disappears, `ped2` takes seat -1 and sync_driver updates player `pid`.
+        MOCK.with_borrow_mut(|h| {
+            h.missing.insert(ped1);
+            h.occupants.insert(-1, ped2);
+            h.calls.clear();
+        });
+        sync_driver(&m, pid, ped2, Some(car));
+        assert!(is_vehicle_protected(&m, car));
+        MOCK.with_borrow(|h| {
+            assert!(h.calls.iter().any(|(hash, args)| {
+                *hash == n::SET_VEHICLE_EXCLUSIVE_DRIVER && args[2] == ped2.low && args[4] == 0
+            }));
+        });
+
+        // New ped parks and walks away -> protection released and native clear called.
+        MOCK.with_borrow_mut(|h| {
+            h.occupants.clear();
+            h.calls.clear();
+        });
+        sync_driver(&m, pid, ped2, None);
+        assert!(!is_vehicle_protected(&m, car));
+        MOCK.with_borrow(|h| {
+            assert!(
+                h.calls
+                    .iter()
+                    .any(|(hash, _)| *hash == n::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS)
+            );
+        });
+
+        // Also test direct ped cull/removal without an explicit `sync_driver(None)` or `release_driver`:
+        // `is_vehicle_protected` checks live driver seat + existence, prunes, and clears native slots.
+        MOCK.with_borrow_mut(|h| {
+            h.missing.clear();
+            h.occupants.insert(-1, ped2);
+        });
+        sync_driver(&m, pid, ped2, Some(car));
+        assert!(is_vehicle_protected(&m, car));
+        MOCK.with_borrow_mut(|h| {
+            h.missing.insert(ped2);
+            h.occupants.clear();
+            h.occupants.insert(-1, me);
+            h.calls.clear();
+        });
+        assert!(!is_vehicle_protected(&m, car));
+        MOCK.with_borrow(|h| {
+            assert!(
+                h.calls
+                    .iter()
+                    .any(|(hash, _)| *hash == n::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS)
+            );
+        });
+
+        // Local player can now drive `car` normally: not matched, not rescued, reports seat -1.
+        let remotes = [RemoteCandidate {
+            car,
+            model,
+            pos: Vector3::new(0.0, 0.0, 0.0),
+            object_id: Some(77),
+            driver_active: is_vehicle_protected(&m, car),
+        }];
+        let mut tracker = LocalDriveTracker::default();
+        let matched = tracker.evaluate(
+            car,
+            model,
+            Vector3::new(0.0, 0.0, 0.0),
+            -1,
+            false,
+            true,
+            &remotes,
+        );
+        assert_eq!(matched, RemoteMatch::None);
+        assert!(tracker.is_driving(car));
+        assert_eq!(rescue_target_for_match(matched), None);
+        assert_eq!(clamp_protected_seat(matched, -1, 77, None), (-1, 77, false));
+
+        reset(&m);
     }
 }

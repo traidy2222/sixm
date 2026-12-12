@@ -346,6 +346,7 @@ fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Option<PlayerS
         None => {
             if game::in_any_vehicle(m, player) != Some(false) { return None; }
             if enrolling.is_some(){objects::left_street_driver();}
+            crate::ride::left_local_vehicle();
             *PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             let at = game::coords(m, player)?;
             s.pos = [at.x, at.y, at.z];

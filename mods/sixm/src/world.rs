@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle/spawn.rs & read.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle/spawn.rs & read.rs, by TideOPL, GPL-3.0-or-later.
 
 //! Spawning and steering characters and vehicles, with the natives this
 //! build takes them by (found in the title; see `larp-mod-api/natives/ours.json`).
