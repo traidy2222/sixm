@@ -142,6 +142,22 @@ pub fn hide_panel(surface: larp_mod_api::Surface) {
     }
 }
 
+/// Takes away sixm_host's own text note that sixm is loaded. The host
+/// puts it straight on the runner's left panel, not as a mod's panel, so a
+/// mod's `hide_panel` alone leaves it: a blank panel of ours takes the
+/// place, then goes. Until egui draws its own note (every tick until
+/// then, as the host may put its note up after sixm's first tick).
+fn clear_host_banner(m: &Mod) {
+    let mut blank = larp_mod_api::Panel::new(4);
+    blank.row(
+        larp_mod_api::Band::Plain,
+        [(0, " ".to_owned(), larp_mod_api::Tone::Dim)],
+    );
+    if m.show_panel(larp_mod_api::Surface::Menu, &blank) {
+        m.hide_panel(larp_mod_api::Surface::Menu);
+    }
+}
+
 /// Whole wheel notches turned since the last tick, up positive.
 pub fn take_wheel_notches() -> i32 {
     mouse::take_tick_wheel()
@@ -155,9 +171,13 @@ const NOTICE: std::time::Duration = std::time::Duration::from_secs(15);
 pub fn end_tick(m: &Mod) {
     // Once egui draws: the note that sixm is loaded, in its look, in place
     // of the runner's text one (sixm_host's), which this takes away.
-    let greet = ui().as_ref().is_some_and(|u| !u.greeted) && usable(m);
+    // Where egui failed, the host's note stays: it is the only one shown.
+    let greeting = ui().as_ref().is_some_and(|u| !u.greeted) && sixm_egui::status().error.is_none();
+    if greeting {
+        clear_host_banner(m);
+    }
+    let greet = greeting && usable(m);
     if greet {
-        m.hide_panel(larp_mod_api::Surface::Menu);
         let key = crate::keys::name(m, crate::keys::Action::Menu);
         if let Some(u) = ui().as_mut() {
             u.greeted = true;
