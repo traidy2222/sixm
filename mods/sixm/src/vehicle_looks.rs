@@ -309,7 +309,8 @@ pub struct VehicleLooksApplyReport {
     pub confirmed: usize,
     /// Dispatched items not read back yet.
     pub awaiting: Vec<u32>,
-    /// The siren was on when the awaited items were dispatched.
+    /// The siren was on when items were dispatched and has not been turned
+    /// back on since the last of them landed: carried to the next pass.
     pub siren_on: bool,
     pub dirt_applied: bool,
     pub siren_reasserted: bool,
@@ -407,12 +408,72 @@ fn reassert_siren(m: &Mod, car: Guid) -> bool {
             .is_some()
 }
 
+/// The writes and reads one apply pass makes on a copy that passed the guards.
+trait CopyMods {
+    /// `IS_VEHICLE_SIREN_ON`; `false` when it can't be read.
+    fn siren_on(&mut self) -> bool;
+    /// `_ADD_MOD_ITEM_TO_VEHICLE`. It returns nothing: `true` only says the
+    /// call was made.
+    fn add(&mut self, item: u32) -> bool;
+    fn set_dirt(&mut self, level: f32) -> bool;
+    /// The fitted looks now, read from the mod component.
+    fn read(&mut self) -> Option<VehicleLooks>;
+    fn reassert_siren(&mut self) -> bool;
+}
+
+/// The live copy, through the natives and the mod component reader.
+struct LiveCopy<'a> {
+    m: &'a Mod,
+    car: Guid,
+    model: u64,
+}
+
+impl CopyMods for LiveCopy<'_> {
+    fn siren_on(&mut self) -> bool {
+        self.m.native_exists(n::IS_VEHICLE_SIREN_ON)
+            && self
+                .m
+                .call(n::IS_VEHICLE_SIREN_ON, &Args::new().guid(self.car))
+                .is_some_and(|r| r.bool())
+    }
+
+    fn add(&mut self, item: u32) -> bool {
+        self.m
+            .call(
+                n::_ADD_MOD_ITEM_TO_VEHICLE,
+                &Args::new().guid(self.car).uint(item),
+            )
+            .is_some()
+    }
+
+    fn set_dirt(&mut self, level: f32) -> bool {
+        self.m.native_exists(n::SET_VEHICLE_DIRT_LEVEL)
+            && self
+                .m
+                .call(
+                    n::SET_VEHICLE_DIRT_LEVEL,
+                    &Args::new().guid(self.car).float(level),
+                )
+                .is_some()
+    }
+
+    fn read(&mut self) -> Option<VehicleLooks> {
+        crate::paint_factory::inspect_mod_comp(self.car)
+            .filter(|s| s.road_or_bike && s.comp != 0)
+            .map(|s| snapshot_to_looks(self.model, &s))
+    }
+
+    fn reassert_siren(&mut self) -> bool {
+        reassert_siren(self.m, self.car)
+    }
+}
+
 /// Fits a remote look's vetted items (paint, livery, lightbar, body mods) and
 /// optional dirt level on a live, stopped, empty road/bike vehicle copy.
 ///
 /// `awaiting` and `siren_on` carry items dispatched by earlier passes and the
-/// siren state at that time: the add native queues its work, so its result may
-/// only show on a later readback.
+/// siren state from before them: the add native queues its work, so its result
+/// may only show on a later readback.
 pub(crate) fn apply_detailed(
     m: &Mod,
     car: Guid,
@@ -477,13 +538,43 @@ pub(crate) fn apply_detailed(
         };
     };
     let have = snapshot_to_looks(model, &snap);
+    let paint_ok = |item| crate::vehicle_paint::catalog_rgb(m, item).is_some();
+    fit_copy(
+        &mut LiveCopy { m, car, model },
+        want,
+        have,
+        awaiting,
+        siren_on,
+        crate::paint_factory::catalog_slot,
+        paint_ok,
+    )
+}
+
+/// The part of [`apply_detailed`] after the guards: checks the kit, vets the
+/// items against the catalog (`slot_of`, `paint_ok`), fits the missing ones on
+/// `copy` and confirms them by readback. `have` is the copy's reading at the
+/// start of the pass.
+///
+/// A fitted item resets the mod component, which turns the siren off. The
+/// siren state read before the first dispatch is carried from pass to pass
+/// until the siren has been turned back on after the last awaited item
+/// landed. An item that lands on a later frame shows in `have`, after the
+/// siren already went off, so the siren is never read again to decide this.
+fn fit_copy(
+    copy: &mut impl CopyMods,
+    want: &VehicleLooks,
+    have: VehicleLooks,
+    awaiting: &[u32],
+    siren_on: bool,
+    slot_of: impl Fn(u32) -> Option<u32>,
+    paint_ok: impl Fn(u32) -> bool,
+) -> VehicleLooksApplyOutcome {
     if !kit_matches(want.kit, have.kit) {
         return VehicleLooksApplyOutcome::Skipped(
             "kit differs (presets are not applied from remote data)",
         );
     }
-    let paint_ok = |item| crate::vehicle_paint::catalog_rgb(m, item).is_some();
-    let Some(vetted) = vet_remote_looks(want, crate::paint_factory::catalog_slot, paint_ok) else {
+    let Some(vetted) = vet_remote_looks(want, slot_of, paint_ok) else {
         return VehicleLooksApplyOutcome::Skipped("looks outside the wire limits");
     };
 
@@ -494,21 +585,13 @@ pub(crate) fn apply_detailed(
     };
     let (confirmed_before, mut waiting) = split_confirmed(awaiting, &have);
     let plan = plan_vehicle_looks_fit(&vetted.looks, &have, true);
-    let mut siren_on = siren_on && !waiting.is_empty();
+    let mut siren_on = siren_on;
 
     if !plan.add.is_empty() {
-        siren_on |= m.native_exists(n::IS_VEHICLE_SIREN_ON)
-            && m.call(n::IS_VEHICLE_SIREN_ON, &Args::new().guid(car))
-                .is_some_and(|r| r.bool());
-        // Each item replaces whatever its slot held. The native returns
-        // nothing: `is_some` only says the call was made.
+        let was_on = copy.siren_on();
+        // Each item replaces whatever its slot held.
         for &item in &plan.add {
-            if m.call(
-                n::_ADD_MOD_ITEM_TO_VEHICLE,
-                &Args::new().guid(car).uint(item),
-            )
-            .is_some()
-            {
+            if copy.add(item) {
                 report.dispatched += 1;
                 if !waiting.contains(&item) {
                     waiting.push(item);
@@ -517,17 +600,11 @@ pub(crate) fn apply_detailed(
                 report.dispatch_failed += 1;
             }
         }
+        siren_on |= was_on && report.dispatched > 0;
     }
 
     if let Some(dirt_u8) = want.dirt_level
-        && m.native_exists(n::SET_VEHICLE_DIRT_LEVEL)
-        && m.call(
-            n::SET_VEHICLE_DIRT_LEVEL,
-            &Args::new()
-                .guid(car)
-                .float((f32::from(dirt_u8) / 255.0).clamp(0.0, 1.0)),
-        )
-        .is_some()
+        && copy.set_dirt((f32::from(dirt_u8) / 255.0).clamp(0.0, 1.0))
     {
         report.dirt_applied = true;
     }
@@ -535,9 +612,7 @@ pub(crate) fn apply_detailed(
     let after = if plan.add.is_empty() {
         Some(have)
     } else {
-        crate::paint_factory::inspect_mod_comp(car)
-            .filter(|s| s.road_or_bike && s.comp != 0)
-            .map(|s| snapshot_to_looks(model, &s))
+        copy.read()
     };
     let Some(after) = after else {
         report.awaiting = waiting;
@@ -555,10 +630,12 @@ pub(crate) fn apply_detailed(
         .len();
     report.converged = report.remaining_missing == 0;
     report.exact = vetted.dropped == 0 && holds_exactly(want, &after);
-    if report.confirmed > 0 && siren_on {
-        report.siren_reasserted = reassert_siren(m, car);
+    // Turn it back on when an item landed, and once nothing is awaited any
+    // more until a call goes through.
+    if siren_on && (report.confirmed > 0 || waiting.is_empty()) {
+        report.siren_reasserted = copy.reassert_siren();
     }
-    report.siren_on = siren_on && !waiting.is_empty();
+    report.siren_on = siren_on && (!waiting.is_empty() || !report.siren_reasserted);
     report.awaiting = waiting;
     VehicleLooksApplyOutcome::Applied(report)
 }
@@ -991,13 +1068,22 @@ impl RemoteVehicleLooksState {
         }
         self.desired = Some(looks.clone());
         self.desired_owner = owner_id;
-        self.reset_for_spawn();
+        self.restart();
         true
     }
 
     /// Resets apply progress after a spawn, respawn, or replacement while keeping
     /// `desired` so the newly materialized copy immediately receives its looks.
     pub fn reset_for_spawn(&mut self) {
+        self.restart();
+        self.awaiting.clear();
+        self.siren_on = false;
+    }
+
+    /// Re-arms the apply for a new version on the same copy. Items still
+    /// queued on it, and the siren state from before they were sent, stay
+    /// carried: they can still land and turn its siren off.
+    fn restart(&mut self) {
         self.applied_version = None;
         self.apply_tries = 0;
         self.not_ready_tries = 0;
@@ -1007,8 +1093,6 @@ impl RemoteVehicleLooksState {
         self.exact = false;
         self.logged_terminal = false;
         self.logged_slow = false;
-        self.awaiting.clear();
-        self.siren_on = false;
     }
 
     /// Returns `true` when an apply pass is due for a live copy of `copy_model` at `now`.
@@ -1104,8 +1188,10 @@ impl RemoteVehicleLooksState {
             VehicleLooksApplyOutcome::Applied(report) => {
                 self.apply_tries = self.apply_tries.saturating_add(1);
                 self.awaiting = report.awaiting.clone();
-                self.siren_on = report.siren_on && !self.awaiting.is_empty();
-                if report.converged {
+                // Kept until the siren is back on, however many passes that takes.
+                self.siren_on = report.siren_on;
+                let out_of_tries = self.apply_tries >= VEHICLE_LOOKS_MAX_APPLY_TRIES;
+                if report.converged && (!self.siren_on || out_of_tries) {
                     self.done = true;
                     self.exact = report.exact;
                     self.applied_version = Some(ver);
@@ -1124,7 +1210,7 @@ impl RemoteVehicleLooksState {
                             self.apply_tries,
                         ));
                     }
-                } else if self.apply_tries >= VEHICLE_LOOKS_MAX_APPLY_TRIES {
+                } else if out_of_tries {
                     self.exact = false;
                     let tries = self.apply_tries;
                     self.terminal(&mut res, || {
@@ -1172,15 +1258,28 @@ impl RemoteVehicleLooksState {
         model: u64,
         now: Instant,
     ) -> RemoteLooksStepResult {
-        let Some(want) = self.desired.as_ref() else {
-            return RemoteLooksStepResult::default();
-        };
-        let outcome = apply_detailed(m, car, model, want, &self.awaiting, self.siren_on);
-        let step = self.record_outcome(object_id, outcome, now);
+        let step = self.pass(object_id, now, |want, awaiting, siren_on| {
+            apply_detailed(m, car, model, want, awaiting, siren_on)
+        });
         if let Some(ref line) = step.log_line {
             m.log(line);
         }
         step
+    }
+
+    /// One apply pass: hands `apply` the desired looks with the items and
+    /// siren state carried from earlier passes, and records its outcome.
+    fn pass(
+        &mut self,
+        object_id: u32,
+        now: Instant,
+        apply: impl FnOnce(&VehicleLooks, &[u32], bool) -> VehicleLooksApplyOutcome,
+    ) -> RemoteLooksStepResult {
+        let Some(want) = self.desired.as_ref() else {
+            return RemoteLooksStepResult::default();
+        };
+        let outcome = apply(want, &self.awaiting, self.siren_on);
+        self.record_outcome(object_id, outcome, now)
     }
 }
 
@@ -2105,6 +2204,201 @@ mod tests {
         assert_eq!(SIREN_REASSERT, n::SET_VEHICLE_SIREN);
         assert_ne!(SIREN_REASSERT, n::_SET_EMERGENCY_VEHICLE_SIREN_STATE);
         assert_ne!(SIREN_REASSERT, n::SET_SIREN_WITH_NO_DRIVER);
+    }
+
+    /// A copy whose added items land only when the test says so (the add
+    /// native queues its work), and whose siren goes off when one does.
+    #[derive(Default)]
+    struct FakeCopy {
+        looks: VehicleLooks,
+        queued: Vec<u32>,
+        siren: bool,
+        reasserts: usize,
+        /// Re-asserts that fail before one goes through.
+        reassert_failures: usize,
+    }
+
+    impl FakeCopy {
+        /// The queued work for `items` runs on the game's side.
+        fn land(&mut self, items: &[u32]) {
+            for &item in items {
+                if !self.queued.contains(&item) {
+                    continue;
+                }
+                self.queued.retain(|&i| i != item);
+                let slot = catalog(item).expect("a catalog item");
+                self.looks.parts.retain(|&(s, _)| s != slot);
+                self.looks.parts.push((slot, item));
+                self.siren = false;
+            }
+            self.looks = self.looks.canonicalized();
+        }
+    }
+
+    impl CopyMods for FakeCopy {
+        fn siren_on(&mut self) -> bool {
+            self.siren
+        }
+        fn add(&mut self, item: u32) -> bool {
+            self.queued.push(item);
+            true
+        }
+        fn set_dirt(&mut self, _level: f32) -> bool {
+            true
+        }
+        fn read(&mut self) -> Option<VehicleLooks> {
+            Some(self.looks.clone())
+        }
+        fn reassert_siren(&mut self) -> bool {
+            if self.reassert_failures > 0 {
+                self.reassert_failures -= 1;
+                return false;
+            }
+            self.reasserts += 1;
+            self.siren = true;
+            true
+        }
+    }
+
+    /// One frame's apply pass on `copy`, through the production pass and fit.
+    fn fit_frame(
+        remote: &mut RemoteVehicleLooksState,
+        copy: &mut FakeCopy,
+        at: Instant,
+    ) -> RemoteLooksStepResult {
+        remote.pass(7, at, |want, awaiting, siren_on| {
+            let have = copy.read().expect("readable");
+            fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+        })
+    }
+
+    fn police_copy(model: u64) -> FakeCopy {
+        FakeCopy {
+            looks: VehicleLooks {
+                model,
+                ..make_looks(0x77, 0, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB0)])
+            },
+            siren: true,
+            ..FakeCopy::default()
+        }
+    }
+
+    #[test]
+    fn a_lightbar_confirmed_on_a_later_frame_still_turns_the_siren_back_on() {
+        let t0 = Instant::now();
+        let model = 0xC09;
+        let want = VehicleLooks {
+            version: 1,
+            model,
+            ..make_looks(
+                0x77,
+                0,
+                vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
+            )
+        };
+        let mut copy = police_copy(model);
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.sync_entity(Guid { low: 1, high: 400 });
+        assert!(remote.accept(2, &want));
+
+        // Frame 1: both items are sent with the siren on; neither has landed.
+        let mut t = t0;
+        let s = fit_frame(&mut remote, &mut copy, t);
+        assert!(s.log_line.is_none());
+        assert_eq!(copy.queued, vec![0xB1, 0xC1]);
+        assert_eq!(remote.awaiting, vec![0xB1, 0xC1]);
+        assert!(
+            remote.siren_on,
+            "the siren was on before the items were sent"
+        );
+        assert_eq!(copy.reasserts, 0);
+
+        // The livery lands between frames and turns the siren off.
+        copy.land(&[0xB1]);
+        assert!(!copy.siren);
+        t += VEHICLE_LOOKS_RETRY_INTERVAL;
+        assert!(remote.is_due(model, t));
+        // Frame 2: the siren now reads off, but the carried state turns it back
+        // on. The lightbar is still awaited, so the state stays carried.
+        let s = fit_frame(&mut remote, &mut copy, t);
+        assert!(s.log_line.is_none());
+        assert!(copy.siren && copy.reasserts == 1);
+        assert_eq!(remote.awaiting, vec![0xC1]);
+        assert!(remote.siren_on);
+
+        // Frame 3: someone sits in the copy. Nothing is written, nothing is lost.
+        t += VEHICLE_LOOKS_RETRY_INTERVAL;
+        let s = remote.pass(7, t, |_, _, _| {
+            VehicleLooksApplyOutcome::Deferred("occupied")
+        });
+        assert!(s.log_line.is_none());
+        assert!(remote.siren_on && remote.awaiting == vec![0xC1]);
+
+        // The lightbar, the last awaited item, lands on a later frame: siren off.
+        copy.land(&[0xC1]);
+        assert!(!copy.siren);
+        // Frame 4: the readback at the start of the pass confirms it. The first
+        // re-assert fails: not done, the state is still carried.
+        copy.reassert_failures = 1;
+        t += VEHICLE_LOOKS_DEFER_RETRY;
+        assert!(remote.is_due(model, t));
+        let s = fit_frame(&mut remote, &mut copy, t);
+        assert!(s.log_line.is_none() && !s.counted_applied);
+        assert!(!copy.siren, "the call did not go through");
+        assert!(remote.awaiting.is_empty());
+        assert!(remote.siren_on, "carried until the siren is back on");
+        assert!(!remote.is_done());
+
+        // Frame 5: the re-assert goes through. Done, logged once.
+        t += VEHICLE_LOOKS_RETRY_INTERVAL;
+        assert!(remote.is_due(model, t));
+        let s = fit_frame(&mut remote, &mut copy, t);
+        assert!(copy.siren && copy.reasserts == 2);
+        assert!(!remote.siren_on && remote.is_done() && remote.exact());
+        assert!(s.counted_applied);
+        let line = s.log_line.expect("logs the apply");
+        assert!(line.contains("siren_reasserted=1"), "{line}");
+        assert!(copy.queued.is_empty());
+    }
+
+    #[test]
+    fn a_new_version_keeps_the_siren_owed_for_items_still_queued_on_the_copy() {
+        let t0 = Instant::now();
+        let model = 0xC09;
+        let v1 = VehicleLooks {
+            version: 1,
+            model,
+            ..make_looks(0x77, 0, vec![(LIGHTBAR_SLOT, 0xC1)])
+        };
+        let mut copy = police_copy(model);
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.sync_entity(Guid { low: 1, high: 500 });
+        assert!(remote.accept(2, &v1));
+        let _ = fit_frame(&mut remote, &mut copy, t0);
+        assert_eq!(remote.awaiting, vec![0xC1]);
+
+        // v2 arrives (a dirt change) before the lightbar lands on the copy.
+        let v2 = VehicleLooks {
+            version: 2,
+            dirt_level: Some(40),
+            ..v1.clone()
+        };
+        assert!(remote.accept(2, &v2));
+        assert!(remote.siren_on && remote.awaiting == vec![0xC1]);
+        copy.land(&[0xC1]);
+        let t = t0 + Duration::from_millis(16);
+        assert!(remote.is_due(model, t));
+        let s = fit_frame(&mut remote, &mut copy, t);
+        assert!(copy.siren, "v2's pass turns the siren back on");
+        assert!(remote.is_done() && remote.applied_version() == Some(2));
+        assert!(s.log_line.expect("logs").contains("siren_reasserted=1"));
+
+        // A new copy entity starts clean: nothing it carries came from the old one.
+        assert!(remote.accept(2, &VehicleLooks { version: 3, ..v1 }));
+        let _ = fit_frame(&mut remote, &mut police_copy(model), t);
+        assert!(remote.siren_on);
+        remote.sync_entity(Guid { low: 2, high: 500 });
+        assert!(!remote.siren_on && remote.awaiting.is_empty());
     }
 
     #[test]
