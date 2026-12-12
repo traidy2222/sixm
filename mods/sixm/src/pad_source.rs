@@ -31,7 +31,13 @@ mod physical {
     static RUN: AtomicBool = AtomicBool::new(false);
     static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
+    /// The pad slot past XInput's four: the runner's SDL3 pad.
+    const SDL_SLOT: u32 = 4;
+
     fn read(slot: u32) -> Option<RawPad> {
+        if slot == SDL_SLOT {
+            return crate::sdl_pad::read();
+        }
         let mut state = XINPUT_STATE::default();
         // The OS owns device selection, and fills only our local structure.
         if unsafe { XInputGetState(slot, &mut state) } != 0 { return None; }
@@ -53,7 +59,7 @@ mod physical {
             let next = if let Some(slot) = previous {
                 read(slot).map(|p| (slot, p))
             } else {
-                (0..4).find_map(|slot| read(slot).map(|p| (slot, p)))
+                (0..=SDL_SLOT).find_map(|slot| read(slot).map(|p| (slot, p)))
             };
             let delay = if next.is_some() { 4 } else { 400 };
             {
@@ -89,6 +95,7 @@ mod physical {
             h.thread().unpark();
             let _ = h.join();
         }
+        crate::sdl_pad::uninstall();
         *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Frame::default();
         *FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Frame::default();
     }

@@ -124,6 +124,11 @@ fn quieten(data: &mut [u8]) {
     }
 }
 
+/// Whether the game is kept from the input now.
+pub fn blocked() -> bool {
+    BLOCKED.load(Ordering::Acquire)
+}
+
 /// Keeps the game from the input (true) or gives it back (false).
 pub fn set_blocked(on: bool) {
     if BLOCKED.swap(on, Ordering::AcqRel) == on {
