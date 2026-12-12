@@ -1,13 +1,22 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle/read.rs, crates/gottwoapples-game/src/vehicle/apply.rs, and mp/src/sync/vehicles.rs, by TideOPL and contributors, GPL-3.0-or-later.
-//! Full vehicle appearance synchronization: mod kit, factory preset, and up to
-//! 64 fitted `(slot_hash, item_hash)` mod items (paint, liveries, lightbars,
-//! and body mods) across manually spawned, street-enrolled, parked, and moving
-//! traffic vehicles.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle/read.rs, crates/gottwoapples-game/src/vehicle/apply.rs, and mp/src/sync/vehicles.rs, by TideOPL, GPL-3.0-or-later.
+//! Full vehicle appearance synchronization: mod kit, preset, and up to 64
+//! fitted `(slot_hash, item_hash)` mod items (paint, liveries, lightbars, and
+//! body mods) for manually spawned, street-enrolled, parked, and traffic
+//! vehicles.
 //!
-//! All mutating calls go through SixM's native invoker (`Mod::call`) guarded by
-//! `Mod::native_exists` and a verified non-null `CVehicleModComp` read on the
-//! same tick, strictly gated on road/bike classes so aircraft and boats never
-//! touch road-only mod components.
+//! Looks from other players are untrusted. Before they reach
+//! `_ADD_MOD_ITEM_TO_VEHICLE`, the same guards as the 4-slot paint path apply
+//! (`docs/vehicle-paint-sync.md`, `vehicle_paint.rs`):
+//! - the writer path's entry bytes match (`paint_factory::writer_supported`);
+//! - every item sits in the slot its sender named in this title's own catalog,
+//!   and an item in a paint slot resolves to a catalog paint; others are dropped;
+//! - the copy's fitted kit matches the sender's;
+//! - the copy reads back stopped and empty. A moving or occupied copy waits:
+//!   it is checked every second for 3 minutes, then every 10 seconds.
+//!
+//! `_APPLY_VEHICLE_PRESET_BY_HASH` and `_REMOVE_MOD_ITEM_FROM_VEHICLE` cannot be
+//! checked that way yet, so remote looks never call them: the preset travels as
+//! information, and a part the owner took off stays on copies.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -16,39 +25,50 @@ use std::time::{Duration, Instant};
 
 use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod};
-use larp_net::{Client, VehicleLooks};
+use larp_net::{
+    Client, MAX_VEHICLE_LOOKS_PARTS, VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
+    VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, VEHICLE_LOOKS_SLOT_PAINT_TERTIARY,
+    VEHICLE_LOOKS_SLOT_PAINT_TRIM, VehicleLooks,
+};
 
-// Verified 1.0.2.1 (`game_scarlett_master.exe`) vehicle mod and siren native hashes.
-// Confidence: high — statically verified handler -> inner chains on 1.0.2.1:
-// - `0x6641A3E95C5A9BCF`: `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH` (handler 0x04A7E950 -> inner 0x04ABD8E0)
-// - `0xF8D9720AB9633C40`: `VEHICLE::_ADD_MOD_ITEM_TO_VEHICLE` (handler 0x04A7E390 -> inner 0x04ABE000)
-// - `0xBAF45734DD937C4E`: `VEHICLE::_REMOVE_MOD_ITEM_FROM_VEHICLE` (handler 0x04A8CF40 -> inner 0x04AA5360)
-// - `0x2BD8340A7E0612F6`: `VEHICLE::IS_VEHICLE_SIREN_ON` (handler 0x04A8A7E0 -> inner 0x04AA6E70)
-// - `0xBF8DB1700AE93DC1`: `VEHICLE::SET_VEHICLE_SIREN` (handler 0x04A94660 -> inner 0x04A9C510)
-// - `0x23E82748BCEE97B8`: `VEHICLE::_SET_EMERGENCY_VEHICLE_SIREN_STATE` (handler 0x04A8F360 -> inner 0x04AA26A0)
-const APPLY_PRESET: u64 = 0x6641_A3E9_5C5A_9BCF;
-const ADD_MOD_ITEM: u64 = 0xF8D9_720A_B963_3C40;
-const REMOVE_MOD_ITEM: u64 = 0xBAF4_5734_DD93_7C4E;
-const IS_VEHICLE_SIREN_ON: u64 = 0x2BD8_340A_7E06_12F6;
-const SET_VEHICLE_SIREN: u64 = 0xBF8D_B170_0AE9_3DC1;
-const SET_EMERGENCY_SIREN_STATE: u64 = 0x23E8_2748_BCEE_97B8;
-
-/// Poll interval while actively driving an owned vehicle.
-pub const VEHICLE_LOOKS_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Slower poll interval for stationary/background owned vehicles once sent.
-pub const VEHICLE_LOOKS_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+/// Poll interval while the local player drives an owned vehicle.
+const VEHICLE_LOOKS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Poll interval for every other owned vehicle.
+const VEHICLE_LOOKS_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 /// Stability debounce window before emitting mid-drive mod/paint revisions.
-pub const VEHICLE_LOOKS_DEBOUNCE: Duration = Duration::from_millis(400);
+const VEHICLE_LOOKS_DEBOUNCE: Duration = Duration::from_millis(400);
 /// Coalescing window before re-sending the active vehicle's looks to newcomers.
-pub const VEHICLE_LOOKS_NEWCOMER_RESEND_COALESCE: Duration = Duration::from_millis(250);
-/// Retry interval while a remote copy's model, draw handler, or mod component streams in.
-pub const VEHICLE_LOOKS_NOT_READY_RETRY: Duration = Duration::from_millis(250);
-/// Maximum readiness checks before giving up on a copy's current looks version.
-pub const VEHICLE_LOOKS_MAX_NOT_READY_TRIES: u8 = 40;
-/// Retry interval after a partial/unconverged apply pass.
-pub const VEHICLE_LOOKS_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-/// Maximum apply passes per looks version on a live copy before logging once.
-pub const VEHICLE_LOOKS_MAX_APPLY_TRIES: u8 = 5;
+const VEHICLE_LOOKS_NEWCOMER_RESEND_COALESCE: Duration = Duration::from_millis(250);
+/// Retry interval while a copy's model, draw handler, or mod component streams in.
+const VEHICLE_LOOKS_NOT_READY_RETRY: Duration = Duration::from_millis(250);
+/// Readiness checks before giving up on a copy's current looks version.
+const VEHICLE_LOOKS_MAX_NOT_READY_TRIES: u8 = 40;
+/// Retry interval after a pass whose items did not all read back yet.
+const VEHICLE_LOOKS_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Apply passes per looks version on a copy before logging once and stopping.
+const VEHICLE_LOOKS_MAX_APPLY_TRIES: u8 = 5;
+/// Wait between checks while a copy is moving or occupied.
+const VEHICLE_LOOKS_DEFER_RETRY: Duration = Duration::from_secs(1);
+/// Checks at [`VEHICLE_LOOKS_DEFER_RETRY`] before slowing down (3 minutes).
+const VEHICLE_LOOKS_MAX_DEFERS: u8 = 180;
+/// Wait between checks after that, for as long as the copy stays moving or
+/// occupied (a long drive, NPC traffic). A check is a speed read and seat reads.
+const VEHICLE_LOOKS_SLOW_DEFER_RETRY: Duration = Duration::from_secs(10);
+/// First resend of a revision the server has not echoed; doubles per try.
+const VEHICLE_LOOKS_RESEND_FIRST: Duration = Duration::from_secs(1);
+/// Longest wait between resends of an unconfirmed revision.
+const VEHICLE_LOOKS_RESEND_MAX: Duration = Duration::from_secs(16);
+/// Client-side send budget, half the server's allowance (burst 24, one per 150 ms),
+/// so a mass handover never runs into the server dropping sends.
+const SEND_BURST: f32 = 12.0;
+const SEND_EVERY: Duration = Duration::from_millis(300);
+
+const PAINT_SLOTS: [u32; 4] = [
+    VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
+    VEHICLE_LOOKS_SLOT_PAINT_SECONDARY,
+    VEHICLE_LOOKS_SLOT_PAINT_TERTIARY,
+    VEHICLE_LOOKS_SLOT_PAINT_TRIM,
+];
 
 const MAX_LOCAL_VERSION_CACHE: usize = 256;
 const MAX_APPLIES_PER_FRAME: u8 = 2;
@@ -58,6 +78,7 @@ static FRAME_APPLIES: AtomicU8 = AtomicU8::new(0);
 static FRAME_BG_APPLIES: AtomicU8 = AtomicU8::new(0);
 static NEWCOMER_EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEWCOMER_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static PACER: Mutex<Pacer> = Mutex::new(Pacer::new());
 
 /// Resets the per-frame apply cap at the start of each game tick.
 pub(crate) fn begin_frame() {
@@ -72,10 +93,11 @@ pub(crate) fn note_newcomer_joined() {
     NEWCOMER_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// Clears session-scoped newcomer markers on connect/disconnect.
+/// Clears session-scoped markers on connect/disconnect.
 pub(crate) fn reset_session() {
     begin_frame();
     *NEWCOMER_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PACER.lock().unwrap_or_else(|e| e.into_inner()) = Pacer::new();
 }
 
 fn current_newcomer() -> (u64, Option<Instant>) {
@@ -99,10 +121,43 @@ fn take_frame_budget(priority: bool) -> bool {
     true
 }
 
-/// Ordered preset/add/remove diff computed by [`plan_vehicle_looks_fit`].
+/// Token bucket shared by every looks send of this client.
+#[derive(Clone, Copy, Debug)]
+struct Pacer {
+    tokens: f32,
+    at: Option<Instant>,
+}
+
+impl Pacer {
+    const fn new() -> Self {
+        Self {
+            tokens: SEND_BURST,
+            at: None,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        if let Some(at) = self.at {
+            let gained = now.saturating_duration_since(at).as_secs_f32() / SEND_EVERY.as_secs_f32();
+            self.tokens = (self.tokens + gained).min(SEND_BURST);
+        }
+        self.at = Some(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn paced(now: Instant) -> bool {
+    PACER.lock().unwrap_or_else(|e| e.into_inner()).take(now)
+}
+
+/// Add/remove diff computed by [`plan_vehicle_looks_fit`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VehicleLooksFitPlan {
-    pub preset: Option<u32>,
     pub add: Vec<u32>,
     pub remove: Vec<u32>,
 }
@@ -110,20 +165,16 @@ pub struct VehicleLooksFitPlan {
 impl VehicleLooksFitPlan {
     #[inline]
     pub fn is_done(&self) -> bool {
-        self.preset.is_none() && self.add.is_empty() && self.remove.is_empty()
+        self.add.is_empty() && self.remove.is_empty()
     }
 }
 
-/// Computes the exact preset/add/remove diff needed to make `have` match `want`.
+/// Computes the add/remove diff needed to make `have` match `want`.
 ///
 /// - `add` preserves `want.parts` order (paint & livery first) and skips zero or
 ///   already-fitted items.
-/// - `remove` only removes items when `!keep_extra && want.parts_complete` and
-///   skips items whose non-zero slot will already be overwritten by an item in
-///   `want.parts`.
-/// - `preset` is scheduled when `want.preset != 0 && want.preset != have.preset`
-///   and either parts differ, `want.parts` is empty, or the kit differs
-///   (`want.kit != 0 && want.kit != have.kit`).
+/// - `remove` lists items only when `!keep_extra && want.parts_complete`, and
+///   skips items whose non-zero slot an item in `want.parts` will overwrite.
 pub fn plan_vehicle_looks_fit(
     want: &VehicleLooks,
     have: &VehicleLooks,
@@ -147,49 +198,137 @@ pub fn plan_vehicle_looks_fit(
             }
         }
     }
-    let kit_differs = want.kit != 0 && want.kit != have.kit;
-    let preset = if want.preset != 0
-        && want.preset != have.preset
-        && (!add.is_empty() || !remove.is_empty() || want.parts.is_empty() || kit_differs)
-    {
-        Some(want.preset)
-    } else {
-        None
-    };
-    VehicleLooksFitPlan {
-        preset,
-        add,
-        remove,
+    VehicleLooksFitPlan { add, remove }
+}
+
+/// Remote looks reduced to what this client may write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VettedLooks {
+    pub looks: VehicleLooks,
+    /// Items refused: unknown to the local catalog, in another slot than the
+    /// sender said, not a paint in a paint slot, or a second item for one slot.
+    pub dropped: usize,
+}
+
+/// Checks every remote item against the receiving title's catalog.
+///
+/// `slot_of` resolves an item to its catalog slot; `paint_ok` says whether an
+/// item resolves to a catalog paint. The preset is cleared: it never drives a
+/// native from remote data. Returns `None` for a payload outside the wire limits.
+pub fn vet_remote_looks(
+    want: &VehicleLooks,
+    slot_of: impl Fn(u32) -> Option<u32>,
+    paint_ok: impl Fn(u32) -> bool,
+) -> Option<VettedLooks> {
+    if want.version == 0 || want.model == 0 || want.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+        return None;
+    }
+    let mut parts: Vec<(u32, u32)> = Vec::with_capacity(want.parts.len());
+    let mut dropped = 0;
+    for &(slot, item) in &want.parts {
+        let known = slot != 0
+            && item != 0
+            && item != u32::MAX
+            && !parts.iter().any(|&(s, i)| s == slot || i == item)
+            && slot_of(item) == Some(slot)
+            && (!PAINT_SLOTS.contains(&slot) || paint_ok(item));
+        if known {
+            parts.push((slot, item));
+        } else {
+            dropped += 1;
+        }
+    }
+    Some(VettedLooks {
+        looks: VehicleLooks {
+            version: want.version,
+            model: want.model,
+            kit: want.kit,
+            preset: 0,
+            parts,
+            parts_complete: want.parts_complete && dropped == 0,
+            extras_mask: want.extras_mask,
+            dirt_level: want.dirt_level,
+        },
+        dropped,
+    })
+}
+
+/// The paint path's rule: only a copy positively read as stopped and empty is
+/// written. Anything unknown waits.
+pub fn copy_writable(speed: Option<f32>, empty: Option<bool>) -> Result<(), &'static str> {
+    match (speed, empty) {
+        (Some(v), _) if !(0.0..0.15).contains(&v) => Err("moving"),
+        (_, Some(false)) => Err("occupied"),
+        (Some(_), Some(true)) => Ok(()),
+        _ => Err("unreadable"),
     }
 }
 
+/// Items are only fitted on a copy whose kit is the sender's: a preset would
+/// change the kit, and presets are not applied from remote data.
+#[inline]
+pub fn kit_matches(want: u32, have: u32) -> bool {
+    want != 0 && want != u32::MAX && want == have
+}
+
+/// `true` when `have` holds all of `want` and nothing else: the same kit, every
+/// part, no extra part, and neither side truncated. The preset is not compared.
+pub fn holds_exactly(want: &VehicleLooks, have: &VehicleLooks) -> bool {
+    want.parts_complete
+        && have.parts_complete
+        && kit_matches(want.kit, have.kit)
+        && plan_vehicle_looks_fit(want, have, false).is_done()
+}
+
+/// Splits dispatched items into the number a readback shows fitted and those
+/// still awaited. The add native returns nothing, so this is its only result.
+fn split_confirmed(dispatched: &[u32], fitted: &VehicleLooks) -> (usize, Vec<u32>) {
+    let mut confirmed = 0;
+    let mut waiting = Vec::new();
+    for &item in dispatched {
+        if fitted.parts.iter().any(|&(_, i)| i == item) {
+            confirmed += 1;
+        } else if !waiting.contains(&item) {
+            waiting.push(item);
+        }
+    }
+    (confirmed, waiting)
+}
+
 /// Detailed result of one [`apply_detailed`] pass on a live road/bike vehicle copy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VehicleLooksApplyReport {
-    pub comp: usize,
-    pub kit_before: u32,
-    pub kit_after: u32,
-    pub preset_before: u32,
-    pub preset_after: u32,
-    pub preset_applied: bool,
-    pub preset_native_missing: bool,
-    pub items_added: usize,
-    pub items_add_failed: usize,
-    pub items_removed: usize,
-    pub items_remove_failed: usize,
-    pub remove_native_missing: bool,
+    pub kit: u32,
+    /// Remote items the local catalog refused.
+    pub dropped: usize,
+    /// Add calls made this pass.
+    pub dispatched: usize,
+    /// Add calls the native invoker could not make.
+    pub dispatch_failed: usize,
+    /// Dispatched items (this pass or earlier) that a readback shows fitted.
+    pub confirmed: usize,
+    /// Dispatched items not read back yet.
+    pub awaiting: Vec<u32>,
+    /// The siren was on when the awaited items were dispatched.
+    pub siren_on: bool,
     pub dirt_applied: bool,
     pub siren_reasserted: bool,
     pub remaining_missing: usize,
-    pub remaining_extra: usize,
+    /// Fitted items the owner's car lacks, left alone (no removal from remote data).
+    pub extra_kept: usize,
+    /// Every vetted item reads back fitted.
     pub converged: bool,
+    /// The copy holds the full remote looks (see [`holds_exactly`]).
+    pub exact: bool,
 }
 
 /// Outcome returned by [`apply_detailed`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VehicleLooksApplyOutcome {
-    /// Terminal skip (non-road class, invalid entity, or required natives unavailable).
+    /// Terminal skip (invalid payload, class, kit, or a writer this build cannot verify).
     Skipped(&'static str),
+    /// The copy is moving, occupied, or unreadable: nothing was written.
+    Deferred(&'static str),
     /// Copy is not ready yet (model streaming, draw handler missing, or mod component null).
     NotReady {
         model_loaded: bool,
@@ -217,17 +356,7 @@ pub(crate) fn read(m: &Mod, car: Guid, model: u64) -> Option<VehicleLooks> {
     if !snap.road_or_bike || snap.comp == 0 {
         return None;
     }
-    let looks = VehicleLooks {
-        version: 0,
-        model,
-        kit: snap.kit,
-        preset: snap.preset,
-        parts: snap.parts,
-        parts_complete: snap.parts_complete,
-        extras_mask: None,
-        dirt_level: None,
-    }
-    .canonicalized();
+    let looks = snapshot_to_looks(model, &snap);
     (!looks.is_empty()).then_some(looks)
 }
 
@@ -245,45 +374,52 @@ fn snapshot_to_looks(model: u64, snap: &crate::paint_factory::ModCompSnapshot) -
     .canonicalized()
 }
 
-/// Re-asserts an emergency vehicle's siren after a preset or lightbar mod item
-/// mutates the vehicle's mod kit.
-fn reassert_siren(m: &Mod, car: Guid, level: u32) -> bool {
-    let mut called = false;
-    if m.native_exists(SET_EMERGENCY_SIREN_STATE) {
-        if m.call(
-            SET_EMERGENCY_SIREN_STATE,
-            &Args::new().guid(car).uint(level).uint(0).uint(0),
+/// `Some(true)` when every seat reads empty, `Some(false)` when one is taken.
+fn seats_empty(m: &Mod, car: Guid) -> Option<bool> {
+    let count = m
+        .call(
+            n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS,
+            &Args::new().guid(car),
         )
-        .is_some()
-        {
-            called = true;
+        .map(|r| r.int())
+        .filter(|n| (0..=15).contains(n))?;
+    let mut unknown = false;
+    for seat in -1..count {
+        match crate::world::seat_occupant(m, car, seat) {
+            Some(None) => {}
+            Some(Some(_)) => return Some(false),
+            None => unknown = true,
         }
     }
-    if m.native_exists(SET_VEHICLE_SIREN) {
-        if m.call(SET_VEHICLE_SIREN, &Args::new().guid(car).bool(true))
-            .is_some()
-        {
-            called = true;
-        }
-    }
-    if m.native_exists(n::SET_SIREN_WITH_NO_DRIVER) {
-        let _ = m.call(
-            n::SET_SIREN_WITH_NO_DRIVER,
-            &Args::new().guid(car).bool(true),
-        );
-    }
-    called
+    (!unknown).then_some(true)
 }
 
-/// Applies mod-kit preset, fitted parts (paint, livery, lightbar, body mods),
-/// and optional dirt level to a live road/bike vehicle copy once its model,
-/// draw handler, and mod component have loaded.
+/// The only native the siren re-assert calls on a copy. The siren pattern
+/// (`_SET_EMERGENCY_VEHICLE_SIREN_STATE`) and `SET_SIREN_WITH_NO_DRIVER` are
+/// left alone: forcing a pattern would replace the one the copy had.
+const SIREN_REASSERT: u64 = n::SET_VEHICLE_SIREN;
+
+/// Turns an emergency vehicle's siren back on after a fitted item (a
+/// lightbar) mutated its mod component while it was on.
+fn reassert_siren(m: &Mod, car: Guid) -> bool {
+    m.native_exists(SIREN_REASSERT)
+        && m.call(SIREN_REASSERT, &Args::new().guid(car).bool(true))
+            .is_some()
+}
+
+/// Fits a remote look's vetted items (paint, livery, lightbar, body mods) and
+/// optional dirt level on a live, stopped, empty road/bike vehicle copy.
+///
+/// `awaiting` and `siren_on` carry items dispatched by earlier passes and the
+/// siren state at that time: the add native queues its work, so its result may
+/// only show on a later readback.
 pub(crate) fn apply_detailed(
     m: &Mod,
     car: Guid,
     model: u64,
     want: &VehicleLooks,
-    keep_extra: bool,
+    awaiting: &[u32],
+    siren_on: bool,
 ) -> VehicleLooksApplyOutcome {
     if !car.is_some() || model == 0 {
         return VehicleLooksApplyOutcome::Skipped("invalid vehicle handle or model");
@@ -291,13 +427,19 @@ pub(crate) fn apply_detailed(
     if want.model != 0 && want.model != model {
         return VehicleLooksApplyOutcome::Skipped("looks model mismatch");
     }
+    if want.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+        return VehicleLooksApplyOutcome::Skipped("too many parts");
+    }
     if crate::flight::kind(m, model) != crate::flight::Kind::Ground {
         return VehicleLooksApplyOutcome::Skipped("non-road vehicle class");
     }
     if !crate::paint_factory::looks_supported() {
         return VehicleLooksApplyOutcome::Skipped("mod component reader unavailable on this build");
     }
-    if !m.native_exists(ADD_MOD_ITEM) {
+    if !crate::paint_factory::writer_supported() {
+        return VehicleLooksApplyOutcome::Skipped("fitted-item writer not verified on this build");
+    }
+    if !m.native_exists(n::_ADD_MOD_ITEM_TO_VEHICLE) {
         return VehicleLooksApplyOutcome::Skipped("add mod item native unavailable");
     }
     if crate::world::existence(m, car) != Some(true)
@@ -308,6 +450,12 @@ pub(crate) fn apply_detailed(
             has_draw_handler: false,
             has_mod_comp: false,
         };
+    }
+    let speed = m
+        .call(n::GET_ENTITY_SPEED, &Args::new().guid(car))
+        .map(|r| r.float());
+    if let Err(why) = copy_writable(speed, seats_empty(m, car)) {
+        return VehicleLooksApplyOutcome::Deferred(why);
     }
 
     let model_loaded = !m.native_exists(n::HAS_MODEL_LOADED)
@@ -321,90 +469,56 @@ pub(crate) fn apply_detailed(
     }
     let has_draw_handler = snap.as_ref().is_some_and(|s| s.has_draw_handler);
     let has_mod_comp = snap.as_ref().is_some_and(|s| s.comp != 0);
-    if !model_loaded || !has_draw_handler || !has_mod_comp {
+    let Some(snap) = snap.filter(|_| model_loaded && has_draw_handler && has_mod_comp) else {
         return VehicleLooksApplyOutcome::NotReady {
             model_loaded,
             has_draw_handler,
             has_mod_comp,
         };
+    };
+    let have = snapshot_to_looks(model, &snap);
+    if !kit_matches(want.kit, have.kit) {
+        return VehicleLooksApplyOutcome::Skipped(
+            "kit differs (presets are not applied from remote data)",
+        );
     }
-    let snap = snap.expect("checked has_mod_comp");
-    let mut have = snapshot_to_looks(model, &snap);
-
-    let mut report = VehicleLooksApplyReport {
-        comp: snap.comp,
-        kit_before: have.kit,
-        kit_after: have.kit,
-        preset_before: have.preset,
-        preset_after: have.preset,
-        ..VehicleLooksApplyReport::default()
+    let paint_ok = |item| crate::vehicle_paint::catalog_rgb(m, item).is_some();
+    let Some(vetted) = vet_remote_looks(want, crate::paint_factory::catalog_slot, paint_ok) else {
+        return VehicleLooksApplyOutcome::Skipped("looks outside the wire limits");
     };
 
-    let mut plan = plan_vehicle_looks_fit(want, &have, keep_extra);
-    if plan.is_done() && want.dirt_level.is_none() {
-        report.converged = true;
-        return VehicleLooksApplyOutcome::Applied(report);
-    }
+    let mut report = VehicleLooksApplyReport {
+        kit: have.kit,
+        dropped: vetted.dropped,
+        ..VehicleLooksApplyReport::default()
+    };
+    let (confirmed_before, mut waiting) = split_confirmed(awaiting, &have);
+    let plan = plan_vehicle_looks_fit(&vetted.looks, &have, true);
+    let mut siren_on = siren_on && !waiting.is_empty();
 
-    let siren_was_on = m.native_exists(IS_VEHICLE_SIREN_ON)
-        && m.call(IS_VEHICLE_SIREN_ON, &Args::new().guid(car))
-            .is_some_and(|r| r.bool());
-
-    // 1. Preset first: sets kit (+0x2E0), preset (+0x2E4), kit tags (incl. "police"),
-    //    removes non-preset items, and fits preset items (e.g. lightbar + livery).
-    if let Some(preset) = plan.preset {
-        if !m.native_exists(APPLY_PRESET) {
-            report.preset_native_missing = true;
-        } else {
-            let _ = m.call(APPLY_PRESET, &Args::new().guid(car).uint(preset));
-            report.preset_applied = true;
-
-            // Re-check component and re-read fitted items after the preset changed them.
-            let Some(updated_snap) = crate::paint_factory::inspect_mod_comp(car)
-                .filter(|s| s.road_or_bike && s.comp != 0)
-            else {
-                return VehicleLooksApplyOutcome::NotReady {
-                    model_loaded,
-                    has_draw_handler,
-                    has_mod_comp: false,
-                };
-            };
-            have = snapshot_to_looks(model, &updated_snap);
-            report.kit_after = have.kit;
-            report.preset_after = have.preset;
-            plan = plan_vehicle_looks_fit(want, &have, keep_extra);
-        }
-    }
-
-    // 2. Fit missing mod items (each replaces whatever was previously in its slot).
-    for &item in &plan.add {
-        if m.call(ADD_MOD_ITEM, &Args::new().guid(car).uint(item))
-            .is_some_and(|r| r.bool())
-        {
-            report.items_added += 1;
-        } else {
-            report.items_add_failed += 1;
-        }
-    }
-
-    // 3. Remove extra mod items the owner's car does not have (only when `!keep_extra && complete`).
-    if !plan.remove.is_empty() {
-        if !m.native_exists(REMOVE_MOD_ITEM) {
-            report.remove_native_missing = true;
-        } else {
-            for &item in &plan.remove {
-                if m.call(REMOVE_MOD_ITEM, &Args::new().guid(car).uint(item))
-                    .is_some_and(|r| r.bool())
-                {
-                    report.items_removed += 1;
-                } else {
-                    report.items_remove_failed += 1;
+    if !plan.add.is_empty() {
+        siren_on |= m.native_exists(n::IS_VEHICLE_SIREN_ON)
+            && m.call(n::IS_VEHICLE_SIREN_ON, &Args::new().guid(car))
+                .is_some_and(|r| r.bool());
+        // Each item replaces whatever its slot held. The native returns
+        // nothing: `is_some` only says the call was made.
+        for &item in &plan.add {
+            if m.call(
+                n::_ADD_MOD_ITEM_TO_VEHICLE,
+                &Args::new().guid(car).uint(item),
+            )
+            .is_some()
+            {
+                report.dispatched += 1;
+                if !waiting.contains(&item) {
+                    waiting.push(item);
                 }
+            } else {
+                report.dispatch_failed += 1;
             }
         }
     }
 
-    // 4. Optional dirt level (`0..=255` -> `0.0..=1.0`) when supplied.
     if let Some(dirt_u8) = want.dirt_level
         && m.native_exists(n::SET_VEHICLE_DIRT_LEVEL)
         && m.call(
@@ -418,37 +532,71 @@ pub(crate) fn apply_detailed(
         report.dirt_applied = true;
     }
 
-    // 5. Re-assert siren after a preset or lightbar item mutation.
-    if (report.preset_applied || report.items_added > 0) && siren_was_on {
-        report.siren_reasserted = reassert_siren(m, car, 1);
-    }
-
-    // 6. Post-apply readback to verify convergence and report any remaining gaps.
-    if let Some(after_snap) =
-        crate::paint_factory::inspect_mod_comp(car).filter(|s| s.road_or_bike && s.comp != 0)
-    {
-        let after = snapshot_to_looks(model, &after_snap);
-        report.kit_after = after.kit;
-        report.preset_after = after.preset;
-        let rem_plan = plan_vehicle_looks_fit(want, &after, keep_extra);
-        report.remaining_missing = rem_plan.add.len();
-        report.remaining_extra = rem_plan.remove.len();
-        report.converged = rem_plan.add.is_empty() && rem_plan.remove.is_empty();
+    let after = if plan.add.is_empty() {
+        Some(have)
     } else {
+        crate::paint_factory::inspect_mod_comp(car)
+            .filter(|s| s.road_or_bike && s.comp != 0)
+            .map(|s| snapshot_to_looks(model, &s))
+    };
+    let Some(after) = after else {
+        report.awaiting = waiting;
+        report.siren_on = siren_on;
         report.remaining_missing = plan.add.len();
-        report.remaining_extra = plan.remove.len();
-        report.converged = false;
+        return VehicleLooksApplyOutcome::Applied(report);
+    };
+    let (confirmed_after, waiting) = split_confirmed(&waiting, &after);
+    report.confirmed = confirmed_before + confirmed_after;
+    report.remaining_missing = plan_vehicle_looks_fit(&vetted.looks, &after, true)
+        .add
+        .len();
+    report.extra_kept = plan_vehicle_looks_fit(&vetted.looks, &after, false)
+        .remove
+        .len();
+    report.converged = report.remaining_missing == 0;
+    report.exact = vetted.dropped == 0 && holds_exactly(want, &after);
+    if report.confirmed > 0 && siren_on {
+        report.siren_reasserted = reassert_siren(m, car);
     }
-
+    report.siren_on = siren_on && !waiting.is_empty();
+    report.awaiting = waiting;
     VehicleLooksApplyOutcome::Applied(report)
 }
 
-/// Pure local vehicle looks poller, debounced change detector, and newcomer re-sender.
+/// Where a newly owned vehicle stands against the looks the server stored for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Handover {
+    /// Our own looks, or none stored: changes are sent as revisions.
+    #[default]
+    Clear,
+    /// Handed a car whose stored looks came from someone else: the copy is
+    /// brought to them before anything is sent.
+    Reconciling,
+    /// The copy never fully took the stored looks: they stay as stored and
+    /// nothing is sent while we own it.
+    Held,
+}
+
+/// A revision the server has not echoed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unconfirmed {
+    wire: VehicleLooks,
+    tries: u8,
+    next_at: Option<Instant>,
+}
+
+fn resend_backoff(tries: u8) -> Duration {
+    let doublings = u32::from(tries.saturating_sub(1)).min(8);
+    (VEHICLE_LOOKS_RESEND_FIRST * (1 << doublings)).min(VEHICLE_LOOKS_RESEND_MAX)
+}
+
+/// Local vehicle looks poller, debounced change detector, handover guard, and
+/// reliable sender for one owned vehicle.
 ///
-/// Emits immediately on first non-empty reading for a vehicle, debounces rapid
-/// mod/paint edits while driving, never sends unchanged looks on the fast state
-/// path, and maintains a monotonic per-object version counter across brief
-/// exits/re-entries and ownership handoffs.
+/// Emits immediately on the first non-empty reading of a car with no stored
+/// looks, debounces rapid edits while driving, resends a revision with backoff
+/// until the server's stored version echoes it, and keeps versions monotonic
+/// across exits, re-entries, and ownership handovers.
 #[derive(Clone, Debug)]
 pub struct LocalVehicleLooksTracker {
     poll_interval: Duration,
@@ -456,11 +604,18 @@ pub struct LocalVehicleLooksTracker {
     active_object_id: Option<u32>,
     active_model: u64,
     next_poll_at: Option<Instant>,
+    /// Highest version seen from the server or sent, per object.
     versions: HashMap<u32, u32>,
+    /// The reading changes are compared with, for the current ownership and
+    /// copy: our last send, or the copy read after a confirmed handover.
     last_sent_canon: Option<VehicleLooks>,
     last_sent_wire: Option<VehicleLooks>,
     pending_change: Option<(VehicleLooks, Instant)>,
     newcomer_resend_at: Option<Instant>,
+    newcomer_seen: u64,
+    handover: Handover,
+    reconcile: RemoteVehicleLooksState,
+    unconfirmed: Option<Unconfirmed>,
 }
 
 impl Default for LocalVehicleLooksTracker {
@@ -482,34 +637,112 @@ impl LocalVehicleLooksTracker {
             last_sent_wire: None,
             pending_change: None,
             newcomer_resend_at: None,
+            newcomer_seen: 0,
+            handover: Handover::Clear,
+            reconcile: RemoteVehicleLooksState::default(),
+            unconfirmed: None,
         }
     }
 
-    /// Updates polling interval (e.g. faster while locally driven, slower when parked/idle).
+    /// Updates polling interval (faster while locally driven, slower otherwise).
     pub fn set_poll_interval(&mut self, interval: Duration) {
         self.poll_interval = interval;
     }
 
-    /// Seeds version tracking from the server's retained `NetObject::looks` baseline
-    /// so ownership handoffs never regress `version` or re-send unchanged looks.
-    pub fn sync_baseline(&mut self, object_id: u32, baseline: Option<&VehicleLooks>) {
+    /// Takes in the server's stored `NetObject::looks` for an owned object whose
+    /// copy is a `model`.
+    ///
+    /// - A stored version at or above an unconfirmed send confirms it.
+    /// - Versions never regress.
+    /// - Stored looks for this model, while we hold no reference reading for
+    ///   this ownership (a handover, or the car coming back to a former
+    ///   author whose copy may have been recreated stock), start reconciling:
+    ///   nothing is sent until the copy fully holds them. Who sent the stored
+    ///   version does not matter.
+    pub fn sync_baseline(&mut self, object_id: u32, model: u64, baseline: Option<&VehicleLooks>) {
         let Some(base) = baseline else { return };
-        let entry = self.versions.entry(object_id).or_insert(0);
-        if base.version > *entry {
-            *entry = base.version;
+        if self
+            .unconfirmed
+            .as_ref()
+            .is_some_and(|u| u.wire.model == base.model && base.version >= u.wire.version)
+        {
+            self.unconfirmed = None;
         }
-        if self.active_object_id != Some(object_id) && self.last_sent_canon.is_none() {
-            let mut canon = base.canonicalized();
-            canon.version = 0;
+        let seen = self.versions.entry(object_id).or_insert(0);
+        if base.version > *seen {
+            *seen = base.version;
+        }
+        let no_reference = self.last_sent_canon.is_none() && self.unconfirmed.is_none();
+        if no_reference && base.model == model && self.handover == Handover::Clear {
+            self.handover = Handover::Reconciling;
+            self.reconcile = RemoteVehicleLooksState::default();
+            self.reconcile.accept(0, base);
             self.active_object_id = Some(object_id);
             self.active_model = base.model;
-            self.last_sent_canon = Some(canon);
-            self.last_sent_wire = Some(base.clone());
+            self.last_sent_canon = None;
+            self.last_sent_wire = None;
+            self.pending_change = None;
+            self.newcomer_resend_at = None;
+            self.unconfirmed = None;
         }
     }
 
-    /// Clears active-vehicle polling state when the local player leaves the driver
-    /// seat while preserving per-object monotonic version numbers.
+    /// Ends a handover (reconciling or held) that was about another model than
+    /// the car now driven, such as an NPC that changed cars. Otherwise it
+    /// would wait for a car that never comes back, and send nothing again.
+    pub fn follow_model(&mut self, model: u64) {
+        if self.handover != Handover::Clear && self.active_model != model {
+            self.on_leave_driver_seat();
+        }
+    }
+
+    /// `true` while a handed-over copy is being brought to the stored looks.
+    #[inline]
+    pub fn reconciling(&self) -> bool {
+        self.handover == Handover::Reconciling
+    }
+
+    /// `true` once a handed-over copy failed to take the stored looks.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub fn held(&self) -> bool {
+        self.handover == Handover::Held
+    }
+
+    /// Ends a handover. `Some(reading)` is a reading of the copy taken after a
+    /// confirmed full apply: it becomes the reference later changes are
+    /// compared with, and the stored version becomes ours. `None` keeps the
+    /// stored looks and sends nothing for as long as we own the car.
+    pub fn finish_handover(
+        &mut self,
+        object_id: u32,
+        reading: Option<&VehicleLooks>,
+        now: Instant,
+    ) {
+        if self.handover != Handover::Reconciling {
+            return;
+        }
+        let stored = self.reconcile.desired.take();
+        self.reconcile = RemoteVehicleLooksState::default();
+        let (Some(reading), Some(stored)) = (reading, stored) else {
+            self.handover = Handover::Held;
+            return;
+        };
+        let mut canon = reading.canonicalized();
+        canon.version = 0;
+        canon.model = stored.model;
+        let seen = self.versions.entry(object_id).or_insert(0);
+        *seen = (*seen).max(stored.version);
+        self.handover = Handover::Clear;
+        self.active_object_id = Some(object_id);
+        self.active_model = stored.model;
+        self.last_sent_canon = Some(canon);
+        self.last_sent_wire = Some(stored);
+        self.next_poll_at = Some(now + self.poll_interval);
+    }
+
+    /// Clears per-car state when the object stops being ours, keeping the
+    /// per-object monotonic version numbers.
     pub fn on_leave_driver_seat(&mut self) {
         self.active_object_id = None;
         self.active_model = 0;
@@ -518,6 +751,9 @@ impl LocalVehicleLooksTracker {
         self.last_sent_wire = None;
         self.pending_change = None;
         self.newcomer_resend_at = None;
+        self.handover = Handover::Clear;
+        self.reconcile = RemoteVehicleLooksState::default();
+        self.unconfirmed = None;
     }
 
     /// Latest transmitted looks snapshot for the currently tracked vehicle, if any.
@@ -527,13 +763,23 @@ impl LocalVehicleLooksTracker {
         self.last_sent_wire.as_ref()
     }
 
-    /// Returns `true` when it is time to poll the local vehicle's mod component.
+    /// Returns `true` when it is time to read the local vehicle's mod component.
+    /// Never while a send waits for the server, or during or after a handover
+    /// that has not been confirmed.
     #[inline]
     pub fn poll_due(&self, object_id: Option<u32>, now: Instant) -> bool {
+        if self.handover != Handover::Clear || self.unconfirmed.is_some() {
+            return false;
+        }
         if object_id.is_some() && self.active_object_id != object_id {
             return true;
         }
         self.next_poll_at.is_none_or(|t| now >= t)
+    }
+
+    /// Records a poll attempt, so an unreadable car is not read every frame.
+    pub fn mark_polled(&mut self, now: Instant) {
+        self.next_poll_at = Some(now + self.poll_interval);
     }
 
     /// Schedules a coalesced re-send (same version) when a newcomer joins the session.
@@ -543,14 +789,43 @@ impl LocalVehicleLooksTracker {
         }
     }
 
-    /// Returns a due newcomer re-send payload without bumping `version`.
-    pub fn take_newcomer_resend(&mut self, now: Instant) -> Option<VehicleLooks> {
+    /// Returns a due newcomer re-send without bumping `version`, within the
+    /// send budget. Dropped while a revision waits for the server: that send
+    /// reaches the newcomer too.
+    pub fn take_newcomer_resend(
+        &mut self,
+        now: Instant,
+        pace: impl FnOnce(Instant) -> bool,
+    ) -> Option<VehicleLooks> {
         let due = self.newcomer_resend_at?;
         if now < due {
             return None;
         }
+        if self.unconfirmed.is_some() || self.handover != Handover::Clear {
+            self.newcomer_resend_at = None;
+            return None;
+        }
+        if !pace(now) {
+            return None;
+        }
         self.newcomer_resend_at = None;
         self.last_sent_wire.clone()
+    }
+
+    /// Returns the unconfirmed revision when its (re)send is due and the send
+    /// budget allows, backing off 1 s, 2 s, 4 s ... up to 16 s between tries.
+    pub fn take_send(
+        &mut self,
+        now: Instant,
+        pace: impl FnOnce(Instant) -> bool,
+    ) -> Option<VehicleLooks> {
+        let unconfirmed = self.unconfirmed.as_mut()?;
+        if unconfirmed.next_at.is_some_and(|t| now < t) || !pace(now) {
+            return None;
+        }
+        unconfirmed.tries = unconfirmed.tries.saturating_add(1);
+        unconfirmed.next_at = Some(now + resend_backoff(unconfirmed.tries));
+        Some(unconfirmed.wire.clone())
     }
 
     fn next_version(&mut self, object_id: u32) -> u32 {
@@ -563,11 +838,31 @@ impl LocalVehicleLooksTracker {
         *slot
     }
 
+    fn emit(&mut self, object_id: u32, model: u64, canon: VehicleLooks) -> VehicleLooks {
+        let mut wire = canon.clone();
+        wire.version = self.next_version(object_id);
+        self.active_object_id = Some(object_id);
+        self.active_model = model;
+        self.last_sent_canon = Some(canon);
+        self.last_sent_wire = Some(wire.clone());
+        self.pending_change = None;
+        self.newcomer_resend_at = None;
+        self.unconfirmed = Some(Unconfirmed {
+            wire: wire.clone(),
+            tries: 0,
+            next_at: None,
+        });
+        wire
+    }
+
     /// Feeds one live [`VehicleLooks`] reading for `(object_id, model)` at `now`.
     ///
     /// - First non-empty reading for a vehicle emits immediately.
-    /// - Subsequent changes emit once after remaining stable for [`Self::debounce`].
-    /// - Unchanged or transient all-empty readings return `None`.
+    /// - Subsequent changes emit once after remaining stable for the debounce.
+    /// - Unchanged or transient all-empty readings return `None`, and so does
+    ///   every reading during or after an unconfirmed handover.
+    ///
+    /// An emitted revision is also queued for [`Self::take_send`].
     pub fn observe(
         &mut self,
         object_id: u32,
@@ -576,7 +871,7 @@ impl LocalVehicleLooksTracker {
         now: Instant,
     ) -> Option<VehicleLooks> {
         self.next_poll_at = Some(now + self.poll_interval);
-        if object_id == 0 || model == 0 {
+        if object_id == 0 || model == 0 || self.handover != Handover::Clear {
             return None;
         }
         let mut canon = reading.canonicalized();
@@ -589,16 +884,7 @@ impl LocalVehicleLooksTracker {
         let switched_vehicle =
             self.active_object_id != Some(object_id) || self.active_model != model;
         if switched_vehicle || self.last_sent_canon.is_none() {
-            let ver = self.next_version(object_id);
-            let mut wire = canon.clone();
-            wire.version = ver;
-            self.active_object_id = Some(object_id);
-            self.active_model = model;
-            self.last_sent_canon = Some(canon);
-            self.last_sent_wire = Some(wire.clone());
-            self.pending_change = None;
-            self.newcomer_resend_at = None;
-            return Some(wire);
+            return Some(self.emit(object_id, model, canon));
         }
 
         if self.last_sent_canon.as_ref() == Some(&canon) {
@@ -609,32 +895,15 @@ impl LocalVehicleLooksTracker {
         match &self.pending_change {
             Some((prev_pending, since)) if prev_pending == &canon => {
                 if now.saturating_duration_since(*since) >= self.debounce {
-                    let ver = self.next_version(object_id);
-                    let mut wire = canon.clone();
-                    wire.version = ver;
-                    self.last_sent_canon = Some(canon);
-                    self.last_sent_wire = Some(wire.clone());
-                    self.pending_change = None;
-                    self.newcomer_resend_at = None;
-                    Some(wire)
+                    Some(self.emit(object_id, model, canon))
                 } else {
                     None
                 }
             }
+            _ if self.debounce.is_zero() => Some(self.emit(object_id, model, canon)),
             _ => {
-                if self.debounce.is_zero() {
-                    let ver = self.next_version(object_id);
-                    let mut wire = canon.clone();
-                    wire.version = ver;
-                    self.last_sent_canon = Some(canon);
-                    self.last_sent_wire = Some(wire.clone());
-                    self.pending_change = None;
-                    self.newcomer_resend_at = None;
-                    Some(wire)
-                } else {
-                    self.pending_change = Some((canon, now));
-                    None
-                }
+                self.pending_change = Some((canon, now));
+                None
             }
         }
     }
@@ -643,9 +912,6 @@ impl LocalVehicleLooksTracker {
 /// Result of recording one [`VehicleLooksApplyOutcome`] on a [`RemoteVehicleLooksState`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteLooksStepResult {
-    /// `true` when preset/items were fitted and siren state should re-assert immediately
-    /// (police lightbars must be fitted before `_SET_EMERGENCY_VEHICLE_SIREN_STATE` takes).
-    pub reset_siren: bool,
     /// Single diagnostic log line emitted on convergence, terminal failure, or skip
     /// (`None` during normal retries so logs never spam).
     pub log_line: Option<String>,
@@ -662,9 +928,15 @@ pub struct RemoteVehicleLooksState {
     applied_version: Option<u32>,
     apply_tries: u8,
     not_ready_tries: u8,
+    defer_tries: u8,
     next_try_at: Option<Instant>,
     done: bool,
+    exact: bool,
     logged_terminal: bool,
+    /// The copy stayed moving or occupied through the fast checks (logged once).
+    logged_slow: bool,
+    awaiting: Vec<u32>,
+    siren_on: bool,
 }
 
 impl RemoteVehicleLooksState {
@@ -673,6 +945,7 @@ impl RemoteVehicleLooksState {
         self.desired.as_ref()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub const fn applied_version(&self) -> Option<u32> {
         self.applied_version
@@ -681,6 +954,12 @@ impl RemoteVehicleLooksState {
     #[inline]
     pub const fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// `true` when the last finished pass left the copy holding the full looks.
+    #[inline]
+    pub const fn exact(&self) -> bool {
+        self.exact
     }
 
     /// Resets apply progress automatically whenever the local copy handle changes
@@ -694,8 +973,9 @@ impl RemoteVehicleLooksState {
 
     /// Ingests an incoming [`VehicleLooks`] from `owner_id`. Returns `true` if the
     /// look is newer (or from a new owner / model) and arms application on the copy.
-    pub fn accept(&mut self, owner_id: u32, looks: VehicleLooks) -> bool {
-        if looks.version == 0 || looks.model == 0 {
+    /// A payload outside the wire limits is ignored.
+    pub fn accept(&mut self, owner_id: u32, looks: &VehicleLooks) -> bool {
+        if looks.version == 0 || looks.model == 0 || looks.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
             return false;
         }
         let is_newer = match &self.desired {
@@ -709,13 +989,9 @@ impl RemoteVehicleLooksState {
         if !is_newer {
             return false;
         }
-        self.desired = Some(looks);
+        self.desired = Some(looks.clone());
         self.desired_owner = owner_id;
-        self.apply_tries = 0;
-        self.not_ready_tries = 0;
-        self.next_try_at = None;
-        self.done = false;
-        self.logged_terminal = false;
+        self.reset_for_spawn();
         true
     }
 
@@ -725,9 +1001,14 @@ impl RemoteVehicleLooksState {
         self.applied_version = None;
         self.apply_tries = 0;
         self.not_ready_tries = 0;
+        self.defer_tries = 0;
         self.next_try_at = None;
         self.done = false;
+        self.exact = false;
         self.logged_terminal = false;
+        self.logged_slow = false;
+        self.awaiting.clear();
+        self.siren_on = false;
     }
 
     /// Returns `true` when an apply pass is due for a live copy of `copy_model` at `now`.
@@ -742,6 +1023,15 @@ impl RemoteVehicleLooksState {
             return false;
         }
         self.next_try_at.is_none_or(|t| now >= t)
+    }
+
+    fn terminal(&mut self, res: &mut RemoteLooksStepResult, line: impl FnOnce() -> String) {
+        self.done = true;
+        if !self.logged_terminal {
+            self.logged_terminal = true;
+            res.counted_failed = true;
+            res.log_line = Some(line());
+        }
     }
 
     /// Processes the outcome of one [`apply_detailed`] pass and updates retry/log state.
@@ -771,13 +1061,26 @@ impl RemoteVehicleLooksState {
 
         match outcome {
             VehicleLooksApplyOutcome::Skipped(reason) => {
-                self.done = true;
-                if !self.logged_terminal {
-                    self.logged_terminal = true;
-                    res.counted_failed = true;
-                    res.log_line = Some(format!(
-                        "vehicle_looks: object {object_id} skipped ({want_summary}): {reason}"
-                    ));
+                self.exact = false;
+                self.terminal(&mut res, || {
+                    format!("vehicle_looks: object {object_id} skipped ({want_summary}): {reason}")
+                });
+            }
+            VehicleLooksApplyOutcome::Deferred(why) => {
+                self.defer_tries = self.defer_tries.saturating_add(1);
+                if self.defer_tries >= VEHICLE_LOOKS_MAX_DEFERS {
+                    self.exact = false;
+                    if !self.logged_slow {
+                        self.logged_slow = true;
+                        let tries = self.defer_tries;
+                        res.log_line = Some(format!(
+                            "vehicle_looks: object {object_id} waiting ({want_summary}): copy not stopped and empty after {tries} checks (last: {why}); checking every {}s",
+                            VEHICLE_LOOKS_SLOW_DEFER_RETRY.as_secs()
+                        ));
+                    }
+                    self.next_try_at = Some(now + VEHICLE_LOOKS_SLOW_DEFER_RETRY);
+                } else {
+                    self.next_try_at = Some(now + VEHICLE_LOOKS_DEFER_RETRY);
                 }
             }
             VehicleLooksApplyOutcome::NotReady {
@@ -787,83 +1090,55 @@ impl RemoteVehicleLooksState {
             } => {
                 self.not_ready_tries = self.not_ready_tries.saturating_add(1);
                 if self.not_ready_tries >= VEHICLE_LOOKS_MAX_NOT_READY_TRIES {
-                    self.done = true;
-                    if !self.logged_terminal {
-                        self.logged_terminal = true;
-                        res.counted_failed = true;
-                        res.log_line = Some(format!(
-                            "vehicle_looks: object {object_id} failed ({want_summary}): copy never became ready after {} checks (model_loaded={model_loaded} draw_handler={has_draw_handler} mod_comp={has_mod_comp})",
-                            self.not_ready_tries
-                        ));
-                    }
+                    self.exact = false;
+                    let tries = self.not_ready_tries;
+                    self.terminal(&mut res, || {
+                        format!(
+                            "vehicle_looks: object {object_id} failed ({want_summary}): copy never became ready after {tries} checks (model_loaded={model_loaded} draw_handler={has_draw_handler} mod_comp={has_mod_comp})"
+                        )
+                    });
                 } else {
                     self.next_try_at = Some(now + VEHICLE_LOOKS_NOT_READY_RETRY);
                 }
             }
             VehicleLooksApplyOutcome::Applied(report) => {
                 self.apply_tries = self.apply_tries.saturating_add(1);
-                res.reset_siren = report.preset_applied || report.items_added > 0;
+                self.awaiting = report.awaiting.clone();
+                self.siren_on = report.siren_on && !self.awaiting.is_empty();
                 if report.converged {
                     self.done = true;
+                    self.exact = report.exact;
                     self.applied_version = Some(ver);
                     if !self.logged_terminal {
                         self.logged_terminal = true;
                         res.counted_applied = true;
-                        let mut fail_notes = Vec::new();
-                        if report.preset_native_missing {
-                            fail_notes.push("preset_native_missing".to_owned());
-                        }
-                        if report.remove_native_missing {
-                            fail_notes.push("remove_native_missing".to_owned());
-                        }
-                        if report.items_add_failed > 0 {
-                            fail_notes.push(format!("add_failed={}", report.items_add_failed));
-                        }
-                        if report.items_remove_failed > 0 {
-                            fail_notes.push(format!("rem_failed={}", report.items_remove_failed));
-                        }
-                        let fail_suffix = if fail_notes.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" failed=[{}]", fail_notes.join(", "))
-                        };
                         res.log_line = Some(format!(
-                            "vehicle_looks: object {object_id} applied ({want_summary}): kit={:#x}->{:#x} preset={:#x}->{:#x} (applied={}) added={} removed={} dirt={} siren_reasserted={} tries={}{fail_suffix}",
-                            report.kit_before,
-                            report.kit_after,
-                            report.preset_before,
-                            report.preset_after,
-                            u8::from(report.preset_applied),
-                            report.items_added,
-                            report.items_removed,
+                            "vehicle_looks: object {object_id} applied ({want_summary}): kit={:#x} confirmed={} dropped={} extra_kept={} exact={} dirt={} siren_reasserted={} tries={}",
+                            report.kit,
+                            report.confirmed,
+                            report.dropped,
+                            report.extra_kept,
+                            u8::from(report.exact),
                             u8::from(report.dirt_applied),
                             u8::from(report.siren_reasserted),
                             self.apply_tries,
                         ));
                     }
                 } else if self.apply_tries >= VEHICLE_LOOKS_MAX_APPLY_TRIES {
-                    self.done = true;
-                    if !self.logged_terminal {
-                        self.logged_terminal = true;
-                        res.counted_failed = true;
-                        res.log_line = Some(format!(
-                            "vehicle_looks: object {object_id} partial/failed ({want_summary}): kit={:#x}->{:#x} preset={:#x}->{:#x} (applied={} native_missing={}) added={} add_failed={} removed={} rem_failed={} rem_native_missing={} remaining_missing={} remaining_extra={} after {} tries",
-                            report.kit_before,
-                            report.kit_after,
-                            report.preset_before,
-                            report.preset_after,
-                            u8::from(report.preset_applied),
-                            u8::from(report.preset_native_missing),
-                            report.items_added,
-                            report.items_add_failed,
-                            report.items_removed,
-                            report.items_remove_failed,
-                            u8::from(report.remove_native_missing),
+                    self.exact = false;
+                    let tries = self.apply_tries;
+                    self.terminal(&mut res, || {
+                        format!(
+                            "vehicle_looks: object {object_id} partial ({want_summary}): kit={:#x} confirmed={} dispatched={} dispatch_failed={} dropped={} remaining_missing={} extra_kept={} after {tries} tries",
+                            report.kit,
+                            report.confirmed,
+                            report.dispatched,
+                            report.dispatch_failed,
+                            report.dropped,
                             report.remaining_missing,
-                            report.remaining_extra,
-                            self.apply_tries,
-                        ));
-                    }
+                            report.extra_kept,
+                        )
+                    });
                 } else {
                     self.next_try_at = Some(now + VEHICLE_LOOKS_RETRY_INTERVAL);
                 }
@@ -871,16 +1146,95 @@ impl RemoteVehicleLooksState {
         }
         res
     }
+
+    /// Runs one apply pass when due and within the frame budget.
+    fn step(
+        &mut self,
+        m: &Mod,
+        object_id: u32,
+        car: Guid,
+        model: u64,
+        priority: bool,
+        now: Instant,
+    ) -> RemoteLooksStepResult {
+        if !self.is_due(model, now) || !take_frame_budget(priority) {
+            return RemoteLooksStepResult::default();
+        }
+        self.run(m, object_id, car, model, now)
+    }
+
+    /// Runs one apply pass now; the caller checked it is due and took the budget.
+    fn run(
+        &mut self,
+        m: &Mod,
+        object_id: u32,
+        car: Guid,
+        model: u64,
+        now: Instant,
+    ) -> RemoteLooksStepResult {
+        let Some(want) = self.desired.as_ref() else {
+            return RemoteLooksStepResult::default();
+        };
+        let outcome = apply_detailed(m, car, model, want, &self.awaiting, self.siren_on);
+        let step = self.record_outcome(object_id, outcome, now);
+        if let Some(ref line) = step.log_line {
+            m.log(line);
+        }
+        step
+    }
 }
 
-/// Polls an owned vehicle's looks (with debounced mid-drive change detection and
-/// coalesced newcomer resends) and sends updates over `client`.
+/// Brings a handed-over copy to the stored looks before anything is sent.
+fn reconcile(
+    m: &Mod,
+    tracker: &mut LocalVehicleLooksTracker,
+    object_id: u32,
+    car: Guid,
+    model: u64,
+    now: Instant,
+) {
+    if !tracker.reconcile.is_due(model, now) || !take_frame_budget(false) {
+        return;
+    }
+    let Some(stored) = tracker.reconcile.desired().cloned() else {
+        tracker.finish_handover(object_id, None, now);
+        return;
+    };
+    // Reading is safe on any car: a copy that already holds the stored looks
+    // is adopted as it is, even while someone drives it.
+    if let Some(reading) = read(m, car, model)
+        && holds_exactly(&stored, &reading)
+    {
+        tracker.finish_handover(object_id, Some(&reading), now);
+        return;
+    }
+    let _ = tracker.reconcile.run(m, object_id, car, model, now);
+    if !tracker.reconcile.is_done() {
+        return;
+    }
+    let reading = tracker
+        .reconcile
+        .exact()
+        .then(|| read(m, car, model))
+        .flatten()
+        .filter(|r| holds_exactly(&stored, r));
+    if reading.is_none() {
+        m.log(&format!(
+            "vehicle_looks: object {object_id} handed over before its copy took the stored looks (v{}); keeping them, sending nothing while we own it",
+            stored.version
+        ));
+    }
+    tracker.finish_handover(object_id, reading.as_ref(), now);
+}
+
+/// Polls an owned vehicle's looks and sends revisions over `client`: debounced
+/// change detection, a handover guard, paced sends retried until the server's
+/// stored version echoes them, and coalesced newcomer resends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_local(
     m: &Mod,
     client: &Client,
     tracker: &mut LocalVehicleLooksTracker,
-    newcomer_seen: &mut u64,
     object_id: u32,
     car: Guid,
     model: u64,
@@ -888,37 +1242,45 @@ pub(crate) fn drive_local(
     active_driver: bool,
 ) {
     let now = Instant::now();
-    tracker.sync_baseline(object_id, baseline);
-    tracker.set_poll_interval(if active_driver || baseline.is_none() {
+    tracker.follow_model(model);
+    tracker.sync_baseline(object_id, model, baseline);
+    if tracker.reconciling() {
+        reconcile(m, tracker, object_id, car, model, now);
+        return;
+    }
+    tracker.set_poll_interval(if active_driver {
         VEHICLE_LOOKS_POLL_INTERVAL
     } else {
         VEHICLE_LOOKS_IDLE_POLL_INTERVAL
     });
 
-    if active_driver || baseline.is_none() {
+    if active_driver {
         let (epoch, at) = current_newcomer();
-        if epoch != *newcomer_seen {
-            *newcomer_seen = epoch;
+        if epoch != tracker.newcomer_seen {
+            tracker.newcomer_seen = epoch;
             if let Some(joined_at) = at {
                 tracker.on_newcomer_joined(joined_at);
             }
         }
-        if let Some(resend) = tracker.take_newcomer_resend(now) {
+        if let Some(resend) = tracker.take_newcomer_resend(now, paced) {
             client.vehicle_looks(object_id, resend);
         }
     }
 
-    if tracker.poll_due(Some(object_id), now)
-        && let Some(reading) = read(m, car, model)
-        && let Some(wire) = tracker.observe(object_id, model, &reading, now)
-    {
+    if tracker.poll_due(Some(object_id), now) {
+        tracker.mark_polled(now);
+        if let Some(reading) = read(m, car, model) {
+            let _ = tracker.observe(object_id, model, &reading, now);
+        }
+    }
+    if let Some(wire) = tracker.take_send(now, paced) {
         client.vehicle_looks(object_id, wire);
     }
 }
 
 /// Drives remote looks application on a live vehicle copy (manual, street, parked,
-/// or moving traffic) with readiness retries, readback convergence, and per-frame
-/// apply throttling.
+/// or traffic) with readiness retries, stopped-and-empty deferral, readback
+/// convergence, and per-frame apply throttling.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_remote(
     m: &Mod,
@@ -930,30 +1292,17 @@ pub(crate) fn drive_remote(
     looks: &VehicleLooks,
     priority: bool,
 ) -> RemoteLooksStepResult {
-    let now = Instant::now();
     state.sync_entity(car);
-    state.accept(owner_id, looks.clone());
-    if !state.is_due(model, now) || !take_frame_budget(priority) {
-        return RemoteLooksStepResult::default();
-    }
-    let Some(want) = state.desired().cloned() else {
-        return RemoteLooksStepResult::default();
-    };
-    let outcome = apply_detailed(m, car, model, &want, false);
-    let step = state.record_outcome(object_id, outcome, now);
-    if let Some(ref line) = step.log_line {
-        m.log(line);
-    }
-    step
+    state.accept(owner_id, looks);
+    state.step(m, object_id, car, model, priority, Instant::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_net::{
-        VEHICLE_LOOKS_SLOT_LIVERY, VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
-        VEHICLE_LOOKS_SLOT_PAINT_SECONDARY,
-    };
+    use larp_net::{VEHICLE_LOOKS_SLOT_LIVERY, VEHICLE_LOOKS_SLOT_STICKER};
+
+    const LIGHTBAR_SLOT: u32 = 0x8cb8_1681;
 
     fn make_looks(kit: u32, preset: u32, parts: Vec<(u32, u32)>) -> VehicleLooks {
         VehicleLooks {
@@ -969,15 +1318,37 @@ mod tests {
         .canonicalized()
     }
 
+    fn versioned(version: u32, looks: &VehicleLooks) -> VehicleLooks {
+        VehicleLooks {
+            version,
+            ..looks.clone()
+        }
+    }
+
+    /// A small stand-in catalog: item -> slot, and which items are paints.
+    fn catalog(item: u32) -> Option<u32> {
+        match item {
+            0xA0..=0xAF => Some(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY),
+            0xB0..=0xBF => Some(VEHICLE_LOOKS_SLOT_LIVERY),
+            0xC0..=0xCF => Some(LIGHTBAR_SLOT),
+            0xE0..=0xEF => Some(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY), // in a paint slot, not a paint
+            _ => None,
+        }
+    }
+
+    fn paint(item: u32) -> bool {
+        (0xA0..=0xAF).contains(&item)
+    }
+
     #[test]
-    fn plan_fit_applies_preset_first_adds_missing_and_removes_unwanted_extras() {
+    fn plan_fit_adds_missing_and_lists_unwanted_extras() {
         let want = make_looks(
             0x100,
             0x200,
             vec![
                 (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1),
                 (VEHICLE_LOOKS_SLOT_LIVERY, 0xB1),
-                (0x8cb8_1681, 0xC1),
+                (LIGHTBAR_SLOT, 0xC1),
             ],
         );
         let have = make_looks(
@@ -989,14 +1360,12 @@ mod tests {
             ],
         );
         let plan = plan_vehicle_looks_fit(&want, &have, false);
-        assert_eq!(plan.preset, Some(0x200));
         assert_eq!(plan.add, vec![0xA1, 0xB1, 0xC1]);
         assert_eq!(plan.remove, vec![0xD9]);
         assert!(!plan.is_done());
 
         // `keep_extra = true` or `parts_complete = false` suppresses removals.
-        let keep_plan = plan_vehicle_looks_fit(&want, &have, true);
-        assert!(keep_plan.remove.is_empty());
+        assert!(plan_vehicle_looks_fit(&want, &have, true).remove.is_empty());
         let mut partial_want = want.clone();
         partial_want.parts_complete = false;
         assert!(
@@ -1005,19 +1374,169 @@ mod tests {
                 .is_empty()
         );
 
-        // Identical looks converge cleanly with no preset/add/remove work.
-        let done = plan_vehicle_looks_fit(&want, &want, false);
-        assert!(done.is_done());
+        // Identical looks converge cleanly; the preset alone is no work.
+        assert!(plan_vehicle_looks_fit(&want, &want, false).is_done());
+        let other_preset = VehicleLooks {
+            preset: 0x999,
+            ..want.clone()
+        };
+        assert!(plan_vehicle_looks_fit(&other_preset, &want, false).is_done());
     }
 
     #[test]
-    fn plan_fit_triggers_preset_when_kit_differs_even_with_same_parts() {
-        let want = make_looks(0x200, 0x555, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)]);
-        let have = make_looks(0x100, 0x444, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)]);
-        let plan = plan_vehicle_looks_fit(&want, &have, false);
-        assert_eq!(plan.preset, Some(0x555));
-        assert!(plan.add.is_empty());
-        assert!(plan.remove.is_empty());
+    fn vetting_drops_hostile_unknown_and_wrong_slot_hashes_and_the_preset() {
+        let mut want = make_looks(
+            0x100,
+            0xDEAD_BEEF,
+            vec![
+                (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1), // a paint in its slot: kept
+                (VEHICLE_LOOKS_SLOT_LIVERY, 0xB1),        // a livery in its slot: kept
+                (LIGHTBAR_SLOT, 0xC1),                    // a lightbar in its slot: kept
+                (VEHICLE_LOOKS_SLOT_STICKER, 0xB2),       // a livery labelled as a sticker
+                (VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, 0xE1), // not a paint, wrong slot
+                (0x7777_7777, 0x1234_5678),               // unknown to the catalog
+                (0, 0xC2),                                // no slot
+                (LIGHTBAR_SLOT, u32::MAX),                // the unreadable marker
+            ],
+        );
+        want.version = 3;
+        want.model = 0x1234;
+        let vetted = vet_remote_looks(&want, catalog, paint).expect("within limits");
+        assert_eq!(
+            vetted.looks.parts,
+            vec![
+                (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1),
+                (VEHICLE_LOOKS_SLOT_LIVERY, 0xB1),
+                (LIGHTBAR_SLOT, 0xC1),
+            ]
+        );
+        assert_eq!(vetted.dropped, 5);
+        assert_eq!(
+            vetted.looks.preset, 0,
+            "a remote preset never drives a native"
+        );
+        assert!(
+            !vetted.looks.parts_complete,
+            "dropped items make the set incomplete"
+        );
+
+        // An item in a paint slot must also be a catalog paint.
+        let fake_paint = VehicleLooks {
+            parts: vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xE1)],
+            ..want.clone()
+        };
+        let vetted = vet_remote_looks(&fake_paint, catalog, paint).unwrap();
+        assert!(vetted.looks.parts.is_empty());
+        assert_eq!(vetted.dropped, 1);
+
+        // Two items claimed for one slot: only the first is kept.
+        let doubled = VehicleLooks {
+            parts: vec![(LIGHTBAR_SLOT, 0xC1), (LIGHTBAR_SLOT, 0xC2)],
+            ..want.clone()
+        };
+        let vetted = vet_remote_looks(&doubled, catalog, paint).unwrap();
+        assert_eq!(vetted.looks.parts, vec![(LIGHTBAR_SLOT, 0xC1)]);
+
+        // Without a catalog, nothing is written.
+        let vetted = vet_remote_looks(&want, |_| None, |_| true).unwrap();
+        assert!(vetted.looks.parts.is_empty());
+        assert_eq!(vetted.dropped, want.parts.len());
+
+        // The client re-checks the wire limits instead of trusting the server.
+        let flood = VehicleLooks {
+            parts: (0..=MAX_VEHICLE_LOOKS_PARTS as u32)
+                .map(|i| (LIGHTBAR_SLOT, 0xC0 + i))
+                .collect(),
+            ..want.clone()
+        };
+        assert!(vet_remote_looks(&flood, catalog, paint).is_none());
+        assert!(
+            vet_remote_looks(
+                &VehicleLooks {
+                    version: 0,
+                    ..want.clone()
+                },
+                catalog,
+                paint
+            )
+            .is_none()
+        );
+        assert!(vet_remote_looks(&VehicleLooks { model: 0, ..want }, catalog, paint).is_none());
+        let mut state = RemoteVehicleLooksState::default();
+        assert!(!state.accept(2, &flood));
+    }
+
+    #[test]
+    fn only_stopped_empty_copies_with_the_senders_kit_are_written() {
+        assert_eq!(copy_writable(Some(0.0), Some(true)), Ok(()));
+        assert_eq!(copy_writable(Some(0.1), Some(true)), Ok(()));
+        assert_eq!(copy_writable(Some(0.2), Some(true)), Err("moving"));
+        assert_eq!(copy_writable(Some(25.0), Some(false)), Err("moving"));
+        assert_eq!(copy_writable(Some(f32::NAN), Some(true)), Err("moving"));
+        assert_eq!(copy_writable(Some(-1.0), Some(true)), Err("moving"));
+        assert_eq!(copy_writable(Some(0.0), Some(false)), Err("occupied"));
+        assert_eq!(copy_writable(None, Some(true)), Err("unreadable"));
+        assert_eq!(copy_writable(Some(0.0), None), Err("unreadable"));
+        assert_eq!(copy_writable(None, None), Err("unreadable"));
+
+        assert!(kit_matches(0x100, 0x100));
+        assert!(!kit_matches(0x100, 0x200));
+        assert!(!kit_matches(0, 0));
+        assert!(!kit_matches(u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn exactness_needs_every_part_no_extras_and_the_same_kit() {
+        let want = make_looks(
+            0x100,
+            0x200,
+            vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
+        );
+        assert!(holds_exactly(&want, &want));
+        // The preset is not compared: it is never applied from remote data.
+        assert!(holds_exactly(
+            &want,
+            &VehicleLooks {
+                preset: 0x300,
+                ..want.clone()
+            }
+        ));
+        let missing = make_looks(0x100, 0x200, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)]);
+        assert!(!holds_exactly(&want, &missing));
+        let extra = make_looks(
+            0x100,
+            0x200,
+            vec![
+                (VEHICLE_LOOKS_SLOT_LIVERY, 0xB1),
+                (LIGHTBAR_SLOT, 0xC1),
+                (0x9999, 0xD9),
+            ],
+        );
+        assert!(!holds_exactly(&want, &extra));
+        assert!(!holds_exactly(
+            &want,
+            &VehicleLooks {
+                kit: 0x101,
+                ..want.clone()
+            }
+        ));
+        let truncated = VehicleLooks {
+            parts_complete: false,
+            ..want.clone()
+        };
+        assert!(!holds_exactly(&truncated, &want));
+        assert!(!holds_exactly(&want, &truncated));
+    }
+
+    #[test]
+    fn readback_is_the_only_confirmation_of_the_void_add_native() {
+        let fitted = make_looks(0x100, 0, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)]);
+        assert_eq!(split_confirmed(&[], &fitted), (0, vec![]));
+        assert_eq!(split_confirmed(&[0xB1], &fitted), (1, vec![]));
+        assert_eq!(
+            split_confirmed(&[0xB1, 0xC1, 0xC1], &fitted),
+            (1, vec![0xC1])
+        );
     }
 
     #[test]
@@ -1027,6 +1546,7 @@ mod tests {
         let mut tracker = LocalVehicleLooksTracker::default();
         let id = 42;
         let model = 0x3d45_e1e6_9ec0_9232;
+        let pace_ok = |_| true;
 
         let stock = make_looks(0x10, 0x20, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x1001)]);
         let repainted_a = make_looks(0x10, 0x20, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x1002)]);
@@ -1039,13 +1559,17 @@ mod tests {
             ],
         );
 
-        // 1. First non-empty reading emits immediately as v1.
+        // 1. First non-empty reading of a car with no stored looks emits v1 at once.
         assert!(tracker.poll_due(Some(id), t0));
         let v1 = tracker
             .observe(id, model, &stock, t0)
             .expect("first look emits");
         assert_eq!(v1.version, 1);
-        assert!(!tracker.poll_due(Some(id), t0 + Duration::from_millis(100)));
+        assert_eq!(tracker.take_send(t0, pace_ok), Some(v1.clone()));
+        // No re-read while the server has not echoed it.
+        assert!(!tracker.poll_due(Some(id), t0 + Duration::from_secs(10)));
+        tracker.sync_baseline(id, model, Some(&v1));
+        assert!(!tracker.reconciling(), "our own echo is not a handover");
         assert!(tracker.poll_due(Some(id), t0 + VEHICLE_LOOKS_POLL_INTERVAL));
 
         // 2. Unchanged reading emits nothing.
@@ -1060,71 +1584,267 @@ mod tests {
         assert!(tracker.observe(id, model, &repainted_a, t1).is_none());
         let t2 = t1 + Duration::from_millis(200);
         assert!(tracker.observe(id, model, &repainted_b, t2).is_none());
-        // Not stable for full debounce yet.
         assert!(
             tracker
                 .observe(id, model, &repainted_b, t2 + Duration::from_millis(300))
                 .is_none()
         );
-        // Stable for >= 400 ms -> emits v2.
         let v2 = tracker
             .observe(id, model, &repainted_b, t2 + VEHICLE_LOOKS_DEBOUNCE)
             .expect("debounced change emits");
         assert_eq!(v2.version, 2);
         assert_eq!(v2.parts, repainted_b.parts);
         assert_eq!(tracker.last_sent(), Some(&v2));
+        assert_eq!(
+            tracker.take_send(t2 + VEHICLE_LOOKS_DEBOUNCE, pace_ok),
+            Some(v2.clone())
+        );
+        tracker.sync_baseline(id, model, Some(&v2));
 
         // 4. Newcomer join schedules coalesced resend with SAME version (v2).
         let join_at = t0 + Duration::from_secs(3);
         tracker.on_newcomer_joined(join_at);
         assert!(
             tracker
-                .take_newcomer_resend(join_at + Duration::from_millis(100))
+                .take_newcomer_resend(join_at + Duration::from_millis(100), pace_ok)
+                .is_none()
+        );
+        // Out of send budget: it waits instead of being lost.
+        assert!(
+            tracker
+                .take_newcomer_resend(join_at + VEHICLE_LOOKS_NEWCOMER_RESEND_COALESCE, |_| false)
                 .is_none()
         );
         let resend = tracker
-            .take_newcomer_resend(join_at + VEHICLE_LOOKS_NEWCOMER_RESEND_COALESCE)
+            .take_newcomer_resend(join_at + VEHICLE_LOOKS_NEWCOMER_RESEND_COALESCE, pace_ok)
             .expect("coalesced newcomer resend fires");
         assert_eq!(resend, v2);
         assert!(
             tracker
-                .take_newcomer_resend(join_at + Duration::from_secs(1))
+                .take_newcomer_resend(join_at + Duration::from_secs(1), pace_ok)
                 .is_none()
         );
 
-        // 5. Leaving and re-entering preserves monotonic version (v3).
+        // 5. Losing and regaining the car preserves monotonic versions (v3).
         tracker.on_leave_driver_seat();
         let v3 = tracker
             .observe(id, model, &repainted_b, t0 + Duration::from_secs(5))
             .expect("re-entry emits v3");
         assert_eq!(v3.version, 3);
-
-        // 6. Ownership handoff baseline seeding keeps versions monotonic on a fresh tracker.
-        let mut new_owner = LocalVehicleLooksTracker::default();
-        new_owner.sync_baseline(id, Some(&v3));
-        assert!(
-            new_owner
-                .observe(id, model, &repainted_b, t0 + Duration::from_secs(6))
-                .is_none()
-        );
-        assert!(
-            new_owner
-                .observe(id, model, &stock, t0 + Duration::from_secs(7))
-                .is_none()
-        );
-        let v4 = new_owner
-            .observe(
-                id,
-                model,
-                &stock,
-                t0 + Duration::from_secs(7) + VEHICLE_LOOKS_DEBOUNCE,
-            )
-            .expect("handoff owner revision emits v4");
-        assert_eq!(v4.version, 4);
     }
 
     #[test]
-    fn remote_state_handles_readiness_retries_convergence_siren_reset_and_respawn() {
+    fn unconfirmed_sends_retry_with_backoff_until_the_server_echoes_them() {
+        let t0 = Instant::now();
+        let id = 7;
+        let model = 0x55;
+        let mut tracker = LocalVehicleLooksTracker::default();
+        let looks = make_looks(0x10, 0, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)]);
+        let v1 = tracker.observe(id, model, &looks, t0).expect("emits");
+
+        // Out of budget: nothing is sent and nothing is lost.
+        assert_eq!(tracker.take_send(t0, |_| false), None);
+        assert_eq!(tracker.take_send(t0, |_| true), Some(v1.clone()));
+        // The server dropped it: resent after 1 s, 2 s, 4 s, 8 s, 16 s, 16 s.
+        let mut at = t0;
+        for wait in [1, 2, 4, 8, 16, 16] {
+            let wait = Duration::from_secs(wait);
+            assert_eq!(
+                tracker.take_send(at + wait - Duration::from_millis(1), |_| true),
+                None
+            );
+            assert_eq!(tracker.take_send(at + wait, |_| true), Some(v1.clone()));
+            at += wait;
+        }
+        // A stale echo (older version) does not confirm it.
+        tracker.sync_baseline(
+            id,
+            model,
+            Some(&VehicleLooks {
+                version: 0,
+                ..v1.clone()
+            }),
+        );
+        assert!(
+            tracker
+                .take_send(at + Duration::from_secs(16), |_| true)
+                .is_some()
+        );
+        // The echo does: no more sends, and reading resumes.
+        tracker.sync_baseline(id, model, Some(&v1));
+        assert_eq!(
+            tracker.take_send(at + Duration::from_secs(60), |_| true),
+            None
+        );
+        assert!(tracker.poll_due(Some(id), at + Duration::from_secs(60)));
+        assert!(!tracker.reconciling());
+    }
+
+    #[test]
+    fn handover_before_the_copy_took_the_stored_looks_never_overwrites_them() {
+        let t0 = Instant::now();
+        let id = 9;
+        let model = 0xC09;
+        // A's cruiser: preset + livery + lightbar, stored as v5.
+        let cruiser = make_looks(
+            0x77,
+            0x88,
+            vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
+        );
+        let stored = VehicleLooks {
+            version: 5,
+            model,
+            ..cruiser.clone()
+        };
+        // B's copy fitted the livery but not the lightbar.
+        let partial = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+
+        let mut b = LocalVehicleLooksTracker::default();
+        b.sync_baseline(id, model, Some(&stored));
+        assert!(b.reconciling());
+        assert!(!b.poll_due(Some(id), t0));
+        // B's differing reading right after the handover sends nothing.
+        for s in 0..10 {
+            let at = t0 + Duration::from_secs(s);
+            assert!(b.observe(id, model, &partial, at).is_none());
+            assert_eq!(b.take_send(at, |_| true), None);
+            assert_eq!(b.take_newcomer_resend(at, |_| true), None);
+        }
+        // The copy never converged: the stored looks are kept for good.
+        b.finish_handover(id, None, t0 + Duration::from_secs(11));
+        assert!(b.held());
+        b.sync_baseline(id, model, Some(&stored));
+        assert!(
+            b.held(),
+            "the same stored version does not restart anything"
+        );
+        for s in 12..20 {
+            let at = t0 + Duration::from_secs(s);
+            assert!(!b.poll_due(Some(id), at));
+            assert!(b.observe(id, model, &partial, at).is_none());
+            assert_eq!(b.take_send(at, |_| true), None);
+        }
+
+        // Once the car leaves and comes back, a confirmed full apply ends it.
+        b.on_leave_driver_seat();
+        b.sync_baseline(id, model, Some(&stored));
+        assert!(b.reconciling());
+        let full = VehicleLooks {
+            model,
+            ..cruiser.clone()
+        };
+        b.finish_handover(id, Some(&full), t0 + Duration::from_secs(30));
+        assert!(!b.reconciling() && !b.held());
+        // The reading taken after the apply is the reference: no send for it.
+        let after = t0 + Duration::from_secs(40);
+        assert!(b.observe(id, model, &full, after).is_none());
+        assert_eq!(b.take_send(after, |_| true), None);
+        // A real change afterwards is a revision above the stored version.
+        let repainted = VehicleLooks {
+            model,
+            ..make_looks(
+                0x77,
+                0x88,
+                vec![
+                    (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA2),
+                    (VEHICLE_LOOKS_SLOT_LIVERY, 0xB1),
+                    (LIGHTBAR_SLOT, 0xC1),
+                ],
+            )
+        };
+        assert!(b.observe(id, model, &repainted, after).is_none());
+        let v6 = b
+            .observe(id, model, &repainted, after + VEHICLE_LOOKS_DEBOUNCE)
+            .expect("a real change is sent");
+        assert_eq!(v6.version, 6);
+        assert!(
+            v6.parts.contains(&(LIGHTBAR_SLOT, 0xC1)),
+            "the lightbar survives"
+        );
+
+        // Stored looks of another model (an NPC that changed cars) are no handover.
+        let mut npc = LocalVehicleLooksTracker::default();
+        npc.sync_baseline(id, model + 1, Some(&stored));
+        assert!(!npc.reconciling());
+        let own = npc
+            .observe(id, model + 1, &partial, t0)
+            .expect("its own car");
+        assert_eq!(own.version, 6);
+    }
+
+    #[test]
+    fn mass_handover_sends_stay_under_the_server_allowance() {
+        // The server's allowance: burst 24, one more every 150 ms; over it, a send is dropped.
+        struct Server {
+            tokens: f32,
+            at: Instant,
+            dropped: usize,
+            stored: HashMap<u32, u32>,
+        }
+        impl Server {
+            fn receive(&mut self, now: Instant, id: u32, version: u32) {
+                let gained = now.saturating_duration_since(self.at).as_secs_f32() / 0.150;
+                self.tokens = (self.tokens + gained).min(24.0);
+                self.at = now;
+                if self.tokens >= 1.0 {
+                    self.tokens -= 1.0;
+                    self.stored.insert(id, version);
+                } else {
+                    self.dropped += 1;
+                }
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut server = Server {
+            tokens: 24.0,
+            at: t0,
+            dropped: 0,
+            stored: HashMap::new(),
+        };
+        let mut pacer = Pacer::new();
+        let model = 0x99;
+        let cars = 40;
+        let mut trackers: Vec<LocalVehicleLooksTracker> = (0..cars)
+            .map(|_| LocalVehicleLooksTracker::default())
+            .collect();
+        let looks = make_looks(0x10, 0, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)]);
+        // Every car is handed to us in one tick and has no stored looks yet.
+        for (id, t) in trackers.iter_mut().enumerate() {
+            assert!(t.observe(id as u32 + 1, model, &looks, t0).is_some());
+        }
+        let mut now = t0;
+        for _ in 0..(30 * 60) {
+            for (id, t) in trackers.iter_mut().enumerate() {
+                let id = id as u32 + 1;
+                let stored = server.stored.get(&id).map(|&version| VehicleLooks {
+                    version,
+                    model,
+                    ..looks.clone()
+                });
+                t.sync_baseline(id, model, stored.as_ref());
+                if let Some(wire) = t.take_send(now, |at| pacer.take(at)) {
+                    server.receive(now, id, wire.version);
+                }
+            }
+            now += Duration::from_millis(16);
+        }
+        assert_eq!(
+            server.dropped, 0,
+            "paced sends never hit the server's limit"
+        );
+        assert_eq!(
+            server.stored.len(),
+            cars,
+            "every car's looks reached the server"
+        );
+    }
+
+    #[test]
+    fn remote_state_handles_readiness_deferral_convergence_and_respawn() {
         let t0 = Instant::now();
         let mut remote = RemoteVehicleLooksState::default();
         let cop_model = 0xC09_0001;
@@ -1135,12 +1855,12 @@ mod tests {
         want.model = cop_model;
 
         remote.sync_entity(car1);
-        assert!(remote.accept(2, want.clone()));
+        assert!(remote.accept(2, &want));
         // Duplicate same version from same owner is ignored.
-        assert!(!remote.accept(2, want.clone()));
+        assert!(!remote.accept(2, &want));
         assert!(remote.is_due(cop_model, t0));
 
-        // 1. NotReady schedules 250 ms retry without logging or resetting siren.
+        // 1. NotReady schedules a 250 ms retry without logging.
         let nr = remote.record_outcome(
             9,
             VehicleLooksApplyOutcome::NotReady {
@@ -1151,62 +1871,87 @@ mod tests {
             t0,
         );
         assert!(nr.log_line.is_none());
-        assert!(!nr.reset_siren);
         assert!(!remote.is_done());
         assert!(!remote.is_due(cop_model, t0 + Duration::from_millis(100)));
         assert!(remote.is_due(cop_model, t0 + VEHICLE_LOOKS_NOT_READY_RETRY));
 
-        // 2. Converged preset apply marks done, triggers siren reset, and logs once.
+        // 2. A moving or occupied copy waits a second per check, then slows down
+        //    (see `deferred_past_three_minutes_still_applies_once_parked_and_empty`).
+        let mut t = t0;
+        for _ in 0..3 {
+            let s = remote.record_outcome(9, VehicleLooksApplyOutcome::Deferred("moving"), t);
+            assert!(s.log_line.is_none());
+            assert!(!remote.is_due(cop_model, t + Duration::from_millis(999)));
+            assert!(remote.is_due(cop_model, t + VEHICLE_LOOKS_DEFER_RETRY));
+            t += VEHICLE_LOOKS_DEFER_RETRY;
+        }
+        // A new version re-arms it.
+        assert!(remote.accept(2, &versioned(2, &want)));
+        assert!(remote.is_due(cop_model, t));
+
+        // 3. Items dispatched but not yet read back are carried to the next pass.
+        let queued = VehicleLooksApplyReport {
+            kit: 0x77,
+            dispatched: 1,
+            awaiting: vec![0xAAAA_0002],
+            siren_on: true,
+            remaining_missing: 1,
+            ..VehicleLooksApplyReport::default()
+        };
+        let s = remote.record_outcome(9, VehicleLooksApplyOutcome::Applied(queued), t);
+        assert!(s.log_line.is_none());
+        assert_eq!(remote.awaiting, vec![0xAAAA_0002]);
+        assert!(remote.siren_on);
+        assert!(remote.is_due(cop_model, t + VEHICLE_LOOKS_RETRY_INTERVAL));
+
+        // 4. The readback confirms it: done, logged once, siren re-asserted.
         let report = VehicleLooksApplyReport {
-            comp: 0x1000_0000,
-            kit_before: 0,
-            kit_after: 0x77,
-            preset_before: 0,
-            preset_after: 0x88,
-            preset_applied: true,
-            items_added: 1,
+            kit: 0x77,
+            confirmed: 1,
             siren_reasserted: true,
             converged: true,
+            exact: true,
             ..VehicleLooksApplyReport::default()
         };
         let step = remote.record_outcome(
             9,
             VehicleLooksApplyOutcome::Applied(report),
-            t0 + VEHICLE_LOOKS_NOT_READY_RETRY,
+            t + VEHICLE_LOOKS_RETRY_INTERVAL,
         );
-        assert!(step.reset_siren);
         assert!(step.counted_applied);
         assert!(!step.counted_failed);
-        assert_eq!(remote.applied_version(), Some(1));
-        assert!(remote.is_done());
+        assert_eq!(remote.applied_version(), Some(2));
+        assert!(remote.is_done() && remote.exact());
+        assert!(remote.awaiting.is_empty() && !remote.siren_on);
         let line = step.log_line.expect("logs applied summary");
         assert!(
-            line.contains("applied") && line.contains("siren_reasserted=1"),
+            line.contains("applied")
+                && line.contains("confirmed=1")
+                && line.contains("siren_reasserted=1"),
             "{line}"
         );
 
-        // 3. Respawning the copy (new Guid) re-arms apply for the retained desired looks.
+        // 5. Respawning the copy (new Guid) re-arms apply for the retained desired looks.
         remote.sync_entity(car2);
         assert!(!remote.is_done());
-        assert!(remote.is_due(cop_model, t0 + Duration::from_secs(1)));
+        assert!(remote.is_due(cop_model, t + Duration::from_secs(10)));
 
-        // 4. Exhausted partial retries log exactly once and stop retrying.
+        // 6. Exhausted partial retries log exactly once and stop retrying.
         let mut fail_state = RemoteVehicleLooksState::default();
-        fail_state.accept(2, want);
+        fail_state.accept(2, &want);
         let partial = VehicleLooksApplyReport {
-            items_add_failed: 1,
             remaining_missing: 1,
-            converged: false,
             ..VehicleLooksApplyReport::default()
         };
         let mut t = t0;
         for idx in 0..VEHICLE_LOOKS_MAX_APPLY_TRIES {
-            let s = fail_state.record_outcome(9, VehicleLooksApplyOutcome::Applied(partial), t);
+            let s =
+                fail_state.record_outcome(9, VehicleLooksApplyOutcome::Applied(partial.clone()), t);
             if idx + 1 < VEHICLE_LOOKS_MAX_APPLY_TRIES {
                 assert!(!fail_state.is_done());
                 assert!(s.log_line.is_none());
             } else {
-                assert!(fail_state.is_done());
+                assert!(fail_state.is_done() && !fail_state.exact());
                 assert!(s.counted_failed);
                 assert!(s.log_line.is_some());
             }
@@ -1219,6 +1964,206 @@ mod tests {
                 .log_line
                 .is_none()
         );
+    }
+
+    #[test]
+    fn former_author_regaining_a_recreated_stock_copy_applies_the_stored_looks() {
+        let t0 = Instant::now();
+        let id = 11;
+        let model = 0xC0FE;
+        let custom = VehicleLooks {
+            model,
+            ..make_looks(
+                0x77,
+                0,
+                vec![
+                    (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA2),
+                    (VEHICLE_LOOKS_SLOT_LIVERY, 0xB1),
+                ],
+            )
+        };
+        let stock = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA0)])
+        };
+
+        // B owns the car and sends four revisions (v1..v4), each echoed by the server.
+        let mut b = LocalVehicleLooksTracker::new(Duration::ZERO, Duration::ZERO);
+        let mut stored = None;
+        for (i, looks) in [&stock, &custom, &stock, &custom].into_iter().enumerate() {
+            let at = t0 + Duration::from_secs(i as u64);
+            b.sync_baseline(id, model, stored.as_ref());
+            if let Some(wire) = b.observe(id, model, looks, at) {
+                assert_eq!(b.take_send(at, |_| true), Some(wire.clone()));
+                stored = Some(wire);
+            }
+        }
+        let stored = stored.expect("B's sends were stored");
+        assert_eq!(stored.version, 4);
+        assert_eq!(stored.parts, custom.parts);
+        b.sync_baseline(id, model, Some(&stored));
+        assert!(!b.reconciling(), "our own echo is not a handover");
+
+        // B walks away; A drives the car; B's copy is recreated stock.
+        b.on_leave_driver_seat();
+        // A disconnects and the car comes back to B with B's own stored version.
+        b.sync_baseline(id, model, Some(&stored));
+        assert!(
+            b.reconciling(),
+            "no reference reading for this ownership: reconcile, whoever sent it"
+        );
+        assert_eq!(
+            b.reconcile.desired(),
+            Some(&stored),
+            "the stored looks are what gets applied"
+        );
+        for s in 10..20 {
+            let at = t0 + Duration::from_secs(s);
+            assert!(!b.poll_due(Some(id), at));
+            assert!(
+                b.observe(id, model, &stock, at).is_none(),
+                "stock is never sent"
+            );
+            assert_eq!(b.take_send(at, |_| true), None);
+            assert_eq!(b.take_newcomer_resend(at, |_| true), None);
+            b.sync_baseline(id, model, Some(&stored));
+        }
+        // Once the copy reads back the stored looks, it is the reference: no send.
+        b.finish_handover(id, Some(&custom), t0 + Duration::from_secs(20));
+        assert!(!b.reconciling() && !b.held());
+        let after = t0 + Duration::from_secs(21);
+        assert!(b.observe(id, model, &custom, after).is_none());
+        assert_eq!(b.take_send(after, |_| true), None);
+        // A later change goes above the stored version.
+        let v5 = b
+            .observe(id, model, &stock, after)
+            .expect("a real change is sent");
+        assert_eq!(v5.version, 5);
+    }
+
+    #[test]
+    fn deferred_past_three_minutes_still_applies_once_parked_and_empty() {
+        let t0 = Instant::now();
+        let model = 0xCA7;
+        let mut want = make_looks(0x77, 0, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)]);
+        want.version = 1;
+        want.model = model;
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.sync_entity(Guid { low: 1, high: 300 });
+        assert!(remote.accept(2, &want));
+
+        // Driven for 10 minutes: a check a second for 3 minutes, logged once, then
+        // a check every 10 seconds. It is never given up.
+        let mut t = t0;
+        let mut logs = 0;
+        let mut checks = Vec::new();
+        while t < t0 + Duration::from_secs(600) {
+            if remote.is_due(model, t) {
+                checks.push(t.duration_since(t0).as_secs());
+                let s = remote.record_outcome(5, VehicleLooksApplyOutcome::Deferred("occupied"), t);
+                assert!(!s.counted_failed && !s.counted_applied);
+                if let Some(line) = s.log_line {
+                    logs += 1;
+                    assert!(
+                        line.contains("waiting") && line.contains("every 10s"),
+                        "{line}"
+                    );
+                }
+                assert!(!remote.is_done());
+            }
+            t += Duration::from_millis(250);
+        }
+        assert_eq!(logs, 1, "logged once, not every check");
+        // Checks at 0, 1, ..., 179 s, then 189, 199, ..., 599 s.
+        let fast = u64::from(VEHICLE_LOOKS_MAX_DEFERS);
+        let expected: Vec<u64> = (0..fast)
+            .chain((fast + 9..600).step_by(VEHICLE_LOOKS_SLOW_DEFER_RETRY.as_secs() as usize))
+            .collect();
+        assert_eq!(checks, expected);
+
+        // Parked and empty: the next slow check applies it.
+        let last = t0 + Duration::from_secs(*checks.last().unwrap());
+        let at = last + VEHICLE_LOOKS_SLOW_DEFER_RETRY;
+        assert!(!remote.is_due(model, at - Duration::from_millis(1)));
+        assert!(remote.is_due(model, at));
+        let applied = VehicleLooksApplyReport {
+            kit: 0x77,
+            confirmed: 1,
+            converged: true,
+            exact: true,
+            ..VehicleLooksApplyReport::default()
+        };
+        let s = remote.record_outcome(5, VehicleLooksApplyOutcome::Applied(applied), at);
+        assert!(s.counted_applied);
+        assert!(s.log_line.expect("logs the apply").contains("applied"));
+        assert!(remote.is_done() && remote.exact());
+        assert_eq!(remote.applied_version(), Some(1));
+    }
+
+    #[test]
+    fn siren_reassert_only_turns_the_siren_on() {
+        assert_eq!(SIREN_REASSERT, n::SET_VEHICLE_SIREN);
+        assert_ne!(SIREN_REASSERT, n::_SET_EMERGENCY_VEHICLE_SIREN_STATE);
+        assert_ne!(SIREN_REASSERT, n::SET_SIREN_WITH_NO_DRIVER);
+    }
+
+    #[test]
+    fn a_handover_ends_when_the_npc_changes_to_another_model() {
+        let t0 = Instant::now();
+        let npc = 21;
+        let sedan = 0x5ED;
+        let van = 0x7A9;
+        let stored = VehicleLooks {
+            version: 4,
+            model: sedan,
+            ..make_looks(0x77, 0, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+        let van_looks = make_looks(0x88, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA3)]);
+
+        // Handed over while driving the sedan whose copy differs: reconciling.
+        let mut t = LocalVehicleLooksTracker::default();
+        t.follow_model(sedan);
+        t.sync_baseline(npc, sedan, Some(&stored));
+        assert!(t.reconciling());
+        // The same car keeps it reconciling.
+        t.follow_model(sedan);
+        t.sync_baseline(npc, sedan, Some(&stored));
+        assert!(t.reconciling());
+
+        // The NPC takes a van: the sedan's handover ends and the van is sent.
+        t.follow_model(van);
+        t.sync_baseline(npc, van, Some(&stored));
+        assert!(!t.reconciling() && !t.held());
+        assert!(t.poll_due(Some(npc), t0));
+        let v5 = t
+            .observe(npc, van, &van_looks, t0)
+            .expect("the van is sent");
+        assert_eq!((v5.version, v5.model), (5, van));
+
+        // A held handover (the copy never took the stored looks) ends the same way.
+        let mut h = LocalVehicleLooksTracker::default();
+        h.sync_baseline(npc, sedan, Some(&stored));
+        h.finish_handover(npc, None, t0);
+        assert!(h.held());
+        h.follow_model(sedan);
+        assert!(h.held());
+        h.follow_model(van);
+        h.sync_baseline(npc, van, Some(&stored));
+        assert!(!h.held() && !h.reconciling());
+        assert!(h.observe(npc, van, &van_looks, t0).is_some());
+    }
+
+    #[test]
+    fn pacer_allows_a_burst_then_one_send_per_interval() {
+        let t0 = Instant::now();
+        let mut pacer = Pacer::new();
+        for _ in 0..SEND_BURST as usize {
+            assert!(pacer.take(t0));
+        }
+        assert!(!pacer.take(t0));
+        assert!(!pacer.take(t0 + SEND_EVERY / 2));
+        assert!(pacer.take(t0 + SEND_EVERY + Duration::from_millis(1)));
+        assert!(!pacer.take(t0 + SEND_EVERY + Duration::from_millis(2)));
     }
 
     #[test]

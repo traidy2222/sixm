@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle.rs, by TideOPL, GPL-3.0-or-later.
 //! What client and server say.
 //!
 //! Reliable messages go on one bidirectional stream per client, each a

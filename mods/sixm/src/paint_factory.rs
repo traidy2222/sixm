@@ -1,4 +1,4 @@
-// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle.rs and vehicle/read.rs, by TideOPL and contributors, GPL-3.0-or-later.
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle.rs and vehicle/read.rs, by TideOPL, GPL-3.0-or-later.
 //! Read-only exact-build diagnostic and vehicle mod-component reader (Xbox 1.0.2.1).
 //! Only call on the game/script thread for a locally obtained vehicle GUID, never
 //! from the renderer or while already holding the script-native lock.

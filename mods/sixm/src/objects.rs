@@ -106,7 +106,6 @@ struct Local {
     paint_playback: crate::vehicle_paint::Playback,
     looks_sender: crate::vehicle_looks::LocalVehicleLooksTracker,
     looks_receiver: crate::vehicle_looks::RemoteVehicleLooksState,
-    looks_newcomer_seen: u64,
 }
 
 struct Objects {
@@ -381,7 +380,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
             Local { slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
-                looks_sender: Default::default(), looks_receiver: Default::default(), looks_newcomer_seen: 0 }
+                looks_sender: Default::default(), looks_receiver: Default::default() }
         });
         // Taken by a driver, it is parked no more.
         l.parked = net.tag & larp_net::PARKED_TAG != 0;
@@ -466,7 +465,6 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     m,
                     client,
                     &mut l.looks_sender,
-                    &mut l.looks_newcomer_seen,
                     *id,
                     veh,
                     net.model,

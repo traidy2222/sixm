@@ -639,29 +639,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if view.vehicle_looks
             && let Some(car) = car
             && let Some(car_model) = world::model_of(m, car)
+            && let Some(mut sender) = with(|s| s.mine.get_mut(&id).map(|x| std::mem::take(&mut x.looks_sender)))
         {
             let baseline = view.objects.get(&id).and_then(|o| o.looks.as_ref());
-            let due = with(|s| {
-                s.mine.get_mut(&id).is_some_and(|x| {
-                    x.looks_sender.sync_baseline(id, baseline);
-                    x.looks_sender.set_poll_interval(if baseline.is_none() {
-                        crate::vehicle_looks::VEHICLE_LOOKS_POLL_INTERVAL
-                    } else {
-                        crate::vehicle_looks::VEHICLE_LOOKS_IDLE_POLL_INTERVAL
-                    });
-                    x.looks_sender.poll_due(Some(id), now)
-                })
-            });
-            if due
-                && let Some(reading) = crate::vehicle_looks::read(m, car, car_model)
-                && let Some(wire) = with(|s| {
-                    s.mine
-                        .get_mut(&id)
-                        .and_then(|x| x.looks_sender.observe(id, car_model, &reading, now))
-                })
-            {
-                client.vehicle_looks(id, wire);
-            }
+            crate::vehicle_looks::drive_local(m, client, &mut sender, id, car, car_model, baseline, false);
+            with(|s| s.mine.get_mut(&id).map(|x| x.looks_sender = sender));
         }
         if last_sent.is_none_or(|t| t.elapsed() >= every) {
             let seq = with(|s| {
