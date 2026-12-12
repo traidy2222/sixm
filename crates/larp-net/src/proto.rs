@@ -674,6 +674,8 @@ pub const RADIO: u8 = 7;
 pub const RADIO_LEN: usize = 27;
 /// Maximum accepted car radio datagram length (allows trailing extensions).
 pub const MAX_RADIO: usize = 64;
+/// Upper bound (ms) on a valid track playback timestamp (1 hour).
+pub const MAX_RADIO_TRACK_TIME_MS: u32 = 3_600_000;
 /// [`VehicleRadio::flags`] bit: car radio is powered on.
 pub const RADIO_ENABLED: u8 = 1 << 0;
 /// [`VehicleRadio::flags`] bit: track fields are valid (music track playing).
@@ -698,6 +700,12 @@ impl VehicleRadio {
     #[inline]
     pub const fn has_track(self) -> bool {
         self.flags & RADIO_HAS_TRACK != 0
+    }
+
+    /// Whether a track timestamp is within a sane bound (`<= 1 h`).
+    #[inline]
+    pub const fn track_time_valid(self) -> bool {
+        !self.has_track() || self.track_time_ms <= MAX_RADIO_TRACK_TIME_MS
     }
 }
 

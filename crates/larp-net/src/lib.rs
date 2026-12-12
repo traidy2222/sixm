@@ -32,7 +32,7 @@ pub mod tls;
 
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
-pub use proto::{Bundle, DriverInputs, EntityRef, Impact, ImpactKind, MAX_POSE, NO_SEAT, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, RADIO_ENABLED, RADIO_HAS_TRACK, ResourceRef, VehiclePaint, VehicleRadio, World, flags};
+pub use proto::{Bundle, DriverInputs, EntityRef, Impact, ImpactKind, MAX_POSE, MAX_RADIO_TRACK_TIME_MS, NO_SEAT, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, RADIO_ENABLED, RADIO_HAS_TRACK, ResourceRef, UNRESOLVED_SEAT_PARENT, VehiclePaint, VehicleRadio, World, flags};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1383,10 +1383,19 @@ mod tests {
         wait_for(&near, |v| v.players.len() == 2);
         let ifar = wait_for(&far, |v| v.players.len() == 2).id.unwrap();
 
-        a.send_state(PlayerState { seq: 1, pos: [0.0, 0.0, 0.0], ..PlayerState::default() });
+        let drive_a = PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            vehicle: 0xABC,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..PlayerState::default()
+        };
+        a.send_state(drive_a);
         near.send_state(PlayerState { seq: 1, pos: [15.0, 0.0, 0.0], ..PlayerState::default() });
         far.send_state(PlayerState { seq: 1, pos: [server::RELEVANT + 200.0, 0.0, 0.0], ..PlayerState::default() });
         wait_for(&a, |v| v.states.len() == 2);
+        wait_for(&near, |v| v.states.contains_key(&ia));
 
         let song = VehicleRadio {
             flags: RADIO_ENABLED | RADIO_HAS_TRACK,
@@ -1395,10 +1404,16 @@ mod tests {
             track_sound_hash: 0x5555_6666,
             track_time_ms: 12_500,
         };
+        // Absurd track timestamp is dropped by the server relay.
+        let absurd = VehicleRadio { track_time_ms: u32::MAX, ..song };
+        a.send_radio(EntityRef::Player(0), 1, absurd);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!near.view().player_radios.contains_key(&ia), "absurd track_time_ms dropped");
+
         // Player car radio: sender passes 0 and server stamps ia.
-        a.send_radio(EntityRef::Player(0), 1, song);
+        a.send_radio(EntityRef::Player(0), 2, song);
         let vn = wait_for(&near, |v| v.player_radios.contains_key(&ia));
-        assert_eq!(vn.player_radios[&ia].0, 1);
+        assert_eq!(vn.player_radios[&ia].0, 2);
         assert_eq!(vn.player_radios[&ia].1, song);
         std::thread::sleep(Duration::from_millis(200));
         assert!(!far.view().player_radios.contains_key(&ia), "far peer out of range");
@@ -1420,11 +1435,25 @@ mod tests {
         far.send_state(PlayerState { seq: 2, pos: [5.0, 0.0, 0.0], ..PlayerState::default() });
         std::thread::sleep(Duration::from_millis(100));
         let song2 = VehicleRadio { station_hash: 0x7777_8888, ..song };
-        a.send_radio(EntityRef::Player(0), 2, song2);
-        let vn = wait_for(&near, |v| v.player_radios.get(&ia).is_some_and(|r| r.0 == 2));
+        a.send_radio(EntityRef::Player(0), 3, song2);
+        let vn = wait_for(&near, |v| v.player_radios.get(&ia).is_some_and(|r| r.0 == 3));
         assert_eq!(vn.player_radios[&ia].1, song2);
         std::thread::sleep(Duration::from_millis(200));
         assert!(!far.view().player_radios.contains_key(&ia), "other zone stays isolated");
+
+        // Stopping driving (riding as a passenger) clears player_radios and blocks new relays.
+        a.send_state(PlayerState {
+            seq: 2,
+            pos: [0.0, 0.0, 0.0],
+            vehicle: 0xABC,
+            seat: 0,
+            flags: flags::IN_VEHICLE,
+            ..PlayerState::default()
+        });
+        wait_for(&near, |v| !v.player_radios.contains_key(&ia));
+        a.send_radio(EntityRef::Player(0), 4, song);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!near.view().player_radios.contains_key(&ia), "passenger cannot publish player radio");
 
         drop((a, near, far, server));
     }

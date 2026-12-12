@@ -198,7 +198,9 @@ impl View {
     fn heard_radio(&mut self, target: EntityRef, seq: u32, radio: VehicleRadio) {
         match target {
             EntityRef::Player(id) => {
+                let driving = self.states.get(&id).is_some_and(|(s, _)| is_player_driver(s));
                 if self.players.contains_key(&id)
+                    && driving
                     && self.player_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2))
                 {
                     self.player_radios.insert(id, (seq, radio, Instant::now()));
@@ -227,6 +229,9 @@ impl View {
         let h = history.entry(id).or_default();
         h.push_back((state, now));
         while h.len() > HISTORY { h.pop_front(); }
+        if !object && !is_player_driver(&state) {
+            self.player_radios.remove(&id);
+        }
     }
 
     /// Limit step corrections on delayed snapshots, never across epochs.
@@ -928,6 +933,11 @@ async fn run(
     Ok(why)
 }
 
+fn is_player_driver(state: &PlayerState) -> bool {
+    let driving = crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
+    state.vehicle != 0 && state.seat == -1 && state.flags & driving == driving
+}
+
 /// Whether `seq` comes after `last` (taken at `at`), counting round the
 /// wrap. A sender that started counting again (a reload, a restart) sends
 /// numbers that look old: once nothing newer has come for a second, its
@@ -989,6 +999,55 @@ mod order_tests {
         // ...taken once it has been quiet for a second.
         let quiet = Instant::now() - Duration::from_millis(1100);
         assert!(in_order(1665, 1, quiet));
+    }
+
+    #[test]
+    fn player_radio_requires_driver_state_and_clears_when_peer_stops_driving() {
+        use crate::proto::{RADIO_ENABLED, flags};
+
+        let mut v = View::default();
+        let id = 9;
+        v.players.insert(id, PlayerInfo { id, name: "Peer".into(), key: String::new() });
+        let radio = VehicleRadio { flags: RADIO_ENABLED, station_hash: 0x1111, ..Default::default() };
+
+        // Before any state or while on foot: player radio is ignored.
+        v.heard_radio(EntityRef::Player(id), 1, radio);
+        assert!(!v.player_radios.contains_key(&id));
+        v.heard_motion(id, PlayerState { seq: 1, ..Default::default() }, false);
+        v.heard_radio(EntityRef::Player(id), 2, radio);
+        assert!(!v.player_radios.contains_key(&id));
+
+        // While driving (`IN_VEHICLE | DRIVER`, seat -1): accepted.
+        let driving = PlayerState {
+            seq: 2,
+            vehicle: 0xABC,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..Default::default()
+        };
+        v.heard_motion(id, driving, false);
+        v.heard_radio(EntityRef::Player(id), 3, radio);
+        assert_eq!(v.player_radios.get(&id).map(|r| (r.0, r.1)), Some((3, radio)));
+
+        // Switching to passenger drops the stale entry and blocks new player radio.
+        let passenger = PlayerState {
+            seq: 3,
+            vehicle: 0xABC,
+            seat: 0,
+            flags: flags::IN_VEHICLE,
+            ..Default::default()
+        };
+        v.heard_motion(id, passenger, false);
+        assert!(!v.player_radios.contains_key(&id));
+        v.heard_radio(EntityRef::Player(id), 4, radio);
+        assert!(!v.player_radios.contains_key(&id));
+
+        // Stepping out on foot also drops any driver radio entry.
+        v.heard_motion(id, PlayerState { seq: 4, ..driving }, false);
+        v.heard_radio(EntityRef::Player(id), 5, radio);
+        assert!(v.player_radios.contains_key(&id));
+        v.heard_motion(id, PlayerState { seq: 5, ..Default::default() }, false);
+        assert!(!v.player_radios.contains_key(&id));
     }
 }
 

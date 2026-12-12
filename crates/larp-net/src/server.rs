@@ -591,9 +591,18 @@ impl Hub {
         if count > RADIO_PER_SECOND {
             return None;
         }
-        let (zone, sender_pos) = (sender.zone, sender.pos);
+        let (zone, sender_pos, sender_driving) = (
+            sender.zone,
+            sender.pos,
+            sender.car.is_some_and(|(_, driving, seat, _)| driving && seat == -1),
+        );
         let (stamped, at, street, vehicle) = match target {
-            EntityRef::Player(_) => (EntityRef::Player(id), sender_pos?, false, None),
+            EntityRef::Player(_) => {
+                if !sender_driving {
+                    return None;
+                }
+                (EntityRef::Player(id), sender_pos?, false, None)
+            }
             EntityRef::Object(oid) => {
                 let o = self.objects.get(&oid)?;
                 if o.kind != ObjectKind::Vehicle || o.owner != id {
@@ -1751,6 +1760,9 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                 }
                 Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
                     if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
+                        if !radio.track_time_valid() {
+                            continue;
+                        }
                         let relay = hub(&shared).radio_audience(id, conn.stable_id(), target, Instant::now());
                         if let Some((stamped, others)) = relay {
                             let out = bytes::Bytes::from(crate::proto::encode_radio(stamped, seq, radio));
