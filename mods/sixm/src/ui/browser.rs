@@ -413,10 +413,23 @@ impl State {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.name)
                     .char_limit(16)
-                    .desired_width(280.0)
-                    .hint_text("Name")
+                    .desired_width(300.0)
+                    .margin(egui::Margin::symmetric(12, 9))
+                    .align(egui::Align2::LEFT_CENTER)
                     .font(egui::TextStyle::Heading),
             );
+            // The hint drawn by us, clear of the text cursor (egui draws its
+            // own under the cursor), and gone once something is typed.
+            if self.name.is_empty() {
+                let font = egui::TextStyle::Heading.resolve(ui.style());
+                ui.painter().text(
+                    egui::pos2(edit.rect.left() + 12.0 + 8.0, edit.rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Type your name",
+                    font,
+                    DIM.gamma_multiply(0.8),
+                );
+            }
             // The box keeps the keys: nothing else on this screen types.
             if first || ui.ctx().memory(|memory| memory.focused().is_none()) {
                 edit.request_focus();

@@ -147,6 +147,77 @@ pub fn paint(ui: &egui::Ui, surface: Surface, panel: &Panel) {
     }
 }
 
+/// The note that sixm is loaded and how the browser opens, where the
+/// left panels go; `fade` from 1 (shown) to 0 (gone).
+pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
+    if fade <= 0.0 {
+        return;
+    }
+    let screen = ui.max_rect();
+    let painter = ui.painter();
+    let title = FontId::proportional(20.0);
+    let body = FontId::proportional(15.0);
+    let small = FontId::proportional(12.0);
+    let lines = [
+        (
+            format!("Press {key} to open the server browser"),
+            &body,
+            Color32::from_gray(235),
+        ),
+        (
+            format!("On a laptop it may be Fn+{key}"),
+            &small,
+            Color32::from_gray(150),
+        ),
+    ];
+    let heading = painter.layout_no_wrap("SixM is loaded".into(), title.clone(), PINK);
+    let widest = lines
+        .iter()
+        .map(|(t, f, _)| {
+            painter
+                .layout_no_wrap(t.clone(), (*f).clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(heading.size().x, f32::max);
+    let size = vec2(widest + 22.0 + 18.0, 14.0 + 32.0 + 23.0 + 20.0 + 12.0);
+    let rect = place(Surface::Menu, screen, size);
+    let alpha = |c: Color32| c.gamma_multiply(fade);
+    painter.rect_filled(
+        rect,
+        10.0,
+        alpha(Color32::from_rgba_unmultiplied(18, 18, 24, 235)),
+    );
+    painter.rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.0, alpha(Color32::from_white_alpha(30))),
+        egui::StrokeKind::Inside,
+    );
+    let bar = Rect::from_min_size(rect.min + vec2(0.0, 12.0), vec2(4.0, rect.height() - 24.0));
+    painter.rect_filled(bar, 2.0, alpha(PINK));
+    let x = rect.left() + 22.0;
+    let mut y = rect.top() + 14.0;
+    painter.text(
+        egui::pos2(x, y),
+        egui::Align2::LEFT_TOP,
+        "SixM is loaded",
+        title,
+        alpha(PINK),
+    );
+    y += 32.0;
+    for (text, font, colour) in lines {
+        painter.text(
+            egui::pos2(x, y),
+            egui::Align2::LEFT_TOP,
+            text,
+            font.clone(),
+            alpha(colour),
+        );
+        y += font.size + 8.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

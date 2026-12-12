@@ -73,6 +73,9 @@ struct Shared {
     surfaces: BTreeMap<u32, String>,
     /// Surfaces the runner shows as text (egui was not drawing yet).
     native: BTreeSet<u32>,
+    /// Wheel notches turned this tick while a resource takes the typing,
+    /// up positive: that resource reads them as Page Up and Page Down.
+    wheel: i32,
     /// What to send once the calls are done (the network's lock is not to be
     /// taken inside them).
     out: Vec<Out>,
@@ -714,6 +717,8 @@ impl Runtime {
             self.texting = text;
         }
         let typed: String = if text { m.typed().into_iter().collect() } else { String::new() };
+        let wheel = crate::ui::take_wheel_notches();
+        self.shared.borrow_mut().wheel = if resource_typing() { wheel } else { 0 };
         if console_open {
             console::typed(m, &typed);
             self.shared.borrow_mut().typed.clear();
@@ -915,6 +920,20 @@ impl Runtime {
                 !s.text.is_empty() && !s.text.contains(&me)
             })
         };
+        // The wheel, for the resource taking the typing (a chat box): up is
+        // Page Up, down Page Down, so its history scrolls.
+        let wheel = {
+            let (shared, me) = (self.shared.clone(), name.clone());
+            Rc::new(move |id: &str| {
+                let s = shared.borrow();
+                s.text.contains(&me)
+                    && match id {
+                        "page_up" | "pageup" => s.wheel > 0,
+                        "page_down" | "pagedown" => s.wheel < 0,
+                        _ => false,
+                    }
+            })
+        };
         let (mm, busy) = (m.clone(), others_typing.clone());
         vm.function("input", "pad_pressed", move |_, name: String| {
             Ok(!console::is_open() && !crate::menu::is_open() && !busy()
@@ -922,10 +941,10 @@ impl Runtime {
         })?;
         let mm = m.clone();
         vm.function("input", "has_key", |_, key_name: String| Ok(key(&key_name).is_some()))?;
-        let (actions, busy) = (m.clone(), others_typing.clone());
+        let (actions, busy, turned) = (m.clone(), others_typing.clone(), wheel.clone());
         vm.function("input", "action_pressed", move |_, id: String| {
             Ok(!console::is_open() && !crate::menu::is_open() && !crate::nui::captures_game_input() && !busy()
-                && crate::keys::resource_pressed(&actions,&id,false))
+                && (crate::keys::resource_pressed(&actions,&id,false) || turned(&id)))
         })?;
         let (buttons, busy) = (m.clone(), others_typing.clone());
         vm.function("input", "action_pad_pressed", move |_, id: String| {
@@ -940,10 +959,11 @@ impl Runtime {
             Ok(holding_input() || console::is_open() || crate::menu::is_open()
                 || crate::nui::captures_game_input())
         })?;
-        let busy = others_typing.clone();
+        let (busy, turned) = (others_typing.clone(), wheel);
         vm.function("input", "pressed", move |_, k: String| {
             let vk = key(&k).ok_or_else(|| mlua::Error::runtime(format!("no key `{k}`")))?;
-            Ok(!console::is_open() && !crate::menu::is_open() && !crate::nui::captures_game_input() && !busy() && mm.key_pressed(vk))
+            Ok(!console::is_open() && !crate::menu::is_open() && !crate::nui::captures_game_input() && !busy()
+                && (mm.key_pressed(vk) || turned(&k)))
         })?;
         let (mm, busy) = (m.clone(), others_typing);
         vm.function("input", "down", move |_, k: String| {

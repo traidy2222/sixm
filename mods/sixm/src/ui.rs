@@ -41,6 +41,10 @@ struct Ui {
     drew: bool,
     /// Something is drawn (not hidden).
     shown: bool,
+    /// The note that sixm is loaded: its key, and until when it shows.
+    notice: Option<(String, std::time::Instant)>,
+    /// The note was shown once (the runner's own text taken away).
+    greeted: bool,
 }
 
 static UI: Mutex<Option<Ui>> = Mutex::new(None);
@@ -70,6 +74,8 @@ pub fn start(m: &Mod) {
                 panels: [None, None],
                 drew: false,
                 shown: false,
+                notice: None,
+                greeted: false,
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -136,15 +142,40 @@ pub fn hide_panel(surface: larp_mod_api::Surface) {
     }
 }
 
+/// Whole wheel notches turned since the last tick, up positive.
+pub fn take_wheel_notches() -> i32 {
+    mouse::take_tick_wheel()
+}
+
+/// How long the note that sixm is loaded shows.
+const NOTICE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// After everything else in the tick: the resources' panels drawn when no
 /// screen was, or nothing drawn when there is nothing to draw.
 pub fn end_tick(m: &Mod) {
+    // Once egui draws: the note that sixm is loaded, in its look, in place
+    // of the runner's text one (sixm_host's), which this takes away.
+    let greet = ui().as_ref().is_some_and(|u| !u.greeted) && usable(m);
+    if greet {
+        m.hide_panel(larp_mod_api::Surface::Menu);
+        let key = crate::keys::name(m, crate::keys::Action::Menu);
+        if let Some(u) = ui().as_mut() {
+            u.greeted = true;
+            u.notice = Some((key, std::time::Instant::now() + NOTICE));
+        }
+    }
     let (drew, panels, shown) = {
         let mut held = ui();
         let Some(u) = held.as_mut() else { return };
+        if u.notice
+            .as_ref()
+            .is_some_and(|(_, until)| std::time::Instant::now() >= *until)
+        {
+            u.notice = None;
+        }
         (
             std::mem::take(&mut u.drew),
-            u.panels.iter().any(Option::is_some),
+            u.panels.iter().any(Option::is_some) || u.notice.is_some(),
             u.shown,
         )
     };
@@ -356,6 +387,9 @@ mod tests {
 /// What the player asked for comes back.
 pub fn browse(m: &Mod, view: &browser::View) -> Vec<browser::Action> {
     let mut actions = Vec::new();
+    if let Some(u) = ui().as_mut() {
+        u.notice = None;
+    }
     frame(m, true, |ui, u, dir| {
         actions.clear();
         u.browser.show(ui, view, dir, &mut actions);
@@ -453,6 +487,10 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
                 panels::paint(ui, surface, panel);
             }
         }
+        if let Some((key, until)) = &u.notice {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            panels::notice(ui, key, (left.as_secs_f32() / 1.5).min(1.0));
+        }
         build(ui, u, &dir);
         if screen {
             browser::cursor(ui);
@@ -488,6 +526,8 @@ mod mouse {
 
     /// Wheel turns since last taken, in 120ths of a notch.
     static WHEEL: AtomicI32 = AtomicI32::new(0);
+    /// The same, for the resources (a chat box scrolled): taken each tick.
+    static TICK_WHEEL: AtomicI32 = AtomicI32::new(0);
     static HOOK: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -496,7 +536,9 @@ mod mouse {
             if code >= 0 && wparam == 1 {
                 let msg = &*(lparam as *const MSG);
                 if msg.message == WM_MOUSEWHEEL {
-                    WHEEL.fetch_add(i32::from((msg.wParam >> 16) as i16), Ordering::Relaxed);
+                    let turn = i32::from((msg.wParam >> 16) as i16);
+                    WHEEL.fetch_add(turn, Ordering::Relaxed);
+                    TICK_WHEEL.fetch_add(turn, Ordering::Relaxed);
                 }
             }
             CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -538,6 +580,15 @@ mod mouse {
     /// Notches the wheel turned since last asked, up positive.
     pub fn take_wheel() -> f32 {
         WHEEL.swap(0, Ordering::Relaxed) as f32 / 120.0
+    }
+
+    /// Whole notches turned since the last tick, up positive (part of one
+    /// is kept for the next).
+    pub fn take_tick_wheel() -> i32 {
+        let turned = TICK_WHEEL.load(Ordering::Relaxed);
+        let notches = turned / 120;
+        TICK_WHEEL.fetch_sub(notches * 120, Ordering::Relaxed);
+        notches
     }
 
     /// Where the pointer is in the game's window, in pixels, while that
@@ -595,6 +646,9 @@ mod mouse {
     pub fn stop() {}
     pub fn take_wheel() -> f32 {
         0.0
+    }
+    pub fn take_tick_wheel() -> i32 {
+        0
     }
     pub fn position(_: usize) -> Option<(i32, i32)> {
         None

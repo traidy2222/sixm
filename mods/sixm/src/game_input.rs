@@ -72,14 +72,15 @@ const WM_CHAR: u32 = 0x0102;
 const WM_DEADCHAR: u32 = 0x0103;
 const WM_SYSCHAR: u32 = 0x0106;
 const WM_SYSDEADCHAR: u32 = 0x0107;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 const VK_F4: usize = 0x73;
 
 /// Whether the game's window procedure is not to see `message` while the
-/// input is held: key presses and the characters they make, but not
+/// input is held: key presses, the characters they make and the wheel, but not
 /// releases, and not Alt+F4 (Windows closes the game with it).
 fn kept_from_game(message: u32, key: usize) -> bool {
     match message {
-        WM_KEYDOWN | WM_CHAR | WM_DEADCHAR | WM_SYSCHAR | WM_SYSDEADCHAR => true,
+        WM_KEYDOWN | WM_CHAR | WM_DEADCHAR | WM_SYSCHAR | WM_SYSDEADCHAR | WM_MOUSEWHEEL => true,
         WM_SYSKEYDOWN => key != VK_F4,
         _ => false,
     }
@@ -581,6 +582,10 @@ mod tests {
             "a key let go reaches the game"
         );
         assert!(!kept_from_game(WM_SYSKEYUP, b'W' as usize));
+        assert!(
+            kept_from_game(WM_MOUSEWHEEL, 0),
+            "the wheel scrolls the chat, not the game"
+        );
         assert!(!kept_from_game(0x0200, 0), "the mouse is the raw input's");
     }
 
