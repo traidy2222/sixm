@@ -486,8 +486,14 @@ impl DriverInputs {
     pub fn to_bytes(self) -> [u8; 4] {
         let steer = (Self::clamp_unit(self.steer, -1.0, 1.0) * 127.0).round() as i8 as u8;
         let throttle = (Self::clamp_unit(self.throttle, -1.0, 1.0) * 127.0).round() as i8 as u8;
-        let brake = (Self::clamp_unit(self.brake, 0.0, 1.0) * 255.0).round() as u8;
-        [steer, throttle, brake, u8::from(self.handbrake)]
+        [steer, throttle, self.brake_byte(), u8::from(self.handbrake)]
+    }
+
+    /// The service brake as it goes on the wire (`0..=255`). Decoding and
+    /// re-quantizing gives the same byte back, so sender and receivers that
+    /// compare this agree on a threshold.
+    pub fn brake_byte(self) -> u8 {
+        (Self::clamp_unit(self.brake, 0.0, 1.0) * 255.0).round() as u8
     }
 
     /// Decodes the 4 wire bytes back into clamped [`DriverInputs`].
@@ -957,6 +963,11 @@ mod tests {
         // Non-finite and out-of-range values clamp cleanly instead of corrupting the wire.
         let clean = DriverInputs::from_bytes(DriverInputs { steer: f32::NAN, throttle: -5.0, brake: 2.0, handbrake: false }.to_bytes());
         assert_eq!(clean, DriverInputs { steer: 0.0, throttle: -1.0, brake: 1.0, handbrake: false });
+        // The brake byte survives decode + re-quantize unchanged, so both ends compare the same value.
+        for byte in 0..=u8::MAX {
+            assert_eq!(DriverInputs::from_bytes([0, 0, byte, 0]).brake_byte(), byte);
+        }
+        assert_eq!(DriverInputs { brake: 0.5, ..DriverInputs::default() }.brake_byte(), 128);
         // JSON serde defaults work when optional fields are omitted.
         assert_eq!(serde_json::from_str::<DriverInputs>("{}").unwrap(), DriverInputs::default());
 

@@ -3267,7 +3267,8 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     p.cabin_track = None;
     let occupied = occupied_by_us(m);
     let local_rider = occupied == Some(Some(veh));
-    if local_rider && game::player_ped(m).is_some_and(|me| world::seat_occupant(m, veh, -1) == Some(Some(me))) {
+    let local_driver = crate::drive::local_driver(occupied, veh, || game::player_ped(m).and_then(|me| world::seat_occupant(m, veh, -1).map(|d| d == Some(me))));
+    if local_driver == Some(true) {
         crate::drive::release(m, veh, false);
         p.ambient_burst = None;
         p.doing = "holding for local driver authority";
@@ -3561,7 +3562,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     }
     // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
-    crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND);
+    crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND, fresh_owner, local_driver);
     // A parked car that is where it should be is left alone.
     let parked = s.speed < 0.3 && grounded && (target.x - at.x).hypot(target.y - at.y) < 0.35;
     let mut cabin_report = None;

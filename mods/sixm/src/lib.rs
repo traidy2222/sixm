@@ -233,6 +233,7 @@ fn main(m: Mod) {
         }
         puppets::collect_retired(&ticker);
         carinput::tick();
+        drive::tick(&ticker);
         timed(&ticker, "spawns", || tick(&ticker));
         timed(&ticker, "net", || net::tick(&ticker));
         timed(&ticker, "tp", || tp::tick(&ticker));
@@ -285,6 +286,7 @@ fn main(m: Mod) {
         net::disconnect_and_clear(&unloader);
         puppets::finish_unload(&unloader);
         carinput::tick();
+        drive::tick(&unloader);
         // The DLL has no more ticks for retirement. As with remote replicas,
         // return ownership instead of immediately deleting locally spawned entities.
         let all: Vec<Spawned> = state().spawned.drain(..).collect();

@@ -52,13 +52,16 @@ pub fn unpack(s: &PlayerState) -> Option<(f32, bool)> {
     Some((steer.clamp(-1.0, 1.0), v & HANDBRAKE != 0))
 }
 
-/// Whether the driver is actively braking (handbrake, or service brake > 0.5
-/// when [`PlayerState::driver_inputs`] is present). Returns `None` when the
-/// state carries no driver input.
+/// The wire brake byte (`0..=255`) from which the service brake counts as
+/// braking. Compared in wire units so the sender and every receiver agree.
+const BRAKING_BYTE: u8 = 128;
+
+/// Whether the driver is actively braking (handbrake, or service brake at
+/// [`BRAKING_BYTE`] or more when [`PlayerState::driver_inputs`] is present).
+/// Returns `None` when the state carries no driver input.
 pub fn braking(s: &PlayerState) -> Option<bool> {
     if let Some(d) = s.driver_inputs {
-        let brake = if d.brake.is_finite() { d.brake } else { 0.0 };
-        return Some(d.handbrake || brake > 0.5);
+        return Some(d.handbrake || d.brake_byte() >= BRAKING_BYTE);
     }
     unpack(s).map(|(_, handbrake)| handbrake)
 }
@@ -111,9 +114,19 @@ pub fn angle(steer: f32, speed: f32) -> f32 {
     -steer * LOCK / (1.0 + speed.abs() / 20.0)
 }
 
-/// Last *successfully dispatched* command per replica. None input can only undo
-/// a SixM-applied hold: it is not a new drive command and must not affect an unknown car.
-static BRAKES: Mutex<Option<HashMap<Guid,bool>>> = Mutex::new(None);
+/// Most game-thread ticks a failed legacy handbrake release is retried.
+const BRAKE_RELEASE_TRIES: u32 = 30;
+
+/// Last *successfully dispatched* command per replica (`last`), and cars whose
+/// legacy handbrake release failed (`retries`: attempts so far). None input can
+/// only undo a SixM-applied hold: it is not a new drive command and must not
+/// affect an unknown car.
+#[derive(Default)]
+struct Brakes {
+    last: HashMap<Guid, bool>,
+    retries: HashMap<Guid, u32>,
+}
+static BRAKES: Mutex<Option<Brakes>> = Mutex::new(None);
 
 fn brake_change(last:Option<bool>, desired:Option<bool>) -> Option<bool> {
     match desired {
@@ -127,35 +140,103 @@ fn sync_brake(last:&mut HashMap<Guid,bool>, car:Guid, desired:Option<bool>, writ
         if write(next) {last.insert(car,next);}
     }
 }
+fn handbrake(m: &Mod, car: Guid, on: bool) -> bool {
+    m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(car).bool(on)).is_some()
+}
+/// Drives `car`'s legacy handbrake edge. A new command (`Some`) takes the car
+/// back from a queued release; a queued release that has now gone through is
+/// finished by forgetting the car.
+fn drive_brake(b: &mut Brakes, car: Guid, requested: Option<bool>, write: impl FnOnce(bool) -> bool) {
+    if requested.is_some() {
+        b.retries.remove(&car);
+    }
+    sync_brake(&mut b.last, car, requested, write);
+    if b.retries.contains_key(&car) && b.last.get(&car) != Some(&true) {
+        b.retries.remove(&car);
+        b.last.remove(&car);
+    }
+}
 pub fn apply_brake(m:&Mod, car:Guid, requested:Option<bool>) {
     let mut guard=BRAKES.lock().unwrap_or_else(PoisonError::into_inner);
-    sync_brake(guard.get_or_insert_with(HashMap::new),car,requested,|on|
-        m.call(n::SET_VEHICLE_HANDBRAKE,&Args::new().guid(car).bool(on)).is_some());
+    drive_brake(guard.get_or_insert_with(Brakes::default),car,requested,|on| handbrake(m,car,on));
 }
-fn release_brake(last: &mut HashMap<Guid, bool>, car: Guid, write: impl FnOnce(bool) -> bool) {
-    sync_brake(last, car, None, write);
-    last.remove(&car);
+/// Releases a handbrake SixM engaged on `car`, then forgets the car. If the
+/// native call fails the hold stays tracked and [`tick`] retries it, up to
+/// [`BRAKE_RELEASE_TRIES`] attempts in all.
+fn release_brake(b: &mut Brakes, car: Guid, write: impl FnOnce(bool) -> bool) {
+    sync_brake(&mut b.last, car, None, write);
+    if b.last.get(&car) != Some(&true) {
+        b.last.remove(&car);
+        b.retries.remove(&car);
+        return;
+    }
+    let tries = b.retries.entry(car).or_insert(0);
+    *tries += 1;
+    if *tries >= BRAKE_RELEASE_TRIES {
+        b.retries.remove(&car);
+        b.last.remove(&car);
+    }
+}
+/// One retry of every queued handbrake release.
+fn retry_releases(b: &mut Brakes, mut write: impl FnMut(Guid, bool) -> bool) {
+    let cars: Vec<Guid> = b.retries.keys().copied().collect();
+    for car in cars {
+        release_brake(b, car, |on| write(car, on));
+    }
+}
+/// Retries failed handbrake releases, once a game-thread tick.
+pub fn tick(m: &Mod) {
+    let mut guard = BRAKES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(b) = guard.as_mut() {
+        retry_releases(b, |car, on| handbrake(m, car, on));
+    }
 }
 /// Drops the cached handbrake edge without writing to the engine.
 pub fn forget_brake(car:Guid) {
-    if let Some(b)=BRAKES.lock().unwrap_or_else(PoisonError::into_inner).as_mut(){b.remove(&car);}
+    if let Some(b)=BRAKES.lock().unwrap_or_else(PoisonError::into_inner).as_mut(){b.last.remove(&car);b.retries.remove(&car);}
+}
+
+/// Whether the local player drives `veh`: `None` when that is unknown (our
+/// seat or the car's driver seat could not be read). `occupied` is the car
+/// we sit in (`Some(None)` on foot, `None` unread); `driver_is_me` reads the
+/// driver seat and is only asked when we sit in `veh`.
+pub fn local_driver(occupied: Option<Option<Guid>>, veh: Guid, driver_is_me: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    match occupied? {
+        Some(car) if car == veh => driver_is_me(),
+        _ => Some(false),
+    }
+}
+
+/// Whether a remote copy may be forced to its owner's inputs this frame: only
+/// while the owner's updates are fresh (so old inputs are never replayed) and
+/// we know the local player is not driving it (unknown counts as maybe).
+pub fn may_force(fresh_owner: bool, local_driver: Option<bool>) -> bool {
+    fresh_owner && local_driver == Some(false)
 }
 
 fn dispatch_controls(
     road_model: bool,
+    force: bool,
     s: &PlayerState,
     guessed: f32,
     apply_component: impl FnOnce(DriverInputs) -> bool,
     release_component: impl FnOnce(bool),
     apply_legacy_brake: impl FnOnce(Option<bool>),
 ) -> Option<f32> {
+    let leave_parked = s.flags & flags::ENGINE == 0 && s.speed <= 1.0;
+    if !force {
+        // Stale owner or a local driver we cannot rule out: write no inputs,
+        // and let go of any SixM still holds on the car.
+        release_component(leave_parked);
+        apply_legacy_brake(None);
+        return None;
+    }
     if road_model && let Some(inputs) = s.driver_inputs && apply_component(inputs) {
         // Release any legacy native handbrake SixM previously engaged on this car
         // before handing full control to the control component.
         apply_legacy_brake(None);
         return None;
     }
-    let leave_parked = s.flags & flags::ENGINE == 0 && s.speed <= 1.0;
     release_component(leave_parked);
 
     // Fallback: steer bias + edge-tracked handbrake (real handbrake bit only).
@@ -177,10 +258,12 @@ fn dispatch_controls(
 /// copies when the sender sent [`PlayerState::driver_inputs`]; falls back to
 /// SixM's `SET_VEHICLE_STEER_BIAS` + `SET_VEHICLE_HANDBRAKE` path otherwise
 /// (and always for aircraft and boats), releasing any stale `carinput` hold.
-pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading_dead_band: f32) {
+/// Writes nothing, and releases what SixM holds, unless [`may_force`].
+pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading_dead_band: f32, fresh_owner: bool, local_driver: Option<bool>) {
     let road_model = !crate::flight::flies(m, s.vehicle) && !crate::flight::floats(m, s.vehicle);
     let Some(angle) = dispatch_controls(
         road_model,
+        may_force(fresh_owner, local_driver),
         s,
         guessed,
         |inputs| crate::carinput::apply(m, veh, inputs),
@@ -203,15 +286,14 @@ pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading
 
 /// Stops driving `car` as a remote copy: releases any legacy native handbrake
 /// SixM previously engaged before forgetting its cache entry, and if `carinput`
-/// was active on `car`, writes neutral inputs once (with bounded game-thread
-/// retries on transient failure) so stale controls do not remain latched.
+/// was active on `car`, writes neutral inputs once. Both retry a failed release
+/// a bounded number of times from the game-thread tick ([`tick`],
+/// [`crate::carinput::tick`]) so stale controls do not remain latched.
 pub fn release(m: &Mod, car: Guid, leave_parked: bool) {
     {
         let mut guard = BRAKES.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(last) = guard.as_mut() {
-            release_brake(last, car, |on| {
-                m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(car).bool(on)).is_some()
-            });
+        if let Some(b) = guard.as_mut() {
+            release_brake(b, car, |on| handbrake(m, car, on));
         }
     }
     crate::carinput::release(car, leave_parked, true);
@@ -258,18 +340,13 @@ mod tests {
         };
         assert_eq!(unpack(&s), Some((-0.5, true)));
 
-        // Service brake > 0.5 reports braking() without setting the handbrake bit.
+        // A hard service brake reports braking() without setting the handbrake bit.
         let service_braking = PlayerState {
             driver_inputs: Some(DriverInputs { steer: 0.0, throttle: 0.0, brake: 0.8, handbrake: false }),
             ..PlayerState::default()
         };
         assert_eq!(unpack(&service_braking), Some((0.0, false)));
         assert_eq!(braking(&service_braking), Some(true));
-        let light_brake = PlayerState {
-            driver_inputs: Some(DriverInputs { steer: 0.0, throttle: 0.0, brake: 0.5, handbrake: false }),
-            ..PlayerState::default()
-        };
-        assert_eq!(braking(&light_brake), Some(false));
         assert_eq!(braking(&PlayerState::default()), None);
         let legacy_hb = PlayerState { aim: [0.0, pack(0.0, true), 0.0], ..PlayerState::default() };
         assert_eq!(braking(&legacy_hb), Some(true));
@@ -309,6 +386,7 @@ mod tests {
         let mut released = None;
         let out = dispatch_controls(
             true,
+            true,
             &s,
             0.0,
             |_| false,
@@ -325,6 +403,7 @@ mod tests {
         writes.clear();
         let out = dispatch_controls(
             false,
+            true,
             &s,
             0.0,
             |_| panic!("non-road fallback must not invoke component writer"),
@@ -351,6 +430,7 @@ mod tests {
         let mut writes = Vec::new();
         let out = dispatch_controls(
             true,
+            true,
             &legacy,
             0.0,
             |_| panic!("legacy state has no driver_inputs"),
@@ -372,6 +452,7 @@ mod tests {
         writes.clear();
         let out = dispatch_controls(
             true,
+            true,
             &modern,
             0.0,
             |_| true,
@@ -386,6 +467,7 @@ mod tests {
         writes.clear();
         let out = dispatch_controls(
             true,
+            true,
             &modern,
             0.0,
             |_| true,
@@ -399,6 +481,7 @@ mod tests {
         // 4. Subsequent component frames issue no further legacy handbrake calls.
         let out = dispatch_controls(
             true,
+            true,
             &modern,
             0.0,
             |_| true,
@@ -410,6 +493,7 @@ mod tests {
         // An untracked car going straight to component never touches the legacy native.
         let fresh = Guid { low: 10, high: 14 };
         let out = dispatch_controls(
+            true,
             true,
             &modern,
             0.0,
@@ -424,12 +508,12 @@ mod tests {
     #[test]
     fn release_clears_engaged_legacy_handbrake_before_forgetting() {
         let car = Guid { low: 21, high: 34 };
-        let mut cache = HashMap::new();
+        let mut cache = Brakes::default();
         let mut writes = Vec::new();
 
         // Untracked car: release does not call SET_VEHICLE_HANDBRAKE.
         release_brake(&mut cache, car, |_| panic!("untracked car must not write"));
-        assert!(!cache.contains_key(&car));
+        assert!(!cache.last.contains_key(&car));
 
         // Engaged via legacy path -> release writes false before removing the cache entry.
         let legacy = PlayerState {
@@ -440,29 +524,30 @@ mod tests {
         };
         let out = dispatch_controls(
             false,
+            true,
             &legacy,
             0.0,
             |_| panic!("non-road fallback"),
             |_| {},
-            |req| sync_brake(&mut cache, car, req, |on| { writes.push(on); true }),
+            |req| sync_brake(&mut cache.last, car, req, |on| { writes.push(on); true }),
         );
         assert!(out.is_some());
         assert_eq!(writes, vec![true]);
-        assert_eq!(cache.get(&car), Some(&true));
+        assert_eq!(cache.last.get(&car), Some(&true));
 
         writes.clear();
         release_brake(&mut cache, car, |on| { writes.push(on); true });
         assert_eq!(writes, vec![false]);
-        assert!(!cache.contains_key(&car));
+        assert!(!cache.last.contains_key(&car));
 
         // Subsequent release or unknown input is a no-op once forgotten.
         release_brake(&mut cache, car, |_| panic!("already released and forgotten"));
-        sync_brake(&mut cache, car, None, |_| panic!("must not touch forgotten car"));
+        sync_brake(&mut cache.last, car, None, |_| panic!("must not touch forgotten car"));
 
         // Already-released entry (`Some(false)`) is forgotten without a redundant write.
-        cache.insert(car, false);
+        cache.last.insert(car, false);
         release_brake(&mut cache, car, |_| panic!("already off must not write"));
-        assert!(!cache.contains_key(&car));
+        assert!(!cache.last.contains_key(&car));
     }
 
     #[test]
@@ -524,6 +609,7 @@ mod tests {
                     true
                 });
                 dispatch_controls(
+                    true,
                     true,
                     s,
                     0.0,
@@ -594,5 +680,118 @@ mod tests {
         // Subsequent frames stay on legacy fallback without re-releasing carinput.
         assert_eq!(sim.tick(&turn), Some(angle(-0.5, 8.0)));
         assert_eq!(sim.releases, vec![false]);
+    }
+
+    #[test]
+    fn failed_handbrake_release_is_kept_and_retried_until_it_goes_through() {
+        let car = Guid { low: 31, high: 41 };
+        let mut brakes = Brakes::default();
+        drive_brake(&mut brakes, car, Some(true), |on| { assert!(on); true });
+
+        // The release write fails: the hold stays tracked and is queued, not forgotten.
+        release_brake(&mut brakes, car, |on| { assert!(!on); false });
+        assert_eq!(brakes.last.get(&car), Some(&true));
+        assert_eq!(brakes.retries.get(&car), Some(&1));
+
+        // The tick retries it; another failure keeps it queued.
+        retry_releases(&mut brakes, |c, on| { assert_eq!((c, on), (car, false)); false });
+        assert_eq!(brakes.retries.get(&car), Some(&2));
+        // Once the write goes through the car is forgotten and the tick goes quiet.
+        retry_releases(&mut brakes, |_, on| { assert!(!on); true });
+        assert!(!brakes.last.contains_key(&car) && !brakes.retries.contains_key(&car));
+        retry_releases(&mut brakes, |_, _| panic!("nothing left to retry"));
+
+        // New input on the car takes it back from the queue: the tick stops writing
+        // and the ordinary edge path owns it again.
+        drive_brake(&mut brakes, car, Some(true), |_| true);
+        release_brake(&mut brakes, car, |_| false);
+        drive_brake(&mut brakes, car, Some(true), |_| panic!("already on"));
+        assert!(brakes.retries.is_empty());
+        assert_eq!(brakes.last.get(&car), Some(&true));
+        retry_releases(&mut brakes, |_, _| panic!("new input cancels the retry"));
+
+        // A release that goes through on the per-frame path finishes the queued one.
+        release_brake(&mut brakes, car, |_| false);
+        drive_brake(&mut brakes, car, None, |on| { assert!(!on); true });
+        assert!(brakes.last.is_empty() && brakes.retries.is_empty());
+
+        // Retries are bounded: BRAKE_RELEASE_TRIES attempts in all, then given up.
+        drive_brake(&mut brakes, car, Some(true), |_| true);
+        let mut attempts = 0;
+        release_brake(&mut brakes, car, |_| { attempts += 1; false });
+        for _ in 0..BRAKE_RELEASE_TRIES + 5 {
+            retry_releases(&mut brakes, |_, _| { attempts += 1; false });
+        }
+        assert_eq!(attempts, BRAKE_RELEASE_TRIES);
+        assert!(brakes.last.is_empty() && brakes.retries.is_empty());
+    }
+
+    #[test]
+    fn stale_owner_or_unknown_local_driver_forces_nothing_and_releases() {
+        let car = Guid { low: 3, high: 8 };
+        let other = Guid { low: 4, high: 8 };
+        // Who drives `car`: only a car we sit in asks the driver seat.
+        assert_eq!(local_driver(None, car, || panic!("unread seat")), None);
+        assert_eq!(local_driver(Some(None), car, || panic!("on foot")), Some(false));
+        assert_eq!(local_driver(Some(Some(other)), car, || panic!("another car")), Some(false));
+        assert_eq!(local_driver(Some(Some(car)), car, || Some(true)), Some(true));
+        assert_eq!(local_driver(Some(Some(car)), car, || Some(false)), Some(false));
+        assert_eq!(local_driver(Some(Some(car)), car, || None), None);
+        // Forced only while fresh and with no local driver known.
+        assert!(may_force(true, Some(false)));
+        for (fresh, driver) in [(false, Some(false)), (true, None), (false, None), (true, Some(true))] {
+            assert!(!may_force(fresh, driver));
+        }
+
+        let s = PlayerState {
+            speed: 12.0,
+            flags: flags::ENGINE,
+            aim: [0.0, pack(0.75, true), 0.0],
+            driver_inputs: Some(DriverInputs { steer: 0.5, throttle: 1.0, brake: 0.0, handbrake: true }),
+            ..PlayerState::default()
+        };
+        // Fresh with no local driver: the component drives the copy.
+        let out = dispatch_controls(true, may_force(true, Some(false)), &s, 0.3, |_| true, |_| panic!("component drives"), |_| {});
+        assert_eq!(out, None);
+
+        // Stale owner, or a local driver that cannot be ruled out: no inputs, no
+        // steering, and whatever SixM holds is let go.
+        for (fresh, driver) in [(false, Some(false)), (true, None)] {
+            let mut cache = HashMap::from([(car, true)]);
+            let (mut released, mut writes) = (Vec::new(), Vec::new());
+            let out = dispatch_controls(
+                true,
+                may_force(fresh, driver),
+                &s,
+                0.3,
+                |_| panic!("stale or contested inputs must not be forced"),
+                |parked| released.push(parked),
+                |req| {
+                    assert_eq!(req, None, "no legacy handbrake command");
+                    sync_brake(&mut cache, car, req, |on| { writes.push(on); true });
+                },
+            );
+            assert_eq!(out, None, "no steer bias either");
+            assert_eq!(released, vec![false]);
+            assert_eq!(writes, vec![false]);
+        }
+    }
+
+    #[test]
+    fn brake_threshold_is_compared_in_wire_units_on_both_ends() {
+        let at = |byte: u8| PlayerState {
+            driver_inputs: Some(DriverInputs::from_bytes([0, 0, byte, 0])),
+            ..PlayerState::default()
+        };
+        assert_eq!(braking(&at(127)), Some(false));
+        assert_eq!(braking(&at(128)), Some(true));
+        // The sender's float and what receivers decode from the wire always agree.
+        for brake in (0..=1000).map(|i| i as f32 / 1000.0).chain([0.5, 127.5 / 255.0, f32::NAN]) {
+            let sent = DriverInputs { brake, ..DriverInputs::default() };
+            let sender = PlayerState { driver_inputs: Some(sent), ..PlayerState::default() };
+            let receiver = PlayerState { driver_inputs: Some(DriverInputs::from_bytes(sent.to_bytes())), ..PlayerState::default() };
+            assert_eq!(braking(&sender), braking(&receiver), "brake {brake}");
+        }
+        assert_eq!(braking(&PlayerState { driver_inputs: Some(DriverInputs { brake: 0.5, ..DriverInputs::default() }), ..PlayerState::default() }), Some(true));
     }
 }
