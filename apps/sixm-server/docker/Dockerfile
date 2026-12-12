@@ -1,3 +1,4 @@
+# Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/Dockerfile, by TideOPL and contributors, GPL-3.0-or-later.
 # sixm-server for Linux, in a container. Build from the repository's root:
 #   docker build -f apps/sixm-server/docker/Dockerfile -t sixm-server .
 # or use compose.yml beside this file. HOSTING.md, "Docker", has the rest.
