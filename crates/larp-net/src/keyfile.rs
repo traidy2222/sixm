@@ -75,9 +75,17 @@ fn publish(path: &Path, bytes: &[u8], private: bool) -> Result<(), Error> {
     })
 }
 
-/// Moves what is at `path`, if anything, to `<path>.old`.
+/// Moves what is at `path`, if anything, to `<path>.old`, or to `.old2`,
+/// `.old3` and so on: what was set aside before is never written over.
 pub(crate) fn set_aside(path: &Path) -> Result<(), Error> {
-    match std::fs::rename(path, beside(path, ".old")) {
+    let mut to = beside(path, ".old");
+    let mut count = 1;
+    // Only a name known to be free: one that can't be looked at is not.
+    while to.try_exists().map_err(|e| failed(&to, &e))? {
+        count += 1;
+        to = beside(path, &format!(".old{count}"));
+    }
+    match std::fs::rename(path, to) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(failed(path, &e)),
         _ => Ok(()),
     }

@@ -274,6 +274,28 @@ mod tests {
     }
 
     #[test]
+    fn starts_that_keep_failing_never_lose_the_half_that_was_left() {
+        for left in ["", ".key"] {
+            let cert = keyfile::tests::folder(&format!("keeps-failing{left}")).join("a.cert");
+            let key = keyfile::beside(&cert, ".key");
+            let made = certificate(Some(&cert)).unwrap();
+            let (gone, kept, bytes) = if left.is_empty() { (&key, &cert, &made.0) } else { (&cert, &key, &made.1) };
+            std::fs::remove_file(gone).unwrap();
+            // The new certificate can be written, its key can't.
+            let part = keyfile::beside(&key, ".new");
+            std::fs::create_dir(&part).unwrap();
+            for _ in 0..3 {
+                assert!(certificate(Some(&cert)).is_err());
+                assert!(!key.exists());
+                assert_eq!(&std::fs::read(keyfile::beside(kept, ".old")).unwrap(), bytes);
+            }
+            std::fs::remove_dir(&part).unwrap();
+            server_config(Some(&cert), false).unwrap();
+            assert_eq!(&std::fs::read(keyfile::beside(kept, ".old")).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn servers_replacing_half_a_pair_at_once_never_mix_two() {
         let cert = keyfile::tests::folder("half-at-once").join("a.cert");
         let key = keyfile::beside(&cert, ".key");
