@@ -225,7 +225,68 @@ fn input(m: &Mod, u: &mut Ui, size: (u32, u32), window: usize, points: f32) -> e
         time: Some(m.seconds()),
         events,
         focused: true,
+        // Text is drawn at the screen's own pixels, so at 4K and at large
+        // sizes the glyphs need room.
+        max_texture_side: Some(8192),
         ..Default::default()
+    }
+}
+
+/// Pixels per point: the interface is laid out for a 1920 by 1080 screen
+/// and drawn at the screen's own resolution, so it is as sharp at 1440 or
+/// 2160 lines as at 1080. `percent` makes it larger or smaller, but never
+/// so large that less than 1000 by 600 points fit.
+fn points_per_pixel(size: (u32, u32), percent: u32) -> f32 {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let fit = (w / 1920.0).min(h / 1080.0);
+    let most = (w / 1000.0).min(h / 600.0);
+    (fit * percent as f32 / 100.0).min(most).max(0.5)
+}
+
+/// `ui size [percent]` from the console.
+pub fn command(m: &Mod, what: Option<&str>, value: Option<&str>) -> Result<String, String> {
+    match what {
+        Some("size") => {
+            let mut held = ui();
+            let u = held
+                .as_mut()
+                .ok_or("ui: egui is not in use (no-egui.txt, or the frames could not be hooked)")?;
+            if let Some(value) = value {
+                let percent = value
+                    .trim_end_matches('%')
+                    .parse::<u32>()
+                    .map_err(|_| "ui size <percent>, for example ui size 125")?;
+                u.browser.set_size(&m.data_dir(), percent);
+            }
+            Ok(format!("ui size: {}%", u.browser.size()))
+        }
+        _ => Err("ui size [percent]".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::points_per_pixel;
+
+    #[test]
+    fn the_interface_follows_the_resolution_and_the_size_chosen() {
+        let near = |size, percent, want: f32| {
+            let got = points_per_pixel(size, percent);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{size:?} at {percent}%: {got}, not {want}"
+            );
+        };
+        near((1920, 1080), 100, 1.0);
+        near((2560, 1440), 100, 1440.0 / 1080.0);
+        near((3840, 2160), 100, 2.0);
+        near((1280, 720), 100, 720.0 / 1080.0);
+        // Ultrawide: laid out by its height, not stretched.
+        near((3440, 1440), 100, 1440.0 / 1080.0);
+        near((1920, 1080), 150, 1.5);
+        // Never so large it does not fit.
+        near((1920, 1080), 250, 1.8);
+        near((800, 600), 50, 0.5);
     }
 }
 
@@ -240,8 +301,23 @@ pub fn browse(m: &Mod, view: &browser::View) -> Vec<browser::Action> {
     let Some(size) = status.size else {
         return Vec::new();
     };
-    // Text the size it is at 1080 lines, and no smaller than at 720.
-    let points = (size.1 as f32 / 1080.0).clamp(0.67, 4.0);
+    // Ctrl and + or - (or 0 for the default) change the size while it is shown.
+    if m.key_down(CONTROL) {
+        let now = u.browser.size();
+        let wanted = if m.key_pressed(0xBB) || m.key_pressed(0x6B) {
+            store::step_size(now, true)
+        } else if m.key_pressed(0xBD) || m.key_pressed(0x6D) {
+            store::step_size(now, false)
+        } else if m.key_pressed(b'0' as u32) || m.key_pressed(0x60) {
+            100
+        } else {
+            now
+        };
+        if wanted != now {
+            u.browser.set_size(&m.data_dir(), wanted);
+        }
+    }
+    let points = points_per_pixel(size, u.browser.size());
     mouse::start(status.window);
     let raw = input(m, u, size, status.window, points);
     let context = u.context.clone();

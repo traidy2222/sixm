@@ -9,6 +9,52 @@ use serde_json::{Value, json};
 /// Servers kept in the history.
 pub const HISTORY: usize = 20;
 
+/// The sizes offered for the interface, in percent of the size it has at
+/// 1080 lines.
+pub const SIZES: [u32; 8] = [75, 90, 100, 110, 125, 150, 175, 200];
+const SIZE_RANGE: std::ops::RangeInclusive<u32> = 50..=250;
+
+/// The interface's size in percent (`ui-scale.txt`), 100 if not set.
+pub fn size(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join("ui-scale.txt"))
+        .ok()
+        .and_then(|t| t.trim().trim_end_matches('%').parse::<u32>().ok())
+        .filter(|p| SIZE_RANGE.contains(p))
+        .unwrap_or(100)
+}
+
+/// `percent` kept within what the interface can be drawn at.
+pub fn clamp_size(percent: u32) -> u32 {
+    percent.clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end())
+}
+
+pub fn save_size(dir: &Path, percent: u32) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        dir.join("ui-scale.txt"),
+        format!("{}\n", clamp_size(percent)),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The next size offered above (`up`) or below `percent`.
+pub fn step_size(percent: u32, up: bool) -> u32 {
+    if up {
+        SIZES
+            .iter()
+            .copied()
+            .find(|&s| s > percent)
+            .unwrap_or(percent)
+    } else {
+        SIZES
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < percent)
+            .unwrap_or(percent)
+    }
+}
+
 /// A server joined before: enough to join it again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Visit {
@@ -159,6 +205,23 @@ mod tests {
         // A file that is not ours reads as nothing.
         std::fs::write(dir.path().join("history.json"), b"[1, 2").unwrap();
         assert!(history(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn the_interface_size_is_kept_within_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(size(dir.path()), 100);
+        save_size(dir.path(), 125).unwrap();
+        assert_eq!(size(dir.path()), 125);
+        save_size(dir.path(), 900).unwrap();
+        assert_eq!(size(dir.path()), 250);
+        std::fs::write(dir.path().join("ui-scale.txt"), "150%").unwrap();
+        assert_eq!(size(dir.path()), 150);
+        std::fs::write(dir.path().join("ui-scale.txt"), "huge").unwrap();
+        assert_eq!(size(dir.path()), 100);
+        assert_eq!((step_size(100, true), step_size(100, false)), (110, 90));
+        assert_eq!((step_size(200, true), step_size(75, false)), (200, 75));
+        assert_eq!(step_size(120, true), 125);
     }
 
     #[test]

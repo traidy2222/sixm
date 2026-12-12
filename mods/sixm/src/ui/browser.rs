@@ -110,6 +110,8 @@ pub struct State {
     name: String,
     /// The prompt the name box was last filled for.
     naming: bool,
+    /// The interface's size, in percent.
+    size: u32,
 }
 
 pub fn style(context: &egui::Context) {
@@ -167,11 +169,154 @@ fn players(server: &Listed) -> String {
     }
 }
 
+/// `add` laid out top to bottom in `rect`, and kept inside it.
+fn region<R>(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            add(ui)
+        },
+    )
+    .inner
+}
+
+/// A five-pointed star: filled for a favourite, an outline otherwise.
+fn paint_star(
+    painter: &egui::Painter,
+    centre: egui::Pos2,
+    radius: f32,
+    filled: bool,
+    colour: Color32,
+) {
+    let points: Vec<egui::Pos2> = (0..10)
+        .map(|i| {
+            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let r = if i % 2 == 0 { radius } else { radius * 0.45 };
+            centre + egui::vec2(angle.cos() * r, angle.sin() * r)
+        })
+        .collect();
+    if filled {
+        // A star is not convex: its middle, then its five points.
+        let inner: Vec<egui::Pos2> = points.iter().skip(1).step_by(2).copied().collect();
+        painter.add(egui::Shape::convex_polygon(
+            inner,
+            colour,
+            egui::Stroke::NONE,
+        ));
+        for k in 0..5 {
+            let tip = [points[(2 * k + 9) % 10], points[2 * k], points[2 * k + 1]];
+            painter.add(egui::Shape::convex_polygon(
+                tip.to_vec(),
+                colour,
+                egui::Stroke::NONE,
+            ));
+        }
+    }
+    painter.add(egui::Shape::closed_line(
+        points,
+        egui::Stroke::new(1.3, colour),
+    ));
+}
+
+/// One server in the list, drawn in fixed columns: the star, the name (cut
+/// short to fit), the mode and the players. The row, and whether the star
+/// was clicked.
+fn server_row(
+    ui: &mut egui::Ui,
+    server: &Listed,
+    chosen: bool,
+    starred: bool,
+    version: u32,
+) -> (egui::Response, bool) {
+    let height = 32.0;
+    let (rect, row) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let star_rect = egui::Rect::from_min_size(rect.min, egui::vec2(height, height));
+    let star = ui
+        .interact(star_rect, row.id.with("star"), egui::Sense::click())
+        .on_hover_text(if starred {
+            "Remove from favourites"
+        } else {
+            "Add to favourites"
+        });
+    let painter = ui.painter_at(rect);
+    let text = ui.visuals().text_color();
+    if chosen {
+        painter.rect_filled(rect, 5.0, ui.visuals().selection.bg_fill);
+    } else if row.hovered() || star.hovered() {
+        painter.rect_filled(rect, 5.0, Color32::from_gray(38));
+    }
+    let star_colour = if starred {
+        PINK
+    } else if star.hovered() {
+        text
+    } else {
+        DIM
+    };
+    paint_star(&painter, star_rect.center(), 7.5, starred, star_colour);
+
+    let middle = rect.center().y;
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let right = rect.right() - 12.0;
+    let count = painter.layout_no_wrap(
+        players(server),
+        body.clone(),
+        if list::full(server) { WARN } else { GOOD },
+    );
+    painter.galley(
+        egui::pos2(right - count.size().x, middle - count.size().y / 2.0),
+        count,
+        GOOD,
+    );
+    // The players column is 70 wide, the mode's 80 to its left.
+    let mode_right = right - 70.0;
+    let (story, name) = list::mode(&server.listing.name);
+    if let Some(story) = story {
+        let tag = painter.layout_no_wrap(
+            (if story { "story" } else { "free roam" }).to_owned(),
+            small,
+            DIM,
+        );
+        painter.galley(
+            egui::pos2(mode_right - tag.size().x, middle - tag.size().y / 2.0),
+            tag,
+            DIM,
+        );
+    }
+    let name_left = star_rect.right() + 4.0;
+    let colour = if server.listing.version != version {
+        DIM
+    } else {
+        text
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), body, colour);
+    job.wrap = egui::text::TextWrapping {
+        max_width: (mode_right - 90.0 - name_left).max(24.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let title = painter.layout_job(job);
+    painter.galley(
+        egui::pos2(name_left, middle - title.size().y / 2.0),
+        title,
+        colour,
+    );
+    (row, star.clicked())
+}
+
 impl State {
     pub fn load(dir: &Path) -> Self {
         Self {
             favourites: store::favourites(dir),
             history: store::history(dir),
+            size: store::size(dir),
             ..Self::default()
         }
     }
@@ -179,6 +324,16 @@ impl State {
     pub fn joined(&mut self, dir: &Path, visit: Visit) {
         self.history = store::visited(std::mem::take(&mut self.history), visit);
         let _ = store::save_history(dir, &self.history);
+    }
+
+    /// The interface's size in percent.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn set_size(&mut self, dir: &Path, percent: u32) {
+        self.size = store::clamp_size(percent);
+        let _ = store::save_size(dir, self.size);
     }
 
     fn star(&mut self, dir: &Path, key: &str) {
@@ -195,28 +350,31 @@ impl State {
         let screen = ui.max_rect();
         ui.painter()
             .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+        // The panel is a fixed size in the middle of the screen; what is in it
+        // never makes it grow.
         let size = egui::vec2(
-            (screen.width() - 80.0).min(1040.0),
-            (screen.height() - 80.0).min(640.0),
+            (screen.width() - 60.0).min(1280.0),
+            (screen.height() - 60.0).min(760.0),
         );
-        let panel = egui::Rect::from_center_size(screen.center(), size);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
-            egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(22, 22, 28, 245))
-                .stroke(egui::Stroke::new(1.0, Color32::from_gray(70)))
-                .corner_radius(10.0)
-                .inner_margin(18.0)
-                .show(ui, |ui| {
-                    ui.set_min_size(size - egui::vec2(36.0, 36.0));
-                    ui.set_max_size(size - egui::vec2(36.0, 36.0));
-                    match &view.naming {
-                        Some(naming) => self.name_prompt(ui, naming, actions),
-                        None => {
-                            self.naming = false;
-                            self.browser(ui, view, dir, actions);
-                        }
-                    }
-                });
+        let panel = egui::Rect::from_center_size(screen.center(), size).round();
+        let painter = ui.painter();
+        painter.rect_filled(
+            panel,
+            10.0,
+            Color32::from_rgba_unmultiplied(22, 22, 28, 245),
+        );
+        painter.rect_stroke(
+            panel,
+            10.0,
+            egui::Stroke::new(1.0, Color32::from_gray(70)),
+            egui::StrokeKind::Inside,
+        );
+        region(ui, panel.shrink(20.0), |ui| match &view.naming {
+            Some(naming) => self.name_prompt(ui, naming, actions),
+            None => {
+                self.naming = false;
+                self.browser(ui, view, dir, actions);
+            }
         });
     }
 
@@ -306,6 +464,19 @@ impl State {
                 if ui.button("Close").clicked() {
                     actions.push(Action::Close);
                 }
+                let mut size = self.size;
+                egui::ComboBox::from_id_salt("size")
+                    .selected_text(format!("Size {size}%"))
+                    .show_ui(ui, |ui| {
+                        for choice in store::SIZES {
+                            ui.selectable_value(&mut size, choice, format!("{choice}%"));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Ctrl and + or - change it too");
+                if size != self.size {
+                    self.set_size(dir, size);
+                }
                 if ui.button("Settings").clicked() {
                     actions.push(Action::Settings);
                 }
@@ -358,7 +529,7 @@ impl State {
     }
 
     fn servers(&mut self, ui: &mut egui::Ui, view: &View, dir: &Path, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter.search)
                     .hint_text("Search name, description or tag")
@@ -389,14 +560,12 @@ impl State {
             ui.checkbox(&mut self.filter.hide_empty, "Hide empty");
             ui.checkbox(&mut self.filter.hide_full, "Hide full");
             ui.checkbox(&mut self.filter.hide_other, "Hide other versions");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Refresh").clicked() {
-                    actions.push(Action::Refresh);
-                }
-                if view.reading {
-                    ui.spinner();
-                }
-            });
+            if ui.button("Refresh").clicked() {
+                actions.push(Action::Refresh);
+            }
+            if view.reading {
+                ui.spinner();
+            }
         });
         ui.add_space(4.0);
         let mut shown = list::shown(view.servers, &self.filter, view.version);
@@ -438,97 +607,63 @@ impl State {
             }
         }
 
-        let height = ui.available_height();
-        ui.horizontal_top(|ui| {
-            let wide = ui.available_width();
-            ui.allocate_ui(egui::vec2(wide * 0.6, height), |ui| {
-                ui.set_min_size(egui::vec2(wide * 0.6, height));
-                if shown.is_empty() {
-                    ui.add_space(30.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(if view.reading {
-                                "Reading the server list..."
-                            } else if self.tab == Tab::Favourites {
-                                "No favourites yet. Star a server to keep it here."
-                            } else if view.servers.is_empty() {
-                                "No servers are listed right now."
-                            } else {
-                                "No server matches the search and filters."
-                            })
-                            .color(DIM),
-                        );
-                    });
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("servers")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for &i in &shown {
-                            let server = &view.servers[i];
-                            let chosen = self.picked.as_deref() == Some(server.key.as_str());
-                            let (story, name) = list::mode(&server.listing.name);
-                            let other = server.listing.version != view.version;
-                            let row =
-                                ui.horizontal(|ui| {
-                                    let starred = self.favourites.contains(&server.key);
-                                    if ui
-                                        .selectable_label(starred, if starred { "★" } else { "☆" })
-                                        .on_hover_text("Favourite")
-                                        .clicked()
-                                    {
-                                        self.star(dir, &server.key);
-                                    }
-                                    let mut title = RichText::new(name);
-                                    if other {
-                                        title = title.color(DIM);
-                                    }
-                                    let label = ui.selectable_label(chosen, title);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(RichText::new(players(server)).color(
-                                                if list::full(server) { WARN } else { GOOD },
-                                            ));
-                                            if let Some(story) = story {
-                                                ui.label(
-                                                    RichText::new(if story {
-                                                        "story"
-                                                    } else {
-                                                        "free roam"
-                                                    })
-                                                    .small()
-                                                    .color(DIM),
-                                                );
-                                            }
-                                        },
-                                    );
-                                    label
-                                });
-                            let label = row.inner;
-                            if moved && chosen {
-                                label.scroll_to_me(None);
-                            }
-                            if label.clicked() {
-                                self.picked = Some(server.key.clone());
-                            }
-                            if label.double_clicked() {
-                                actions.push(Action::Join(server.key.clone()));
-                            }
+        // The list on the left, the server picked on the right.
+        let body = ui.available_rect_before_wrap();
+        let split = (body.left() + body.width() * 0.58).round();
+        ui.painter().vline(
+            split,
+            body.y_range(),
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
+        let list_rect = egui::Rect::from_min_max(body.min, egui::pos2(split - 10.0, body.max.y));
+        let detail_rect = egui::Rect::from_min_max(egui::pos2(split + 12.0, body.min.y), body.max);
+        region(ui, list_rect, |ui| {
+            if shown.is_empty() {
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(if view.reading {
+                            "Reading the server list..."
+                        } else if self.tab == Tab::Favourites {
+                            "No favourites yet. Star a server to keep it here."
+                        } else if view.servers.is_empty() {
+                            "No servers are listed right now."
+                        } else {
+                            "No server matches the search and filters."
+                        })
+                        .color(DIM),
+                    );
+                });
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("servers")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for &i in &shown {
+                        let server = &view.servers[i];
+                        let chosen = self.picked.as_deref() == Some(server.key.as_str());
+                        let starred = self.favourites.contains(&server.key);
+                        let (row, star) = server_row(ui, server, chosen, starred, view.version);
+                        if moved && chosen {
+                            row.scroll_to_me(None);
                         }
-                    });
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_min_height(height);
-                match picked {
-                    Some(server) => self.detail(ui, view, dir, server, actions),
-                    None => {
-                        ui.label(RichText::new("Pick a server to see who is on it.").color(DIM));
+                        if star {
+                            self.star(dir, &server.key);
+                        } else if row.double_clicked() {
+                            actions.push(Action::Join(server.key.clone()));
+                        } else if row.clicked() {
+                            self.picked = Some(server.key.clone());
+                        }
                     }
-                }
-            });
+                });
+        });
+        region(ui, detail_rect, |ui| match picked {
+            Some(server) => self.detail(ui, view, dir, server, actions),
+            None => {
+                ui.label(RichText::new("Pick a server to see who is on it.").color(DIM));
+            }
         });
     }
 
