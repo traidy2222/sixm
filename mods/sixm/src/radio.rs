@@ -58,7 +58,8 @@ pub const RADIO_SEEK_COOLDOWN_MS: f64 = 4000.0;
 pub const RADIO_FORCE_COOLDOWN_MS: f64 = 3000.0;
 /// Do not seek when within this many seconds of the end of the current track.
 pub const RADIO_NEAR_END_GUARD_S: f64 = 2.0;
-/// Upper bound (ms) on latency compensation applied to received track times.
+/// Upper bound (ms) on latency compensation applied to received track times;
+/// an older track time is not corrected at all.
 pub const RADIO_MAX_LATENCY_COMP_MS: i32 = 5000;
 /// Fixed upper cap (s) on playback offsets when a track's length is unknown (1 hour).
 pub const RADIO_MAX_TRACK_TIME_S: f64 = (MAX_RADIO_TRACK_TIME_MS as f64) / 1000.0;
@@ -560,13 +561,13 @@ pub enum RadioTrackAction {
 }
 
 /// Estimates when the sender sampled a track timestamp on our monotonic ms
-/// clock, folding in one-way transit latency and local receive age.
-pub fn estimated_sent_ms(now_ms: u32, recv_age: Duration, one_way: Duration) -> u32 {
-    let age_ms = recv_age
-        .saturating_add(one_way)
-        .as_millis()
-        .min(RADIO_MAX_LATENCY_COMP_MS as u128) as u32;
-    now_ms.wrapping_sub(age_ms)
+/// clock, folding in one-way transit latency and local receive age. `None`
+/// past [`RADIO_MAX_LATENCY_COMP_MS`]: the position can no longer be carried
+/// forward, so it is not corrected (after packet loss a playing track would
+/// otherwise seek backwards).
+pub fn estimated_sent_ms(now_ms: u32, recv_age: Duration, one_way: Duration) -> Option<u32> {
+    let age_ms = recv_age.saturating_add(one_way).as_millis();
+    (age_ms <= RADIO_MAX_LATENCY_COMP_MS as u128).then(|| now_ms.wrapping_sub(age_ms as u32))
 }
 
 /// Latency-compensated playback position (seconds) from a received track time.
@@ -1503,6 +1504,8 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                     && input.desired.has_track()
                     && is_concrete_station_hash(input.desired.station_hash)
                     && input.recv_age <= RADIO_STALE
+                    && let Some(sent_ms) =
+                        estimated_sent_ms(clock_ms, input.recv_age, input.one_way)
                 {
                     let dist_m = local_pos.map_or(f32::INFINITY, |lp| {
                         let dx = lp[0] - input.pos[0];
@@ -1516,7 +1519,7 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                         entity,
                         station_hash: input.desired.station_hash,
                         radio: input.desired,
-                        sent_ms: estimated_sent_ms(clock_ms, input.recv_age, input.one_way),
+                        sent_ms,
                         dist_m,
                         local_passenger: is_passenger,
                     });
@@ -2081,19 +2084,97 @@ mod tests {
             10_000,
             Duration::from_millis(150),
             Duration::from_millis(75),
-        );
+        )
+        .unwrap();
         assert!((compute_target_s(20_000, sent, 10_000) - 20.225).abs() < 1e-6);
 
-        // Clamped at 5000 ms maximum compensation.
-        let stale = estimated_sent_ms(10_000, Duration::from_secs(30), Duration::from_millis(200));
-        assert!((compute_target_s(20_000, stale, 10_000) - 25.0).abs() < 1e-6);
+        // Up to 5000 ms is compensated; past it, nothing is.
+        let edge = estimated_sent_ms(
+            10_000,
+            Duration::from_millis(4_800),
+            Duration::from_millis(200),
+        );
+        assert!((compute_target_s(20_000, edge.unwrap(), 10_000) - 25.0).abs() < 1e-6);
+        assert_eq!(
+            estimated_sent_ms(
+                10_000,
+                Duration::from_millis(4_801),
+                Duration::from_millis(200)
+            ),
+            None
+        );
+        assert_eq!(
+            estimated_sent_ms(10_000, Duration::from_secs(30), Duration::from_millis(200)),
+            None
+        );
 
         // Wrapping 32-bit clock around u32::MAX.
-        let wrapped = estimated_sent_ms(50, Duration::from_millis(100), Duration::from_millis(50));
+        let wrapped =
+            estimated_sent_ms(50, Duration::from_millis(100), Duration::from_millis(50)).unwrap();
         assert!((compute_target_s(5_000, wrapped, 50) - 5.15).abs() < 1e-6);
 
         // Negative delta clamps to 0.
         assert!((compute_target_s(5_000, 1_500, 1_000) - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_playing_track_never_seeks_backwards_while_packets_stop_and_resume() {
+        // The sender's song plays on at real time; so does ours. A sample taken
+        // at `sampled_ms` arrives `one_way` later; we tick every 50 ms.
+        let one_way = Duration::from_millis(60);
+        let song = |sampled_ms: u32| song_radio(0x1111, 0x5555, sampled_ms);
+        let mut st = RadioTrackState::default();
+        let mut limiter = PeerRetuneLimiter::for_track_force();
+        let mut last: Option<(u32, u32)> = None;
+        let mut checked = (0, 0);
+        for clock_ms in (200..30_000u32).step_by(50) {
+            // Packets every 200 ms, except none from 5 s to 17 s: past the window
+            // the old code aimed at 5 s after the last sample, 7 s behind us.
+            if clock_ms % 200 == 0 && !(5_000..17_000).contains(&clock_ms) {
+                let sampled_ms = clock_ms - 60;
+                last = Some((sampled_ms, clock_ms));
+            }
+            let Some((sampled_ms, arrived_ms)) = last else {
+                continue;
+            };
+            let local = Some((0x5555, f64::from(clock_ms) / 1000.0, 180.0));
+            let recv_age = Duration::from_millis(u64::from(clock_ms - arrived_ms));
+            let Some(sent_ms) = estimated_sent_ms(clock_ms, recv_age, one_way) else {
+                checked.1 += 1;
+                continue;
+            };
+            checked.0 += 1;
+            let action = plan_track_sync(
+                &mut st,
+                &song(sampled_ms),
+                sent_ms,
+                clock_ms,
+                local,
+                false,
+                f64::from(clock_ms),
+                &mut limiter,
+            );
+            assert_eq!(action, RadioTrackAction::None, "at {clock_ms} ms");
+        }
+        // Some ticks fell past the window and were skipped; most were checked.
+        assert!(checked.1 > 100 && checked.0 > 300, "{checked:?}");
+
+        // A real drift is still corrected inside the window, forwards.
+        let mut st = RadioTrackState::default();
+        let sent_ms = estimated_sent_ms(10_000, Duration::from_millis(4_000), one_way).unwrap();
+        match plan_track_sync(
+            &mut st,
+            &song(5_940),
+            sent_ms,
+            10_000,
+            Some((0x5555, 6.0, 180.0)),
+            false,
+            10_000.0,
+            &mut limiter,
+        ) {
+            RadioTrackAction::Seek { drift_s, .. } => assert!((drift_s - 4.0).abs() < 1e-6),
+            other => panic!("expected a seek, got {other:?}"),
+        }
     }
 
     fn guid(low: u64) -> Guid {
