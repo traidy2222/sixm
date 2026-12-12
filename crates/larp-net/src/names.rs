@@ -2,32 +2,55 @@
 //! player's game will not save one (`sixm`'s name prompt) and a server will
 //! not let one in, as either would any other name it refuses.
 //!
-//! Names are short (3–16 letters, digits, spaces, `_` and `-`), so a word is
-//! looked for in the name with its separators taken out, digits read as the
-//! letters they stand for (`5h1t`), and letters typed more than once read
-//! once (`fuuuck`). Words that are often part of harmless ones (`cock` in
-//! *peacock*, `rape` in *grape*) count only standing alone. Nothing like this
-//! catches everything; it keeps the obvious out.
+//! Names are short (3–16 letters, digits, spaces, `_` and `-`). A name is
+//! read as its words (split at separators, and where a capital starts one),
+//! digits read as the letters they stand for (`5h1t`) and letters typed
+//! more than once read once (`fuuuck`). A word is looked for inside each of
+//! the name's words, never across the gap between two (`Push It`, `Magic
+//! Untold`), except where the pieces are single letters (`f_u_c_k`). Words
+//! made of two (`blow job`) are looked for across one gap as well. Words
+//! that are often part of harmless ones (`cock` in *peacock*) count only
+//! standing alone, and words that are also names (`Dick`) only with another
+//! that makes them crude. Nothing like this catches everything; it keeps
+//! the obvious out.
 
 /// Why a server refuses such a name. It starts as other refusals of a
 /// name do, so a player's game asks for another.
 pub const REFUSED: &str = "Character name required: that name is not allowed. Choose another.";
 
-/// Found anywhere in the name.
+/// Found anywhere inside one of the name's words.
 const ANYWHERE: &[&str] = &[
-    "fuck", "fvck", "phuck", "motherf", "shit", "cunt", "nigger", "nigga", "nlgger", "faggot",
-    "bitch", "biatch", "whore", "slut", "wank", "twat", "pussy", "penis", "vagina", "porn",
-    "dildo", "hitler", "retard", "jizz", "asshole", "ashole", "arsehole", "cocksuck", "blowjob",
-    "handjob", "cumshot", "rapist", "pedo", "paedo", "molest", "incest", "siegheil", "gestapo",
-    "tranny", "shemale", "bollock", "bastard",
+    "fuck", "fvck", "phuck", "shit", "cunt", "nigger", "nigga", "nlgger", "faggot", "bitch",
+    "biatch", "whore", "slut", "wank", "twat", "pussy", "penis", "vagina", "porn", "dildo",
+    "hitler", "retard", "jizz", "rapist", "pedo", "paedo", "molest", "incest", "gestapo", "tranny",
+    "shemale", "bollock", "bastard",
 ];
 
-/// Found only as a word of their own (split at spaces, `_`, `-`, or where
-/// a capital starts one).
+/// Made of two words: found inside one of the name's words, or starting
+/// across the gap between two (`Blow Job`, `Big Dick`).
+const JOINED: &[&str] = &[
+    "motherf",
+    "asshole",
+    "ashole",
+    "arsehole",
+    "cocksuck",
+    "blowjob",
+    "handjob",
+    "cumshot",
+    "siegheil",
+    "dickhead",
+    "bigdick",
+    "hugedick",
+    "suckdick",
+    "suckmydick",
+    "mydick",
+];
+
+/// Found only as a word of their own.
 const ALONE: &[&str] = &[
-    "fuk", "fuq", "fck", "ass", "arse", "rape", "raped", "raper", "cock", "dick", "anal", "anus",
-    "cum", "tit", "tits", "boob", "boobs", "sex", "nazi", "fag", "homo", "spic", "chink", "kike",
-    "gook", "coon", "wop", "nig", "niga", "hoe", "thot", "nude", "nudes", "milf", "kkk",
+    "fuk", "fuq", "fck", "ass", "arse", "rape", "raped", "raper", "cock", "anal", "anus", "cum",
+    "tit", "tits", "boob", "boobs", "sex", "nazi", "fag", "homo", "spic", "chink", "kike", "gook",
+    "coon", "wop", "nig", "niga", "hoe", "thot", "nude", "nudes", "milf", "kkk",
 ];
 
 /// Harmless words an [`ANYWHERE`] word is part of.
@@ -40,6 +63,7 @@ const HARMLESS: &[&str] = &[
     "yoshit",
     "toshit",
     "hoshit",
+    "sushit",
     "nigeria",
     "therapist",
     "penistone",
@@ -81,12 +105,12 @@ fn letter(c: char) -> Option<char> {
     })
 }
 
-/// The name's letters, separators gone.
-fn letters(name: &str) -> String {
-    name.chars().filter_map(letter).collect()
+/// The letters of a word.
+fn letters(word: &str) -> String {
+    word.chars().filter_map(letter).collect()
 }
 
-/// As [`letters`], each run of one letter read once.
+/// Each run of one letter read once.
 fn once(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -98,45 +122,50 @@ fn once(s: &str) -> String {
 }
 
 /// The name's words: split at anything not a letter or digit, and where a
-/// capital follows a small letter (`BigDick` is `big`, `dick`).
+/// capital follows a small letter (`BigDick` is `big`, `dick`). Single
+/// letters next to each other are one word (`f_u_c_k` is `fuck`).
 fn words(name: &str) -> Vec<String> {
-    let mut words = Vec::new();
+    let mut pieces = Vec::new();
     let mut word = String::new();
     let mut last_small = false;
     for c in name.chars() {
         if !c.is_ascii_alphanumeric() {
-            words.push(std::mem::take(&mut word));
+            pieces.push(std::mem::take(&mut word));
             last_small = false;
             continue;
         }
         if c.is_ascii_uppercase() && last_small {
-            words.push(std::mem::take(&mut word));
+            pieces.push(std::mem::take(&mut word));
         }
         last_small = c.is_ascii_lowercase();
         word.push(c);
     }
-    words.push(word);
+    pieces.push(word);
+    let mut words: Vec<String> = Vec::new();
+    let mut letters_run = false;
+    for piece in pieces.iter().map(|w| letters(w)).filter(|w| !w.is_empty()) {
+        let single = piece.len() == 1;
+        match words.last_mut() {
+            Some(last) if single && letters_run => last.push_str(&piece),
+            _ => words.push(piece),
+        }
+        letters_run = single;
+    }
     words
-        .into_iter()
-        .map(|w| letters(&w))
-        .filter(|w| !w.is_empty())
-        .collect()
 }
 
 /// Whether `name` holds a word no name should, as written or with the
-/// starts of two words swapped (`Nay Gigger`).
+/// starts of two of its words swapped (`Nay Gigger`).
 pub fn offensive(name: &str) -> bool {
-    if plain(name) {
+    let words = words(name);
+    if words.iter().any(|w| inside(w) || alone(w)) {
         return true;
     }
-    let words = words(name);
-    words.windows(2).enumerate().any(|(at, pair)| {
-        swaps(&pair[0], &pair[1]).into_iter().any(|(a, b)| {
-            let mut swapped = words.clone();
-            swapped[at] = a;
-            swapped[at + 1] = b;
-            anywhere(&swapped.join(" "))
-        })
+    words.windows(2).any(|pair| {
+        across(&pair[0], &pair[1])
+            || swaps(&pair[0], &pair[1])
+                .into_iter()
+                .any(|(a, b)| whole(&a) || whole(&b))
     })
 }
 
@@ -157,37 +186,56 @@ fn swaps(a: &str, b: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Whether a word of [`ANYWHERE`] is in `name`.
-fn anywhere(name: &str) -> bool {
-    let all = letters(name);
-    let single = once(&all);
+/// `word` as written and read once, harmless words in it taken out.
+fn readings(word: &str) -> [String; 2] {
     let clear = |s: &str| {
         let mut s = s.to_owned();
-        for word in HARMLESS {
-            s = s.replace(word, " ");
-            s = s.replace(&once(word), " ");
+        for harmless in HARMLESS {
+            s = s.replace(harmless, " ");
+            s = s.replace(&once(harmless), " ");
         }
         s
     };
-    let (all, single) = (clear(&all), clear(&single));
+    [clear(word), clear(&once(word))]
+}
+
+/// Whether a word of [`ANYWHERE`] or [`JOINED`] is inside `word`.
+fn inside(word: &str) -> bool {
+    let [all, single] = readings(word);
     ANYWHERE
         .iter()
+        .chain(JOINED)
         .any(|bad| all.contains(bad) || singly(bad).is_some_and(|b| single.contains(&b)))
 }
 
-/// Whether `name`, as written, holds a word no name should.
-fn plain(name: &str) -> bool {
-    if anywhere(name) {
-        return true;
-    }
-    words(name).iter().any(|word| {
-        let single = once(word);
-        ALONE.iter().any(|bad| {
-            word == bad
-                || word.strip_suffix('s') == Some(bad)
-                || (once(bad) == *bad && single == *bad)
-        })
+/// Whether `word` is one of [`ALONE`].
+fn alone(word: &str) -> bool {
+    let single = once(word);
+    ALONE.iter().any(|bad| {
+        word == *bad || word.strip_suffix('s') == Some(bad) || (once(bad) == *bad && single == *bad)
     })
+}
+
+/// Whether `word` is, whole, a word of [`ANYWHERE`] (or more than one).
+fn whole(word: &str) -> bool {
+    let single = once(word);
+    ANYWHERE.iter().any(|bad| {
+        word == *bad
+            || word.strip_suffix('s') == Some(bad)
+            || singly(bad).is_some_and(|b| single == b)
+    })
+}
+
+/// Whether a word of [`JOINED`] starts in `a` and runs on into `b`.
+fn across(a: &str, b: &str) -> bool {
+    [(a.to_owned(), b.to_owned()), (once(a), once(b))]
+        .iter()
+        .any(|(a, b)| {
+            let joined = format!("{a}{b}");
+            JOINED.iter().any(|bad| {
+                bad.len() > a.len() && bad.starts_with(a.as_str()) && joined.starts_with(bad)
+            })
+        })
 }
 
 #[cfg(test)]
@@ -206,14 +254,18 @@ mod tests {
             "n1gg3r",
             "Big Dick",
             "BigDick",
-            "dick-99",
+            "big_dick",
+            "Dickhead",
+            "Blow Job",
+            "Sieg Heil",
+            "Mother Fucker",
+            "F U C K",
             "xX-rape-Xx",
             "Hitler99",
             "a55hole",
             "CUNT",
             "ass",
             "Nazis",
-            "diiick",
             "fuk",
             "Niiigger",
             "KKK",
@@ -268,6 +320,17 @@ mod tests {
             "Big Ben",
             "Hot Rod",
             "Fast Car",
+            "Push It",
+            "Finish It",
+            "Sushi Time",
+            "Matsushita",
+            "Josh Itoh",
+            "Magic Untold",
+            "Snow White",
+            "Dick Tracy",
+            "Dick",
+            "Moby Dick",
+            "Phil Dickson",
         ] {
             assert!(!offensive(name), "{name} refused");
         }
