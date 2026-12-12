@@ -2289,7 +2289,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.stale_knockdown = None;
         p.player_floor_attempt = None;
         p.player_hard_floor_since = None;
-        p.air.reset_active();
+        p.air.reset_active(s.time);
     }
     if let (EntityRef::Player(_), Slot::Have { guid, model: had }) = (entity, p.ped) {
         match player_ped_presence(&mut p.ped_missing_since, Instant::now(), world::existence(m, guid)) {
@@ -2349,7 +2349,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     p.health = s.health;
     if !fight(m, p, ped, s, matches!(entity, EntityRef::Object(_))) {
         if let EntityRef::Player(id) = entity { crate::ride::release_driver(m, id); }
-        p.air.reset_active();
+        p.air.reset_active(s.time);
         // A locally lethal hit must be sent from this guid now, not a later replacement.
         if p.hurt > 0 { struck(m, p, ped, entity); }
         return;
@@ -2482,7 +2482,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         let _ = host.player;
         if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, (!passenger).then_some(host.vehicle)); }
         keep_aboard(m, p, ped, host.vehicle);
-        p.air.reset_active();
+        p.air.reset_active(s.time);
         p.doing=p.ride_status;
         return;
     }
@@ -2557,7 +2557,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         steer_vehicle(m, p, veh, s, authority_parked, fresh_owner, false, source, object_id);
         if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, Some(veh)); }
         keep_aboard(m, p, ped, veh);
-        p.air.reset_active();
+        p.air.reset_active(s.time);
         return;
     }
     if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, None); }

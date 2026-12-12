@@ -462,6 +462,17 @@ impl TakeoffQueue {
         self.queue.clear();
     }
 
+    /// Drops the take-offs playback has reached (sender time at or before
+    /// `play_time_ms`) and keeps the ones still ahead of it. History is read
+    /// ahead of playback and its sequence numbers are spent, so a later jump
+    /// that already arrived would never come back if it were dropped here.
+    pub fn drop_through(&mut self, play_time_ms: u32) {
+        self.queue.retain(|ev| {
+            let ahead = ev.time_ms.wrapping_sub(play_time_ms);
+            ahead != 0 && ahead < u32::MAX / 2
+        });
+    }
+
     pub fn len(&self) -> usize {
         self.queue.len()
     }
@@ -1082,11 +1093,12 @@ impl PuppetAirState {
     }
 
     /// Resets active air/ragdoll mode (e.g. on vehicle entry, death or ped respawn)
-    /// while preserving `queue`'s last ingested sequence number.
-    pub fn reset_active(&mut self) {
+    /// while preserving `queue`'s last ingested sequence number. Only take-offs
+    /// playback has reached (`play_time_ms`) are dropped; later ones stay queued.
+    pub fn reset_active(&mut self, play_time_ms: u32) {
         self.tracker.reset();
         self.ragdoll.reset();
-        self.queue.clear_pending();
+        self.queue.drop_through(play_time_ms);
         self.last_tick = None;
     }
 
@@ -1108,6 +1120,12 @@ pub enum AirDriveOutcome {
 /// Drives Euphoria ragdoll, queued Jump/Climb/Vault take-offs (with take-off
 /// alignment), and mid-air XY-only follow for a puppet on foot.
 #[allow(clippy::too_many_arguments)]
+/// A climb or jump task starts only from the take-off spot: when the copy had
+/// to be moved there, the move must have succeeded.
+pub fn takeoff_may_start(needed_align: bool, moved: Option<()>) -> bool {
+    !needed_align || moved.is_some()
+}
+
 pub fn drive_air_and_ragdoll(
     m: &Mod,
     air: &mut PuppetAirState,
@@ -1148,7 +1166,7 @@ pub fn drive_air_and_ragdoll(
     }
     if rag_plan.fell_now {
         air.tracker.reset();
-        air.queue.clear_pending();
+        air.queue.drop_through(s.time);
         *aiming = None;
         *tasked = None;
     } else if rag_plan.ended {
@@ -1213,12 +1231,18 @@ pub fn drive_air_and_ragdoll(
             align_heading_deg,
             ..
         } => {
-            let _ = world::set_coords_heading_no_offset(
+            let moved = world::set_coords_heading_no_offset(
                 m,
                 ped,
                 Vector3::new(align_pos[0], align_pos[1], align_pos[2]),
                 align_heading_deg,
             );
+            if !takeoff_may_start(true, moved) {
+                // Not at the take-off spot: no task; the copy follows by position instead.
+                air.tracker.reset();
+                *tasked = None;
+                return AirDriveOutcome::Continue;
+            }
             if world::climb(m, ped) {
                 *jumps += 1;
             }
@@ -1230,13 +1254,24 @@ pub fn drive_air_and_ragdoll(
             align_pos,
             align_heading_deg,
         } => {
-            if dist_3d(here, align_pos) > AIR_ALIGN_MIN_DIST_M {
-                let _ = world::set_coords_heading_no_offset(
+            let needs_align = dist_3d(here, align_pos) > AIR_ALIGN_MIN_DIST_M;
+            let moved = if needs_align {
+                world::set_coords_heading_no_offset(
                     m,
                     ped,
                     Vector3::new(align_pos[0], align_pos[1], align_pos[2]),
                     align_heading_deg,
-                );
+                )
+            } else {
+                Some(())
+            };
+            if !takeoff_may_start(needs_align, moved) {
+                // Not at the take-off spot: no task; the copy follows by position instead.
+                air.tracker.reset();
+                *tasked = None;
+                return AirDriveOutcome::Continue;
+            }
+            if needs_align {
                 if s.velocity[0].hypot(s.velocity[1]) >= JUMP_MOMENTUM_MIN_XY_MPS {
                     let _ = world::set_velocity(
                         m,
@@ -1335,6 +1370,54 @@ mod tests {
         assert!(apply_standing_jump_fallback(&mut s, false));
         assert_ne!(s.flags & flags::JUMPING, 0);
         assert!(!apply_standing_jump_fallback(&mut s, false));
+    }
+
+    #[test]
+    fn ragdoll_recovery_and_a_jump_in_one_batch_keep_the_later_jump() {
+        // One batch: an old jump, the fall/recovery, then a new jump that playback
+        // has not reached yet. History is read ahead, so all of it is queued now.
+        let mut history = VecDeque::new();
+        let now = Instant::now();
+        for st in [
+            foot(1, 100, [0.0; 3], 0.0, [0.0; 3], flags::WALKING),
+            foot(2, 150, [0.5, 0.0, 0.1], 0.0, [1.0, 0.0, 3.0], flags::JUMPING | flags::IN_AIR),
+            foot(3, 200, [1.0, 0.0, 0.0], 0.0, [0.0; 3], flags::WALKING),
+            foot(4, 300, [2.0, 0.0, 0.1], 90.0, [1.0, 0.0, 3.0], flags::JUMPING | flags::IN_AIR),
+        ] {
+            history.push_back((st, now));
+        }
+        let mut air = PuppetAirState::new();
+        air.ingest_history(&history);
+        assert_eq!(air.queue.len(), 2);
+
+        // The copy falls (or is reset) while playback is at 160 ms: the jump at
+        // 150 ms is spent, the one at 300 ms is kept.
+        air.reset_active(160);
+        assert_eq!(air.queue.len(), 1);
+        // Its sequence numbers are used, so ingesting again adds nothing back.
+        air.ingest_history(&history);
+        assert_eq!(air.queue.len(), 1);
+        let ev = air.queue.take_ready(300).expect("later jump still plays");
+        assert_eq!(ev.time_ms, 300);
+        assert_eq!(ev.kind, TakeoffKind::Jump);
+    }
+
+    #[test]
+    fn drop_through_keeps_only_events_ahead_of_playback_across_wrap() {
+        let mut q = TakeoffQueue::new();
+        let mk = |t: u32| TakeoffEvent { kind: TakeoffKind::Jump, pos: [0.0; 3], heading_deg: 0.0, time_ms: t };
+        for t in [u32::MAX - 10, u32::MAX, 5, 20] {
+            q.queue.push_back(mk(t));
+        }
+        q.drop_through(5);
+        assert_eq!(q.queue.iter().map(|e| e.time_ms).collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[test]
+    fn a_take_off_task_starts_only_from_the_take_off_spot() {
+        assert!(takeoff_may_start(false, None));
+        assert!(takeoff_may_start(true, Some(())));
+        assert!(!takeoff_may_start(true, None));
     }
 
     #[test]
