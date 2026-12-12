@@ -131,8 +131,8 @@ GPL-3.0-or-later (`LICENSE`). The natives list in
 3.6.0 (`crates/sixm-nui-host/src/jquery-3.6.0.min.js`, MIT, its notice in the file).
 Parts of sixm are ported from GotTwoApples
 (https://github.com/TideOPL/GotTwoApples) by TideOPL (GPL-3.0-or-later): the
-Docker files, the server list's limits and parts of the mod. Each such file
-names its source in its header.
+Docker files, the server list's limits and parts of the mod. Ported code
+names its source in its file's header; for the Docker files, the Dockerfile's.
 
 ## Launcher development
 
