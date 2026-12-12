@@ -204,6 +204,28 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
       if (li !== -1) out = out.slice(Number(cmd[li + 1]), Number(cmd[li + 1]) + Number(cmd[li + 2]));
       return out;
     }
+    if (op === "ZSCORE") {
+      const rec = live(cmd[1]);
+      return rec && rec.value.has(cmd[2]) ? String(rec.value.get(cmd[2])) : null;
+    }
+    if (op === "PTTL") {
+      const rec = live(cmd[1]);
+      if (!rec) return -2;
+      return rec.until === Infinity ? -1 : rec.until - now();
+    }
+    if (op === "SSCAN") {
+      // Cursor "0" starts; later cursors name the last member returned, so
+      // members removed during the walk never make it skip others.
+      const s = getSet(cmd[1]);
+      const members = s ? [...s].sort() : [];
+      const ci = cmd.findIndex((c, i) => i > 2 && String(c).toUpperCase() === "COUNT");
+      const count = ci === -1 ? 10 : Number(cmd[ci + 1]);
+      const after = cmd[2] === "0" ? null : String(cmd[2]).slice(2);
+      const rest = after === null ? members : members.filter((m) => m > after);
+      const page = rest.slice(0, count);
+      const next = page.length === rest.length ? "0" : `c:${page[page.length - 1]}`;
+      return [next, page];
+    }
     if (op === "ZCARD") {
       const rec = live(cmd[1]);
       return rec ? rec.value.size : 0;
@@ -320,12 +342,43 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
           return liveCount;
         };
 
+        const scanKey = `${expKey}:scan`;
+        const doneKey = `${expKey}:done`;
+        const reconcile = (budget, below) => {
+          if (nowMsArg === null || execCmd(["GET", doneKey]) !== null) return;
+          let cursor = execCmd(["GET", scanKey]) || "0";
+          let seen = 0;
+          do {
+            const [next, page] = execCmd(["SSCAN", keys[1], cursor, "COUNT", "64"]);
+            cursor = next;
+            for (const m of page) {
+              seen++;
+              if (execCmd(["ZSCORE", expKey, m]) === null) {
+                let left = execCmd(["PTTL", entryPrefix + m]);
+                if (left === -2) {
+                  execCmd(["SREM", keys[1], m]);
+                } else {
+                  if (left < 0) left = ttl * 1000;
+                  execCmd(["ZADD", expKey, String(nowMsArg + left), m]);
+                }
+              }
+            }
+          } while (!(cursor === "0" || seen >= budget || (below !== null && execCmd(["SCARD", keys[1]]) < below)));
+          if (cursor === "0") {
+            execCmd(["DEL", scanKey]);
+            execCmd(["SET", doneKey, "1", "EX", "3600"]);
+          } else {
+            execCmd(["SET", scanKey, cursor]);
+          }
+        };
+
         const sameIp = existing && hasIp && (oldOwner === ownerIp || execCmd(["SISMEMBER", ipKey, key]) === 1);
         if (ipKey !== null && !sameIp) {
           let ipCount = execCmd(["SCARD", ipKey]);
           if (ipCount >= maxPerIp) ipCount = pruneAndCount(ipKey, ownerIp);
           if (ipCount >= maxPerIp) return [0, "ip"];
         }
+        reconcile(64, null);
         if (!existing) {
           let gCount = execCmd(["SCARD", keys[1]]);
           if (gCount >= maxServers) {
@@ -337,6 +390,10 @@ function createFakeUpstash({ token = "test-token", now, beforePipeline } = {}) {
                 }
               }
             }
+            gCount = execCmd(["SCARD", keys[1]]);
+          }
+          if (gCount >= maxServers) {
+            reconcile(512, maxServers);
             gCount = execCmd(["SCARD", keys[1]]);
           }
           if (gCount >= maxServers) return [0, "global"];
@@ -1039,6 +1096,60 @@ test("[upstash] atomic ownership prevents duplicate IP sets across concurrent mo
   } finally {
     setStore(null);
   }
+});
+
+test("[upstash] after an upgrade, a full keys set with no expiry index still takes a new listing", async () => {
+  let nowMs = 1_750_000_000_000;
+  const now = () => nowMs;
+  const fake = createFakeUpstash({ now });
+  const store = createUpstashStore({ url: "https://fake-upstash.test", token: "test-token", fetchImpl: fake.fetchImpl, now });
+  const cap = { maxServers: 6, maxServersPerIp: 10_000 };
+
+  // What the old version leaves: a full keys set, three listings still live,
+  // three long expired, and no expiry index at all. Nothing reads the list in
+  // between, so no GET cleans it first.
+  for (const k of ["live0", "live1", "live2"]) {
+    fake.execCmd(["SET", `sixm:srv:${k}`, JSON.stringify({ key: k }), "EX", String(KEEP_FOR)]);
+  }
+  fake.execCmd(["SADD", "sixm:keys", "live0", "live1", "live2", "dead0", "dead1", "dead2"]);
+  assert.equal(fake.execCmd(["ZCARD", "sixm:keys:exp"]), 0);
+
+  assert.deepEqual(await store.put("fresh", { key: "fresh" }, KEEP_FOR, cap), { ok: true });
+  const members = fake.execCmd(["SMEMBERS", "sixm:keys"]).sort();
+  assert.deepEqual(members, ["fresh", "live0", "live1", "live2"]);
+  // The live ones are now indexed at their real expiry, so they leave on time.
+  for (const k of ["live0", "live1", "live2"]) {
+    assert.equal(Number(fake.execCmd(["ZSCORE", "sixm:keys:exp", k])), nowMs + KEEP_FOR * 1000);
+  }
+  const listed = (await store.all()).map((s) => s.key).sort();
+  assert.deepEqual(listed, ["fresh", "live0", "live1", "live2"]);
+});
+
+test("[upstash] after an upgrade at a 2,000 cap, the first new listing gets in with bounded work", async () => {
+  let nowMs = 1_750_000_000_000;
+  const now = () => nowMs;
+  const fake = createFakeUpstash({ now });
+  const store = createUpstashStore({ url: "https://fake-upstash.test", token: "test-token", fetchImpl: fake.fetchImpl, now });
+  const cap = { maxServers: 2_000, maxServersPerIp: 10_000 };
+
+  const old = [];
+  for (let i = 0; i < 2_000; i++) old.push(`old${String(i).padStart(4, "0")}`);
+  const live = old.filter((_, i) => i % 200 === 0); // 10 still live, spread through the set
+  for (const k of live) fake.execCmd(["SET", `sixm:srv:${k}`, JSON.stringify({ key: k }), "EX", String(KEEP_FOR)]);
+  fake.execCmd(["SADD", "sixm:keys", ...old]);
+
+  fake.ops.clear();
+  assert.deepEqual(await store.put("fresh", { key: "fresh" }, KEEP_FOR, cap), { ok: true });
+  // One call: the 64-member step plus at most the 512-member step at the cap.
+  assert.ok((fake.ops.get("PTTL") || 0) <= 64 + 512, `PTTL ran ${fake.ops.get("PTTL")} times`);
+  for (const k of live) assert.equal(fake.execCmd(["SISMEMBER", "sixm:keys", k]), 1);
+
+  // Later writes finish the pass; then the whole set is indexed and the pass rests.
+  for (let i = 0; i < 40; i++) assert.deepEqual(await store.put(`more${i}`, { key: `more${i}` }, KEEP_FOR, cap), { ok: true });
+  assert.equal(fake.execCmd(["EXISTS", "sixm:keys:exp:done"]), 1);
+  const members = fake.execCmd(["SMEMBERS", "sixm:keys"]);
+  assert.equal(members.length, live.length + 41);
+  for (const m of members) assert.notEqual(fake.execCmd(["ZSCORE", "sixm:keys:exp", m]), null, `${m} not indexed`);
 });
 
 test("[upstash] at the global cap, a new listing checks only listings that have expired", async () => {

@@ -361,6 +361,8 @@ test("real Upstash Redis executes Lua scripts for caps, rate limits, expiry, own
     const delKeys = [
       `${prefix}keys`,
       `${prefix}keys:exp`,
+      `${prefix}keys:exp:scan`,
+      `${prefix}keys:exp:done`,
       ...[...trackedKeys].flatMap((k) => [`${prefix}srv:${k}`, `${prefix}owner:${k}`]),
       ...[...trackedIps].map((ip) => `${prefix}ip:${ip}`),
       ...trackedBuckets,
@@ -368,5 +370,95 @@ test("real Upstash Redis executes Lua scripts for caps, rate limits, expiry, own
     if (delKeys.length) {
       await pipeline([["DEL", ...delKeys]]).catch(() => {});
     }
+  }
+});
+
+function percentile(sorted, p) {
+  return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))];
+}
+
+async function timed(fn) {
+  const t0 = process.hrtime.bigint();
+  const out = await fn();
+  return [Number(process.hrtime.bigint() - t0) / 1e6, out];
+}
+
+function summary(ms) {
+  const s = [...ms].sort((a, b) => a - b);
+  return `p50 ${percentile(s, 50).toFixed(1)} ms, p95 ${percentile(s, 95).toFixed(1)} ms, max ${s[s.length - 1].toFixed(1)} ms (n=${s.length})`;
+}
+
+// Latency of one store call over HTTP to the Redis REST endpoint, at a full
+// 2,000-listing cap, and the first new listing after an upgrade from a keys
+// set the old version left with no expiry index. Prints the numbers.
+test("real Redis: latency at a full 2,000-listing cap, and after an upgrade", { skip: SKIP_REASON }, async (t) => {
+  const CAP = 2_000;
+  const cap = { maxServers: CAP, maxServersPerIp: 100_000 };
+  const prefixes = [];
+  const del = async (prefix, keys) => {
+    const all = [`${prefix}keys`, `${prefix}keys:exp`, `${prefix}keys:exp:scan`, `${prefix}keys:exp:done`, ...keys.map((k) => `${prefix}srv:${k}`), ...keys.map((k) => `${prefix}owner:${k}`)];
+    for (let i = 0; i < all.length; i += 500) await pipeline([["DEL", ...all.slice(i, i + 500)]]).catch(() => {});
+  };
+  const filled = [];
+  const old = [];
+  try {
+    // A full cap, written by this version.
+    const prefix = `sixm:test:${randomBytes(6).toString("hex")}:`;
+    prefixes.push(prefix);
+    const store = createUpstashStore({ url: REDIS_URL, token: REDIS_TOKEN, prefix });
+    for (let i = 0; i < CAP; i++) filled.push(`full${i}`);
+    for (let i = 0; i < CAP; i += 50) {
+      await Promise.all(filled.slice(i, i + 50).map((k) => store.put(k, makeEntry(k, 1_000 + i), 60, cap)));
+    }
+    assert.deepEqual(await store.put("one-more", makeEntry("one-more", 1), 60, cap), { ok: false, reason: "global" });
+
+    const renew = [];
+    for (let i = 0; i < 100; i++) {
+      const k = filled[(i * 19) % CAP];
+      const [ms, res] = await timed(() => store.put(k, makeEntry(k, 10_000 + i), 60, cap));
+      assert.deepEqual(res, { ok: true });
+      renew.push(ms);
+    }
+    const refused = [];
+    for (let i = 0; i < 30; i++) {
+      const [ms, res] = await timed(() => store.put(`new${i}`, makeEntry(`new${i}`, 1), 60, cap));
+      assert.equal(res.reason, "global");
+      refused.push(ms);
+    }
+    t.diagnostic(`renewal at a full ${CAP} cap: ${summary(renew)}`);
+    t.diagnostic(`new listing refused at a full ${CAP} cap: ${summary(refused)}`);
+
+    // What the old version leaves: a full keys set, 10 listings live, the rest
+    // expired, and no expiry index.
+    const oldPrefix = `sixm:test:${randomBytes(6).toString("hex")}:`;
+    prefixes.push(oldPrefix);
+    const oldStore = createUpstashStore({ url: REDIS_URL, token: REDIS_TOKEN, prefix: oldPrefix });
+    for (let i = 0; i < CAP; i++) old.push(`old${i}`);
+    const live = old.filter((_, i) => i % 200 === 0);
+    for (let i = 0; i < CAP; i += 500) await pipeline([["SADD", `${oldPrefix}keys`, ...old.slice(i, i + 500)]]);
+    await pipeline(live.map((k) => ["SET", `${oldPrefix}srv:${k}`, JSON.stringify(makeEntry(k, 1)), "EX", "60"]));
+    const [first, res] = await timed(() => oldStore.put("fresh", makeEntry("fresh", 1), 60, cap));
+    assert.deepEqual(res, { ok: true });
+    const [members] = await pipeline([["SMEMBERS", `${oldPrefix}keys`]]);
+    for (const k of live) assert.ok(members.includes(k), `${k} was dropped`);
+    const later = [];
+    for (let i = 0; i < 40; i++) {
+      const [ms, r] = await timed(() => oldStore.put(`more${i}`, makeEntry(`more${i}`, 1), 60, cap));
+      assert.deepEqual(r, { ok: true });
+      later.push(ms);
+    }
+    const [[done], [indexed], [count]] = [
+      await pipeline([["GET", `${oldPrefix}keys:exp:done`]]),
+      await pipeline([["ZCARD", `${oldPrefix}keys:exp`]]),
+      await pipeline([["SCARD", `${oldPrefix}keys`]]),
+    ];
+    assert.equal(done, "1");
+    assert.equal(indexed, count);
+    assert.equal(count, live.length + 41);
+    t.diagnostic(`first new listing after an upgrade at a full ${CAP} cap (1,990 expired, no index): ${first.toFixed(1)} ms`);
+    t.diagnostic(`next 40 new listings while the index backfills: ${summary(later)}`);
+  } finally {
+    if (prefixes[0]) await del(prefixes[0], [...filled, "one-more"]);
+    if (prefixes[1]) await del(prefixes[1], [...old, "fresh", ...Array.from({ length: 40 }, (_, i) => `more${i}`)]);
   }
 });

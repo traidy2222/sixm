@@ -80,7 +80,9 @@ return {0, retry_after}
  *
  * `<keys_set>:exp` is a sorted set of each listing's expiry time (ms). At the
  * global cap only listings already past it are checked and dropped (at most
- * 512 a call), instead of every member of `keys_set`.
+ * 512 a call), instead of every member of `keys_set`. Members written before
+ * the index existed are indexed (or dropped if gone) a bounded batch per call,
+ * resuming from `<keys_set>:exp:scan`; a larger batch runs at the cap.
  * Returns:
  *   {1, 'ok'}               stored
  *   {0, 'old'}              beat_time <= previous entry's time
@@ -187,10 +189,56 @@ local function prune_expired(set_key)
   return redis.call('SCARD', set_key)
 end
 
+-- A keys set written before the expiry index existed has members the index
+-- does not know, so prune_expired cannot see them expire. Each call walks a
+-- bounded part of the set (resuming where the last call stopped), indexes
+-- live listings at their real remaining time and drops gone ones, until a
+-- full pass finds nothing left to do; that pass is not repeated for an hour.
+local scan_key = exp_key .. ':scan'
+local done_key = exp_key .. ':done'
+local function reconcile(budget, below)
+  if not now_ms or redis.call('GET', done_key) then
+    return
+  end
+  local cursor = redis.call('GET', scan_key) or '0'
+  local seen = 0
+  repeat
+    local page = redis.call('SSCAN', KEYS[2], cursor, 'COUNT', 64)
+    cursor = page[1]
+    for _, m in ipairs(page[2]) do
+      seen = seen + 1
+      if not redis.call('ZSCORE', exp_key, m) then
+        local left = redis.call('PTTL', entry_prefix .. m)
+        if left == -2 then
+          redis.call('SREM', KEYS[2], m)
+        else
+          if left < 0 then
+            left = ttl * 1000
+          end
+          redis.call('ZADD', exp_key, now_ms + left, m)
+        end
+      end
+    end
+  until cursor == '0' or seen >= budget or (below and redis.call('SCARD', KEYS[2]) < below)
+  if cursor == '0' then
+    redis.call('DEL', scan_key)
+    redis.call('SET', done_key, '1', 'EX', 3600)
+  else
+    redis.call('SET', scan_key, cursor)
+  end
+end
+
+reconcile(64, nil)
+
 if not existing then
   local g_count = redis.call('SCARD', KEYS[2])
   if g_count >= max_servers then
     g_count = prune_expired(KEYS[2])
+  end
+  if g_count >= max_servers then
+    -- At the cap, spend more on the old members, stopping once one frees.
+    reconcile(512, max_servers)
+    g_count = redis.call('SCARD', KEYS[2])
   end
   if g_count >= max_servers then
     return {0, 'global'}
