@@ -142,7 +142,27 @@ mod win {
             return false;
         }
         // SAFETY: SDL's own function, with the runner's arguments.
-        unsafe { std::mem::transmute::<usize, Button>(real)(pad, button) }
+        let real = unsafe { std::mem::transmute::<usize, Button>(real) };
+        // A sixm shortcut's button, while its modifier is held, is not the
+        // game's: pressing it opens sixm's menu and not the phone as well.
+        if let Some(&(_, bit)) = BUTTONS.iter().find(|&&(b, _)| b == button)
+            && bit & !(pad::LEFT_SHOULDER | pad::RIGHT_SHOULDER) != 0
+        {
+            // SAFETY: as above, for LB and RB.
+            let held = unsafe {
+                (if real(pad, 9) { pad::LEFT_SHOULDER } else { 0 })
+                    | (if real(pad, 10) {
+                        pad::RIGHT_SHOULDER
+                    } else {
+                        0
+                    })
+            };
+            if crate::keys::kept_from_game(held) & bit != 0 {
+                return false;
+            }
+        }
+        // SAFETY: as above.
+        unsafe { real(pad, button) }
     }
 
     /// The runner's SDL_GetGamepadAxis, at rest while sixm holds the input.

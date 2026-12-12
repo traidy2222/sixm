@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -89,8 +89,8 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
         pad::X,
     ),
     (Tertiary, "tertiary", "Third action", b'M' as u32, pad::Y),
-    (PageUp, "page_up", "Previous page", vk::PAGE_UP, 0),
-    (PageDown, "page_down", "Next page", vk::PAGE_DOWN, 0),
+    (PageUp, "page_up", "Previous page / tab", vk::PAGE_UP, pad::LEFT_SHOULDER),
+    (PageDown, "page_down", "Next page / tab", vk::PAGE_DOWN, pad::RIGHT_SHOULDER),
 ];
 const KEYS: &[(&str, u32)] = &[
     ("Enter", vk::ENTER),
@@ -159,6 +159,31 @@ struct Binding {
 type Profile = [Binding; N];
 static BOUND: Mutex<Option<Profile>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The pad shortcuts made of a modifier and a button, for the runner's pad
+/// reads to see (they run on its threads, without a `Mod`).
+static CHORDS: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
+
+fn publish(p: &Profile) {
+    for (chord, b) in CHORDS.iter().zip(p) {
+        let shortcut = b.pad & MODS != 0 && b.pad & !MODS != 0;
+        chord.store(if shortcut { b.pad } else { 0 }, Ordering::Relaxed);
+    }
+}
+
+/// The buttons of `chords` that the game is not to see with `held` down: a
+/// shortcut's button while its modifier is held, so pressing it opens sixm's
+/// menu and not the game's phone as well.
+fn kept(chords: impl Iterator<Item = u32>, held: u32) -> u32 {
+    chords.filter(|&c| c != 0 && held & c & MODS == c & MODS).fold(0, |kept, c| kept | (c & !MODS))
+}
+
+/// The buttons the game is not to see now, with `held` down ([`kept`]).
+pub fn kept_from_game(held: u32) -> u32 {
+    if held & MODS == 0 {
+        return 0;
+    }
+    kept(CHORDS.iter().map(|c| c.load(Ordering::Relaxed)), held)
+}
 pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Relaxed)
 }
@@ -324,7 +349,11 @@ fn load_profile(dir: &Path) -> Profile {
 }
 fn all(m: &Mod) -> Profile {
     let mut kept = BOUND.lock().unwrap_or_else(|e| e.into_inner());
-    *kept.get_or_insert_with(|| load_profile(&m.data_dir()))
+    *kept.get_or_insert_with(|| {
+        let p = load_profile(&m.data_dir());
+        publish(&p);
+        p
+    })
 }
 fn save(m: &Mod, p: Profile) -> Result<(), String> {
     validate(&p)?;
@@ -343,8 +372,14 @@ fn save(m: &Mod, p: Profile) -> Result<(), String> {
         .and_then(|()| fs::rename(&temp, &path))
         .map_err(|e| format!("Could not save your bindings: {e}"))?;
     *kept = Some(p);
+    publish(&p);
     EPOCH.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+/// The pad button or shortcut for `a`, as shown; empty if none.
+pub fn pad_name(m: &Mod, a: Action) -> String {
+    let bits = pad_bits(m, a);
+    if bits == 0 { String::new() } else { pad_label(bits) }
 }
 pub fn name(m: &Mod, a: Action) -> String {
     name_of(of(m, a))
@@ -370,6 +405,10 @@ pub fn pad_edge_matches(held: u32, binding: u32, pressed: u32) -> bool {
 }
 pub fn pad_pressed(m: &Mod, a: Action) -> bool {
     let b = pad_bits(m, a);
+    // LB or RB alone, which are also the shortcuts' modifiers: a tap.
+    if b != 0 && b & !MODS == 0 {
+        return crate::pad_source::tapped(m, b) && crate::controller::foreground();
+    }
     let primary = pad_primary(b);
     primary != 0
         && crate::pad_source::pressed(m, primary)
@@ -483,8 +522,8 @@ pub fn model(m: &Mod) -> Value {
 /// has no row for it. Everything else in it stays as the player set it; the talk
 /// key is N as it was, or unbound if they gave N to something else.
 /// The layout the saved bindings were made for: 2 since the browser took F8
-/// and the console F9.
-const LAYOUT: u64 = 2;
+/// and the console F9, 3 since LB and RB turn pages and tabs.
+const LAYOUT: u64 = 3;
 
 /// Bindings saved before [`LAYOUT`] 2 that still hold what were then the
 /// defaults (browser F7, console F8) move to the new ones. Keys the player
@@ -494,6 +533,15 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
         let mut trial = p;
         trial[Menu as usize].key = vk::F8;
         trial[Console as usize].key = vk::F9;
+        if validate(&trial).is_ok() {
+            p = trial;
+        }
+    }
+    // Pages and tabs had no pad buttons before 3.
+    if saved_layout < 3 && p[PageUp as usize].pad == 0 && p[PageDown as usize].pad == 0 {
+        let mut trial = p;
+        trial[PageUp as usize].pad = pad::LEFT_SHOULDER;
+        trial[PageDown as usize].pad = pad::RIGHT_SHOULDER;
         if validate(&trial).is_ok() {
             p = trial;
         }
@@ -692,6 +740,39 @@ mod tests {
         match layout {
             Some(layout) => json!({"layout":layout,"rows":rows}),
             None => json!({"rows":rows}),
+        }
+    }
+    #[test]
+    fn a_shortcuts_button_is_kept_from_the_game_only_while_its_modifier_is_held() {
+        let chords = || defaults().into_iter().map(|b| b.pad).filter(|c| c & MODS != 0 && c & !MODS != 0);
+        // R1 held: Up (the browser), Right (ride) and Down (roster) are sixm's.
+        assert_eq!(kept(chords(), pad::RIGHT_SHOULDER), pad::UP | pad::RIGHT | pad::DOWN);
+        // L1 held: Left (spawn) and Right (chat).
+        assert_eq!(kept(chords(), pad::LEFT_SHOULDER), pad::LEFT | pad::RIGHT);
+        assert_eq!(kept(chords(), 0), 0);
+        // LB and RB alone (pages and tabs) are not shortcuts, and keep nothing.
+        assert!(!chords().any(|c| c == pad::LEFT_SHOULDER || c == pad::RIGHT_SHOULDER));
+    }
+    #[test]
+    fn pages_and_tabs_get_lb_and_rb_once_and_keep_a_players_choice() {
+        let d = defaults();
+        assert_eq!((d[PageUp as usize].pad, d[PageDown as usize].pad), (pad::LEFT_SHOULDER, pad::RIGHT_SHOULDER));
+        assert!(validate(&d).is_ok());
+        let mut old = d;
+        old[PageUp as usize].pad = 0;
+        old[PageDown as usize].pad = 0;
+        let p = parse_saved(saved(&old, Some(2))).unwrap();
+        assert_eq!((p[PageUp as usize].pad, p[PageDown as usize].pad), (pad::LEFT_SHOULDER, pad::RIGHT_SHOULDER));
+        // Unbound since layout 3: the player's choice.
+        let p = parse_saved(saved(&old, Some(LAYOUT))).unwrap();
+        assert_eq!((p[PageUp as usize].pad, p[PageDown as usize].pad), (0, 0));
+        // One the player set before stays.
+        let mut chosen = old;
+        chosen[PageDown as usize].pad = pad::Y;
+        chosen[Tertiary as usize].pad = 0;
+        if validate(&chosen).is_ok() {
+            let p = parse_saved(saved(&chosen, Some(2))).unwrap();
+            assert_eq!((p[PageUp as usize].pad, p[PageDown as usize].pad), (0, pad::Y));
         }
     }
     #[test]

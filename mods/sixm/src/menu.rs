@@ -983,6 +983,11 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
         back: keys::pad_pressed(m, keys::Action::Back),
         refresh: keys::pad_pressed(m, keys::Action::Secondary),
         switch: keys::pad_pressed(m, keys::Action::Tertiary),
+        tab: i32::from(keys::pad_pressed(m, keys::Action::PageDown)) - i32::from(keys::pad_pressed(m, keys::Action::PageUp)),
+    };
+    let tab_buttons = match (keys::pad_name(m, keys::Action::PageUp), keys::pad_name(m, keys::Action::PageDown)) {
+        (a, b) if a.is_empty() || b.is_empty() => format!("{a}{b}"),
+        (a, b) => format!("{a} / {b}"),
     };
     let view = View {
         servers,
@@ -997,6 +1002,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
         now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         menu_key: &menu_key,
         console_key: &console_key,
+        tab_buttons: &tab_buttons,
         pad,
     };
     let listed = |key: &str| servers.iter().find(|s| s.key == key);

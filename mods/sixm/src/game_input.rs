@@ -234,8 +234,18 @@ mod win {
         unsafe {
             let got =
                 std::mem::transmute::<usize, XInputFn>(XINPUT.load(Ordering::Acquire))(pad, state);
-            if got == 0 && !state.is_null() && BLOCKED.load(Ordering::Acquire) {
-                std::ptr::write_bytes(state.add(4), 0, 12);
+            if got == 0 && !state.is_null() {
+                if BLOCKED.load(Ordering::Acquire) {
+                    std::ptr::write_bytes(state.add(4), 0, 12);
+                } else {
+                    // wButtons: a sixm shortcut's button, while its modifier is held, is not the game's.
+                    let buttons = state.add(4).cast::<u16>();
+                    let held = std::ptr::read_unaligned(buttons);
+                    let kept = crate::pad_source::xinput_kept(held);
+                    if kept != 0 {
+                        std::ptr::write_unaligned(buttons, held & !kept);
+                    }
+                }
             }
             got
         }

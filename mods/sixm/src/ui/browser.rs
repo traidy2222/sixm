@@ -51,6 +51,8 @@ pub struct View<'a> {
     pub now: u64,
     pub menu_key: &'a str,
     pub console_key: &'a str,
+    /// The pad buttons that turn tabs, as shown; empty if none.
+    pub tab_buttons: &'a str,
     /// The pad this frame: up or down the list, join, back, read again, switch mode.
     pub pad: Pad,
 }
@@ -62,6 +64,8 @@ pub struct Pad {
     pub back: bool,
     pub refresh: bool,
     pub switch: bool,
+    /// Tabs to move: -1 back, 1 on.
+    pub tab: i32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -520,6 +524,11 @@ impl State {
                 ui.selectable_value(&mut self.tab, tab, title);
             }
         });
+        if view.pad.tab != 0 {
+            const TABS: [Tab; 4] = [Tab::Servers, Tab::Favourites, Tab::History, Tab::Direct];
+            let at = TABS.iter().position(|&t| t == self.tab).unwrap_or(0) as i32;
+            self.tab = TABS[(at + view.pad.tab).rem_euclid(TABS.len() as i32) as usize];
+        }
         ui.separator();
         let foot = 58.0;
         let body = ui.available_height() - foot;
@@ -543,8 +552,14 @@ impl State {
             } else {
                 ui.label(
                     RichText::new(format!(
-                        "{}: open or close    Enter: join    {}: console",
-                        view.menu_key, view.console_key
+                        "{}: open or close    Enter: join    {}: console{}",
+                        view.menu_key,
+                        view.console_key,
+                        if view.tab_buttons.is_empty() {
+                            String::new()
+                        } else {
+                            format!("    {}: tabs", view.tab_buttons)
+                        }
                     ))
                     .color(DIM),
                 );
