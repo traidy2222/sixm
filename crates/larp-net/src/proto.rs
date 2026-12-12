@@ -665,6 +665,86 @@ pub fn decode_object_pose(b: &[u8]) -> Option<(u32, u32, &[u8])> {
     Some((u32_at(1)?, u32_at(5)?, &b[9..]))
 }
 
+/// A vehicle's car radio state, as a datagram of its own: tag, target kind
+/// (0: player's car, 1: shared vehicle), target id (0 from a client for its
+/// own player; the server puts the sender in), a count, and the radio fields.
+/// Peers that do not know the tag drop it.
+pub const RADIO: u8 = 7;
+/// Fixed header + payload length of a car radio datagram.
+pub const RADIO_LEN: usize = 27;
+/// Maximum accepted car radio datagram length (allows trailing extensions).
+pub const MAX_RADIO: usize = 64;
+/// [`VehicleRadio::flags`] bit: car radio is powered on.
+pub const RADIO_ENABLED: u8 = 1 << 0;
+/// [`VehicleRadio::flags`] bit: track fields are valid (music track playing).
+pub const RADIO_HAS_TRACK: u8 = 1 << 1;
+
+/// Car radio state for a driven or shared vehicle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleRadio {
+    pub flags: u8,
+    pub station_hash: u32,
+    pub track_list_hash: u32,
+    pub track_sound_hash: u32,
+    pub track_time_ms: u32,
+}
+
+impl VehicleRadio {
+    #[inline]
+    pub const fn enabled(self) -> bool {
+        self.flags & RADIO_ENABLED != 0
+    }
+
+    #[inline]
+    pub const fn has_track(self) -> bool {
+        self.flags & RADIO_HAS_TRACK != 0
+    }
+}
+
+pub fn encode_radio(target: EntityRef, seq: u32, radio: VehicleRadio) -> Vec<u8> {
+    let (kind, id) = match target {
+        EntityRef::Player(id) => (0u8, id),
+        EntityRef::Object(id) => (1u8, id),
+    };
+    let mut b = Vec::with_capacity(RADIO_LEN);
+    b.push(RADIO);
+    b.push(kind);
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(radio.flags);
+    b.extend_from_slice(&radio.station_hash.to_le_bytes());
+    b.extend_from_slice(&radio.track_list_hash.to_le_bytes());
+    b.extend_from_slice(&radio.track_sound_hash.to_le_bytes());
+    b.extend_from_slice(&radio.track_time_ms.to_le_bytes());
+    b
+}
+
+/// `(target, seq, radio)` of a car radio datagram. Ignores trailing bytes up to
+/// [`MAX_RADIO`] for forward compatibility.
+pub fn decode_radio(b: &[u8]) -> Option<(EntityRef, u32, VehicleRadio)> {
+    if *b.first()? != RADIO || b.len() < RADIO_LEN || b.len() > MAX_RADIO {
+        return None;
+    }
+    let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let id = u32_at(2)?;
+    let target = match *b.get(1)? {
+        0 => EntityRef::Player(id),
+        1 => EntityRef::Object(id),
+        _ => return None,
+    };
+    Some((
+        target,
+        u32_at(6)?,
+        VehicleRadio {
+            flags: *b.get(10)?,
+            station_hash: u32_at(11)?,
+            track_list_hash: u32_at(15)?,
+            track_sound_hash: u32_at(19)?,
+            track_time_ms: u32_at(23)?,
+        },
+    ))
+}
+
 /// A 20 ms frame of a player's voice, as a datagram of its own, laid out as a
 /// pose is: tag, who (0 from a client), a count, then the codec's bytes
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
@@ -904,6 +984,36 @@ mod tests {
         assert!(decode_object_pose(&encode_pose(7, 9, b"pose")).is_none());
         let state = Datagram::Object { id: 7, state: PlayerState::default() };
         assert!(decode_object_pose(&state.encode()).is_none());
+    }
+
+    #[test]
+    fn radio_round_trips_and_old_decoders_drop_it() {
+        let radio = VehicleRadio {
+            flags: RADIO_ENABLED | RADIO_HAS_TRACK,
+            station_hash: 0x1122_3344,
+            track_list_hash: 0x5566_7788,
+            track_sound_hash: 0x99AA_BBCC,
+            track_time_ms: 42_750,
+        };
+        for target in [EntityRef::Player(7), EntityRef::Object(99)] {
+            let mut b = encode_radio(target, 123, radio);
+            assert_eq!(b.len(), RADIO_LEN);
+            assert_eq!(decode_radio(&b), Some((target, 123, radio)));
+            // Legacy datagram decoders drop unknown tag 7 cleanly.
+            assert!(Datagram::decode(&b).is_none());
+            assert!(decode_pose(&b).is_none());
+            assert!(decode_object_pose(&b).is_none());
+            assert!(decode_voice(&b).is_none());
+            // Truncation is rejected; bounded trailing bytes are accepted.
+            assert!(decode_radio(&b[..RADIO_LEN - 1]).is_none());
+            b.extend_from_slice(&[0xDE, 0xAD]);
+            assert_eq!(decode_radio(&b), Some((target, 123, radio)));
+            b.resize(MAX_RADIO + 1, 0);
+            assert!(decode_radio(&b).is_none());
+        }
+        let mut bad_kind = encode_radio(EntityRef::Player(1), 1, radio);
+        bad_kind[1] = 2;
+        assert!(decode_radio(&bad_kind).is_none());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::meet::Ways;
 use crate::feed::Thing;
 use crate::outbox::{Kind, Outbox, said};
 use crate::socket::Shared;
-use crate::proto::{Bundle, ClientMsg, Impact, ResourceRef, DEFAULT_PORT, Datagram, NetObject, ObjectKind, PlayerInfo, PlayerState, ServerMsg, VERSION, World, read_msg, write_msg};
+use crate::proto::{Bundle, ClientMsg, DEFAULT_PORT, Datagram, EntityRef, Impact, NetObject, ObjectKind, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, VehicleRadio, World, read_msg, write_msg};
 use crate::{Error, tls};
 #[path="ped_tag.rs"] mod ped_tag;
 
@@ -140,6 +140,10 @@ pub struct View {
     pub object_states: HashMap<u32, (PlayerState, Instant)>,
     /// Each shared ped's latest body pose: its count, its bytes, when it came.
     pub object_poses: HashMap<u32, (u32, std::sync::Arc<[u8]>, Instant)>,
+    /// Each player's latest car radio state: its count, radio, when it came.
+    pub player_radios: HashMap<u32, (u32, VehicleRadio, Instant)>,
+    /// Each shared vehicle's latest car radio state: its count, radio, when it came.
+    pub object_radios: HashMap<u32, (u32, VehicleRadio, Instant)>,
     /// Each object's last [`HISTORY`] states, as [`View::history`] (NPC
     /// clones play them back the way puppets do).
     pub object_history: HashMap<u32, std::collections::VecDeque<(PlayerState, Instant)>>,
@@ -170,6 +174,7 @@ impl View {
         self.states.remove(&id);
         self.history.remove(&id);
         self.poses.remove(&id);
+        self.player_radios.remove(&id);
         self.looks.remove(&id);
         self.look_variants.remove(&id);
         self.look_received.remove(&id);
@@ -187,6 +192,24 @@ impl View {
     fn heard_pose(&mut self, id: u32, seq: u32, bytes: &[u8]) {
         if self.players.contains_key(&id) && self.poses.get(&id).is_none_or(|p| in_order(p.0, seq, p.2)) {
             self.poses.insert(id, (seq, bytes.into(), Instant::now()));
+        }
+    }
+
+    fn heard_radio(&mut self, target: EntityRef, seq: u32, radio: VehicleRadio) {
+        match target {
+            EntityRef::Player(id) => {
+                if self.players.contains_key(&id)
+                    && self.player_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2))
+                {
+                    self.player_radios.insert(id, (seq, radio, Instant::now()));
+                }
+            }
+            EntityRef::Object(id) => {
+                let known = self.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Vehicle);
+                if known && self.object_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2)) {
+                    self.object_radios.insert(id, (seq, radio, Instant::now()));
+                }
+            }
         }
     }
 
@@ -238,6 +261,7 @@ enum Cmd {
     State(PlayerState),
     Pose(u32, Vec<u8>),
     ObjectPose(u32, u32, Vec<u8>),
+    Radio(EntityRef, u32, VehicleRadio),
     Voice(u32, Vec<u8>),
     Msg(ClientMsg),
     Object(u32, PlayerState),
@@ -416,6 +440,12 @@ impl Client {
         if pose.len() <= crate::proto::MAX_POSE {
             let _ = self.cmd.send(Cmd::ObjectPose(id, seq, pose));
         }
+    }
+
+    /// Car radio state for our driven vehicle (`EntityRef::Player(0)`) or a
+    /// shared vehicle we own (`EntityRef::Object(id)`).
+    pub fn send_radio(&self, target: EntityRef, seq: u32, radio: VehicleRadio) {
+        let _ = self.cmd.send(Cmd::Radio(target, seq, radio));
     }
 
     pub fn send_state(&self, state: PlayerState) {
@@ -661,6 +691,8 @@ async fn run(
             v.street_session=street_session.filter(|_|street);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
             v.object_poses.clear();
+            v.player_radios.clear();
+            v.object_radios.clear();
             drop(v);
             let _ = events.send(Event::World(world));
             for o in objects {
@@ -727,6 +759,9 @@ async fn run(
                 }
                 Some(Cmd::ObjectPose(id, seq, pose)) => {
                     out.send(Kind::Pose(Thing::Object(id)), crate::proto::encode_object_pose(id, seq, &pose).into());
+                }
+                Some(Cmd::Radio(target, seq, radio)) => {
+                    let _ = conn.send_datagram(crate::proto::encode_radio(target, seq, radio).into());
                 }
                 Some(Cmd::Msg(m)) => write_msg(&mut send, &m).await?,
                 Some(Cmd::Object(id, s)) => {
@@ -804,9 +839,10 @@ async fn run(
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
-                    // The new owner has its own pose sequence.
+                    // The new owner has its own pose and radio sequence.
                     if old.is_some_and(|(owner, _)| owner != object.owner) {
                         v.object_poses.remove(&object.id);
+                        v.object_radios.remove(&object.id);
                     }
                     object.tag=ped_tag::observed_tag(object.kind==ObjectKind::Ped,old,object.owner,object.tag);
                     v.objects.insert(object.id,object.clone());
@@ -818,6 +854,7 @@ async fn run(
                     v.objects.remove(&object);
                     v.object_states.remove(&object);
                     v.object_poses.remove(&object);
+                    v.object_radios.remove(&object);
                     v.object_history.remove(&object);
                     drop(v);
                     let _ = events.send(Event::Removed(object));
@@ -849,6 +886,11 @@ async fn run(
                         if known && newer {
                             v.object_poses.insert(id, (seq, pose.into(), Instant::now()));
                         }
+                    }
+                }
+                Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
+                    if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
+                        lock(&view).heard_radio(target, seq, radio);
                     }
                 }
                 Ok(bytes) => match Datagram::decode(&bytes) {

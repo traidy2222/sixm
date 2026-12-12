@@ -208,6 +208,8 @@ struct Peer {
     zone: u32,
     /// Voice frames taken from them in the second that began then.
     voice_sent: Option<(Instant, u32)>,
+    /// Car radio datagrams taken from them in the second that began then.
+    radio_sent: Option<(Instant, u32)>,
     voice_mode: u8,
     voice_wideband: bool,
     /// Whom they hear talking: who, when last, how far.
@@ -240,6 +242,8 @@ impl VoicePolicy {
 }
 /// The most voice frames a player may send in a second (20 ms each is 50).
 const VOICE_PER_SECOND: u32 = 60;
+/// The most car radio datagrams a player may send in a second.
+const RADIO_PER_SECOND: u32 = 24;
 /// The most talkers a player is sent at once: the nearest.
 const VOICE_TALKERS: usize = 8;
 
@@ -564,6 +568,52 @@ impl Hub {
             out.push((p.conn.clone(), p.voice_wideband));
         }
         out
+    }
+
+    /// Who gets a car radio datagram from player `id` for `target`: peers in
+    /// the same zone within [`RELEVANT`] (or riding in that shared car).
+    fn radio_audience(
+        &mut self,
+        id: u32,
+        conn_id: usize,
+        target: EntityRef,
+        now: Instant,
+    ) -> Option<(EntityRef, Vec<quinn::Connection>)> {
+        let sender = self.peers.get_mut(&id)?;
+        if sender.conn.stable_id() != conn_id {
+            return None;
+        }
+        let (since, count) = match sender.radio_sent {
+            Some((since, count)) if now.duration_since(since).as_secs() < 1 => (since, count + 1),
+            _ => (now, 1),
+        };
+        sender.radio_sent = Some((since, count));
+        if count > RADIO_PER_SECOND {
+            return None;
+        }
+        let (zone, sender_pos) = (sender.zone, sender.pos);
+        let (stamped, at, street, vehicle) = match target {
+            EntityRef::Player(_) => (EntityRef::Player(id), sender_pos?, false, None),
+            EntityRef::Object(oid) => {
+                let o = self.objects.get(&oid)?;
+                if o.kind != ObjectKind::Vehicle || o.owner != id {
+                    return None;
+                }
+                (EntityRef::Object(oid), o.pos, o.street.is_some(), Some(oid))
+            }
+        };
+        let out = self
+            .peers
+            .iter()
+            .filter(|(other, p)| **other != id && p.zone == zone && (!street || p.street_session.is_some()))
+            .filter(|(_, p)| {
+                let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
+                let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
+                riding || near
+            })
+            .map(|(_, p)| p.conn.clone())
+            .collect();
+        Some((stamped, out))
     }
 
     /// Who gets player `id`'s state: the [`Self::state_audience`], and once in
@@ -1421,7 +1471,7 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
             }
         }
         let announced = h.peers.get(&id).is_some_and(|p| p.announced);
-        let stale = h.peers.insert(id, Peer { announced, info: PlayerInfo { id, name: name.clone(), key: key.clone() }, conn: conn.clone(), tx, pos: None, far_sent: None, last_state_seq: None, street_session,last_enroll:0, last_share:[None;3], raw_pose:None, driver_hold:None, seat_parent: None, passenger_at: None, driver_at: None, seat: crate::proto::NO_SEAT, car: None, heading: 0.0, population: None, look: None, receives_looks, zone, voice_sent: None, voice_mode: 1, voice_wideband:false, voice_heard: Vec::new(), feed: Feed::default(), out: Outbox::new(conn.clone(), GATHER), said: None });
+        let stale = h.peers.insert(id, Peer { announced, info: PlayerInfo { id, name: name.clone(), key: key.clone() }, conn: conn.clone(), tx, pos: None, far_sent: None, last_state_seq: None, street_session,last_enroll:0, last_share:[None;3], raw_pose:None, driver_hold:None, seat_parent: None, passenger_at: None, driver_at: None, seat: crate::proto::NO_SEAT, car: None, heading: 0.0, population: None, look: None, receives_looks, zone, voice_sent: None, radio_sent: None, voice_mode: 1, voice_wideband:false, voice_heard: Vec::new(), feed: Feed::default(), out: Outbox::new(conn.clone(), GATHER), said: None });
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let objects = h.objects.values().filter(|o| h.zone_of(o.owner) == zone && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id)))).cloned().collect::<Vec<_>>();
         Ok((id, name, others, h.world_now(), objects, resources, stale))
@@ -1696,6 +1746,17 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                         };
                         for o in others {
                             o.send(Kind::Pose(Thing::Object(oid)), bytes.clone());
+                        }
+                    }
+                }
+                Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
+                    if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
+                        let relay = hub(&shared).radio_audience(id, conn.stable_id(), target, Instant::now());
+                        if let Some((stamped, others)) = relay {
+                            let out = bytes::Bytes::from(crate::proto::encode_radio(stamped, seq, radio));
+                            for c in others {
+                                let _ = c.send_datagram(out.clone());
+                            }
                         }
                     }
                 }
