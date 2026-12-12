@@ -32,7 +32,10 @@ createServer(async (req, res) => {
         req.on("end", () => ok(Buffer.concat(parts)));
       });
       const headers = new Headers(req.headers);
-      headers.set("x-forwarded-for", req.socket.remoteAddress || "");
+      const remote = req.socket.remoteAddress || "";
+      headers.delete("x-vercel-forwarded-for");
+      headers.set("x-real-ip", remote);
+      headers.set("x-forwarded-for", remote);
       const out = await handler(new Request(url, { method: req.method, headers, body }));
       res.writeHead(out.status, Object.fromEntries(out.headers));
       res.end(Buffer.from(await out.arrayBuffer()));

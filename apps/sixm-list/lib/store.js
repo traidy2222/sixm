@@ -1,76 +1,376 @@
-// Where listings live: Upstash Redis over its REST API when the deployment
-// has it (Vercel's Upstash integration sets the variables), else memory (for
-// `node dev.js`; on Vercel memory isn't shared between requests, so a real
-// deployment needs the database).
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), master/src, by TideOPL and contributors, GPL-3.0-or-later.
+// Where listings and rate-limit buckets live: Upstash Redis over its REST API
+// when the deployment has it (Vercel's Upstash integration sets the variables),
+// else memory (for `node dev.js`; on Vercel memory isn't shared between
+// requests, so a real deployment needs the database).
+
+import { DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, refillMicrosPerMs } from "./limits.js";
 
 const URL_ = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
 const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
 
 const KEYS = "sixm:keys";
-const entry = (key) => `sixm:srv:${key}`;
+const ENTRY_PREFIX = "sixm:srv:";
+const entry = (key) => `${ENTRY_PREFIX}${key}`;
+const ipSet = (ip) => `sixm:ip:${ip}`;
+const rateKey = (bucket, ip) => `sixm:rl:${bucket}:${ip}`;
 
-// Memory: key -> { value, until (ms) }.
-const memory = new Map();
+const MAX_TRACKED_IPS = 65_536;
+const STALE_BUCKET_MS = 300_000;
 
-async function redis(commands) {
-  const r = await fetch(`${URL_}/pipeline`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
-    body: JSON.stringify(commands),
-  });
-  if (!r.ok) throw new Error(`database: ${r.status}`);
-  const out = await r.json();
-  for (const o of out) if (o.error) throw new Error(`database: ${o.error}`);
-  return out.map((o) => o.result);
-}
+/**
+ * Atomic per-IP token bucket in Redis (Lua 5.1).
+ * KEYS[1]: bucket key
+ * ARGV: [now_ms, capacity_micros, refill_micros_per_ms, ttl_secs]
+ * Returns {1, 0} if allowed, or {0, retry_after_secs} if limited.
+ */
+export const TOKEN_BUCKET_LUA = `
+local now_ms = tonumber(ARGV[1])
+local cap = tonumber(ARGV[2])
+local rate = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
 
-export const kind = URL_ && TOKEN ? "upstash" : "memory";
+local tokens = cap
+local last_ms = now_ms
 
-/** The stored entry for `key`, or null. */
-export async function get(key) {
-  if (kind === "memory") {
-    const m = memory.get(key);
-    return m && m.until > Date.now() ? m.value : null;
-  }
-  const [v] = await redis([["GET", entry(key)]]);
-  return v ? JSON.parse(v) : null;
-}
+local cur = redis.call('GET', KEYS[1])
+if cur then
+  local sep = string.find(cur, ':', 1, true)
+  if sep then
+    local t = tonumber(string.sub(cur, 1, sep - 1))
+    local ts = tonumber(string.sub(cur, sep + 1))
+    if t and ts then
+      tokens = t
+      last_ms = ts
+    end
+  end
+end
 
-/** Keeps `value` for `key` for `seconds`. */
-export async function put(key, value, seconds) {
-  if (kind === "memory") {
-    memory.set(key, { value, until: Date.now() + seconds * 1000 });
-    return;
-  }
-  await redis([
-    ["SET", entry(key), JSON.stringify(value), "EX", String(seconds)],
-    ["SADD", KEYS, key],
-  ]);
-}
+local elapsed = now_ms - last_ms
+if elapsed > 0 then
+  local max_elapsed = math.ceil(cap / rate)
+  if elapsed > max_elapsed then
+    elapsed = max_elapsed
+  end
+  tokens = tokens + elapsed * rate
+  if tokens > cap then
+    tokens = cap
+  end
+  last_ms = now_ms
+end
 
-export async function remove(key) {
-  if (kind === "memory") {
-    memory.delete(key);
-    return;
-  }
-  await redis([["DEL", entry(key)], ["SREM", KEYS, key]]);
-}
+if tokens >= 1000000 then
+  tokens = tokens - 1000000
+  redis.call('SET', KEYS[1], string.format('%.0f:%.0f', tokens, last_ms), 'EX', ttl)
+  return {1, 0}
+end
 
-/** Every live entry. */
-export async function all() {
-  if (kind === "memory") {
-    const now = Date.now();
-    const out = [];
-    for (const [k, m] of memory) {
-      if (m.until > now) out.push(m.value);
-      else memory.delete(k);
+redis.call('SET', KEYS[1], string.format('%.0f:%.0f', tokens, last_ms), 'EX', ttl)
+local deficit = 1000000 - tokens
+local wait_ms = math.ceil(deficit / rate)
+local retry_after = math.ceil(wait_ms / 1000)
+if retry_after < 1 then
+  retry_after = 1
+end
+return {0, retry_after}
+`.trim();
+
+/**
+ * Atomic server upsert with per-IP and global active-server caps in Redis (Lua 5.1).
+ * KEYS: [srv_key, keys_set, (optional ip_set), (optional old_ip_set)]
+ * ARGV: [key, json_val, ttl_secs, max_servers, max_per_ip, srv_prefix, ip_idx, old_ip_idx]
+ * Returns {1, 'ok'} if stored, or {0, 'ip'|'global'} if a cap was reached.
+ */
+export const PUT_SERVER_LUA = `
+local key = ARGV[1]
+local val = ARGV[2]
+local ttl = tonumber(ARGV[3])
+local max_servers = tonumber(ARGV[4])
+local max_per_ip = tonumber(ARGV[5])
+local prefix = ARGV[6]
+local ip_idx = tonumber(ARGV[7])
+local old_ip_idx = tonumber(ARGV[8])
+
+local existing = redis.call('EXISTS', KEYS[1]) == 1
+local ip_key = ip_idx > 0 and KEYS[ip_idx] or nil
+local old_ip_key = old_ip_idx > 0 and KEYS[old_ip_idx] or nil
+
+local function prune_and_count(set_key)
+  local members = redis.call('SMEMBERS', set_key)
+  local live = 0
+  for _, m in ipairs(members) do
+    if redis.call('EXISTS', prefix .. m) == 1 then
+      live = live + 1
+    else
+      redis.call('SREM', set_key, m)
+    end
+  end
+  return live
+end
+
+local same_ip = existing and ip_key ~= nil and redis.call('SISMEMBER', ip_key, key) == 1
+
+if ip_key ~= nil and not same_ip then
+  local ip_count = redis.call('SCARD', ip_key)
+  if ip_count >= max_per_ip then
+    ip_count = prune_and_count(ip_key)
+  end
+  if ip_count >= max_per_ip then
+    return {0, 'ip'}
+  end
+end
+
+if not existing then
+  local g_count = redis.call('SCARD', KEYS[2])
+  if g_count >= max_servers then
+    g_count = prune_and_count(KEYS[2])
+  end
+  if g_count >= max_servers then
+    return {0, 'global'}
+  end
+end
+
+redis.call('SET', KEYS[1], val, 'EX', ttl)
+redis.call('SADD', KEYS[2], key)
+if old_ip_key ~= nil and old_ip_key ~= ip_key then
+  redis.call('SREM', old_ip_key, key)
+end
+if ip_key ~= nil then
+  redis.call('SADD', ip_key, key)
+  redis.call('EXPIRE', ip_key, ttl + 60)
+end
+return {1, 'ok'}
+`.trim();
+
+/** In-memory store (used by `dev.js` and tests). */
+export function createMemoryStore({ now = () => Date.now() } = {}) {
+  // key -> { value, owner, until (ms) }
+  const servers = new Map();
+  // `${bucket}:${ip}` -> { tokensMicros, lastRefillMs }
+  const buckets = new Map();
+
+  function purgeExpired(nowMs) {
+    for (const [k, m] of servers) {
+      if (m.until <= nowMs) servers.delete(k);
     }
-    return out;
   }
-  const [keys] = await redis([["SMEMBERS", KEYS]]);
-  if (!keys || keys.length === 0) return [];
-  const [values] = await redis([["MGET", ...keys.map(entry)]]);
-  const gone = keys.filter((_, i) => !values[i]);
-  if (gone.length) await redis([["SREM", KEYS, ...gone]]);
-  return values.filter(Boolean).map((v) => JSON.parse(v));
+
+  return {
+    kind: "memory",
+    now,
+
+    async get(key) {
+      const m = servers.get(key);
+      if (!m) return null;
+      if (m.until <= now()) {
+        servers.delete(key);
+        return null;
+      }
+      return m.value;
+    },
+
+    async put(key, value, seconds, opts = {}) {
+      const nowMs = now();
+      purgeExpired(nowMs);
+      const existing = servers.get(key);
+      const ownerIp = opts.ownerIp || "";
+      const maxServers = opts.maxServers ?? DEFAULT_MAX_SERVERS;
+      const maxServersPerIp = opts.maxServersPerIp ?? DEFAULT_MAX_SERVERS_PER_IP;
+
+      if (ownerIp && (!existing || existing.owner !== ownerIp)) {
+        let countForIp = 0;
+        for (const m of servers.values()) {
+          if (m.owner === ownerIp) countForIp++;
+        }
+        if (countForIp >= maxServersPerIp) return { ok: false, reason: "ip" };
+      }
+
+      if (!existing && servers.size >= maxServers) {
+        return { ok: false, reason: "global" };
+      }
+
+      servers.set(key, { value, owner: ownerIp, until: nowMs + seconds * 1000 });
+      return { ok: true };
+    },
+
+    async remove(key) {
+      servers.delete(key);
+    },
+
+    async all() {
+      const nowMs = now();
+      const out = [];
+      for (const [k, m] of servers) {
+        if (m.until > nowMs) out.push(m.value);
+        else servers.delete(k);
+      }
+      return out;
+    },
+
+    async takeToken(bucket, ip, ratePerMin, burst) {
+      if (!ip) return { ok: true };
+      const nowMs = now();
+      const bKey = `${bucket}:${ip}`;
+      const cap = Math.max(1, Math.floor(burst)) * 1_000_000;
+      const rate = refillMicrosPerMs(ratePerMin);
+
+      if (!buckets.has(bKey) && buckets.size >= MAX_TRACKED_IPS) {
+        for (const [k, b] of buckets) {
+          if (nowMs - b.lastRefillMs >= STALE_BUCKET_MS) buckets.delete(k);
+        }
+        if (buckets.size >= MAX_TRACKED_IPS) {
+          let oldestKey = null;
+          let oldestMs = Infinity;
+          for (const [k, b] of buckets) {
+            if (b.lastRefillMs < oldestMs) {
+              oldestMs = b.lastRefillMs;
+              oldestKey = k;
+            }
+          }
+          if (oldestKey !== null) buckets.delete(oldestKey);
+        }
+      }
+
+      let b = buckets.get(bKey);
+      if (!b) {
+        b = { tokensMicros: cap, lastRefillMs: nowMs };
+        buckets.set(bKey, b);
+      }
+
+      const elapsed = nowMs - b.lastRefillMs;
+      if (elapsed > 0) {
+        const maxElapsed = Math.ceil(cap / rate);
+        const clamped = Math.min(elapsed, maxElapsed);
+        b.tokensMicros = Math.min(cap, b.tokensMicros + clamped * rate);
+        b.lastRefillMs = nowMs;
+      }
+
+      if (b.tokensMicros >= 1_000_000) {
+        b.tokensMicros -= 1_000_000;
+        return { ok: true };
+      }
+
+      const deficit = 1_000_000 - b.tokensMicros;
+      const waitMs = Math.ceil(deficit / rate);
+      return { ok: false, retryAfter: Math.max(1, Math.ceil(waitMs / 1000)) };
+    },
+  };
 }
+
+/** Upstash Redis REST store (atomic Lua scripts across serverless instances). */
+export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => Date.now() }) {
+  async function redis(commands) {
+    const r = await fetchImpl(`${url}/pipeline`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(commands),
+    });
+    if (!r.ok) throw new Error(`database: ${r.status}`);
+    const out = await r.json();
+    for (const o of out) if (o.error) throw new Error(`database: ${o.error}`);
+    return out.map((o) => o.result);
+  }
+
+  return {
+    kind: "upstash",
+    now,
+
+    async get(key) {
+      const [v] = await redis([["GET", entry(key)]]);
+      return v ? JSON.parse(v) : null;
+    },
+
+    async put(key, value, seconds, opts = {}) {
+      const ownerIp = opts.ownerIp || "";
+      const oldOwnerIp = opts.oldOwnerIp || "";
+      const maxServers = opts.maxServers ?? DEFAULT_MAX_SERVERS;
+      const maxServersPerIp = opts.maxServersPerIp ?? DEFAULT_MAX_SERVERS_PER_IP;
+
+      const keys = [entry(key), KEYS];
+      let ipIdx = 0;
+      if (ownerIp) {
+        keys.push(ipSet(ownerIp));
+        ipIdx = keys.length;
+      }
+      let oldIpIdx = 0;
+      if (oldOwnerIp && oldOwnerIp !== ownerIp) {
+        keys.push(ipSet(oldOwnerIp));
+        oldIpIdx = keys.length;
+      }
+
+      const [res] = await redis([[
+        "EVAL",
+        PUT_SERVER_LUA,
+        String(keys.length),
+        ...keys,
+        key,
+        JSON.stringify(value),
+        String(seconds),
+        String(maxServers),
+        String(maxServersPerIp),
+        ENTRY_PREFIX,
+        String(ipIdx),
+        String(oldIpIdx),
+      ]]);
+      if (Array.isArray(res) && Number(res[0]) === 1) return { ok: true };
+      return { ok: false, reason: res?.[1] || "global" };
+    },
+
+    async remove(key, ownerIp = "") {
+      const cmds = [["DEL", entry(key)], ["SREM", KEYS, key]];
+      if (ownerIp) cmds.push(["SREM", ipSet(ownerIp), key]);
+      await redis(cmds);
+    },
+
+    async all() {
+      const [keys] = await redis([["SMEMBERS", KEYS]]);
+      if (!keys || keys.length === 0) return [];
+      const [values] = await redis([["MGET", ...keys.map(entry)]]);
+      const gone = keys.filter((_, i) => !values[i]);
+      if (gone.length) await redis([["SREM", KEYS, ...gone]]);
+      return values.filter(Boolean).map((v) => JSON.parse(v));
+    },
+
+    async takeToken(bucket, ip, ratePerMin, burst) {
+      if (!ip) return { ok: true };
+      const nowMs = now();
+      const cap = Math.max(1, Math.floor(burst)) * 1_000_000;
+      const rate = refillMicrosPerMs(ratePerMin);
+      const ttl = Math.max(60, Math.ceil(cap / rate / 1000) + 10);
+      const [res] = await redis([[
+        "EVAL",
+        TOKEN_BUCKET_LUA,
+        "1",
+        rateKey(bucket, ip),
+        String(nowMs),
+        String(cap),
+        String(rate),
+        String(ttl),
+      ]]);
+      if (Array.isArray(res) && Number(res[0]) === 1) return { ok: true };
+      return { ok: false, retryAfter: Math.max(1, Number(res?.[1]) || 1) };
+    },
+  };
+}
+
+const defaultStore = URL_ && TOKEN ? createUpstashStore({ url: URL_, token: TOKEN }) : createMemoryStore();
+let active = defaultStore;
+
+export let kind = active.kind;
+
+/** Replace the active store (for tests). Pass null to restore the default store. */
+export function setStore(custom) {
+  active = custom || defaultStore;
+  kind = active.kind;
+}
+
+export const now = () => active.now();
+/** The stored entry for `key`, or null. */
+export const get = (key) => active.get(key);
+/** Keeps `value` for `key` for `seconds`, enforcing optional caps. */
+export const put = (key, value, seconds, opts) => active.put(key, value, seconds, opts);
+export const remove = (key, ownerIp) => active.remove(key, ownerIp);
+/** Every live entry. */
+export const all = () => active.all();
+/** Consume one per-IP rate-limit token. */
+export const takeToken = (bucket, ip, ratePerMin, burst) => active.takeToken(bucket, ip, ratePerMin, burst);
