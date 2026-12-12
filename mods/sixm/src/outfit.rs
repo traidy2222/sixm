@@ -45,6 +45,8 @@ const MOST: usize = queue::MAX_LOOKS_ITEMS;
 const WIRE_VARIANT_PAIRS: usize = 32;
 /// A puppet is looked over this often, and items not on yet are tried again.
 const AGAIN: Duration = Duration::from_secs(3);
+/// The normal colour key, put on when no key is wanted.
+const BASE_VARIANT: u32 = 0x44e2_1c90;
 
 unsafe extern "system" {
     fn VirtualQuery(at: *const u8, info: *mut [usize; 6], size: usize) -> usize;
@@ -235,6 +237,27 @@ fn enqueue_put_on(
         .enqueue(ped, model, item, keyed)
 }
 
+/// Whether a queued apply still belongs to the look `items`/`variants`: its
+/// item is still wanted, and a colour key it carries is the one now wanted
+/// (the base key when none is).
+fn still_wanted(item: u32, keyed: Option<(u32, u32)>, items: &[u32], variants: &[(u32, u32)]) -> bool {
+    items.iter().take(MOST).any(|&i| i == item)
+        && keyed.is_none_or(|(_, v)| v == wanted_variant(item, variants).unwrap_or(BASE_VARIANT))
+}
+
+/// On a look change, drops what is still queued for `ped` from the old look,
+/// so it cannot go on after the new look stopped tracking it. The ped's pacing
+/// is left as it is.
+fn reconcile_queue(q: &mut queue::MetaPedItemQueue, ped: Guid, items: &[u32], variants: &[(u32, u32)]) -> usize {
+    q.reconcile_ped(ped, |item, keyed| still_wanted(item, keyed, items, variants))
+}
+
+/// Whether `item` may still appear on `ped` from an earlier request.
+fn in_flight(ped: Guid, item: u32) -> bool {
+    let state = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    state.queue.in_flight(ped, item, state.tick)
+}
+
 fn take_rejected(ped: Guid) -> usize {
     QUEUE
         .lock()
@@ -334,6 +357,9 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
         *dressed = Dressed { ped: Some(ped), ready: Some(now + Duration::from_secs(1)), ..Default::default() };
     }
     let same = dressed.items == items && dressed.variants == variants;
+    if !same {
+        reconcile_queue(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue, ped, items, variants);
+    }
     if !check_due(now, dressed.ready, same, dressed.checked) { return; }
     dressed.checked = Some(now);
     let Some(base) = base() else { return };
@@ -388,7 +414,6 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                 // No portable colour key does not imply context zero. Resolve
                 // the normal base key in this replica's model context; do not
                 // advertise this fallback as an exact match to the owner.
-                const BASE_VARIANT: u32 = 0x44e2_1c90;
                 let keyed = wanted.and_then(|v| variant_context(ped,item,v).map(|ctx|(ctx,v)));
                 let context_default = (keyed.is_none() && crate::world::model_of(m,ped)==Some(model))
                     .then(|| variant_context(ped,item,BASE_VARIANT)).flatten().map(|ctx|(ctx,BASE_VARIANT));
@@ -432,7 +457,9 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                     m.call(n::_REMOVE_CLOTHING_ITEM_FROM_PED, &Args::new().guid(ped).hash(old));
                     true // confirm on the next pass
                 }
-                Some(false) => false,
+                // Not on yet, but a request may still land: keep it tracked so
+                // a later pass takes it off.
+                Some(false) => in_flight(ped, old),
                 None => true,
             }
         });
@@ -785,6 +812,60 @@ mod tests {
         assert!(check_due(ready, Some(ready), false, None));
         assert!(!check_due(ready, Some(ready), true, Some(ready)));
         assert!(check_due(ready + AGAIN, Some(ready), true, Some(ready)));
+    }
+
+    /// A live puppet of `model` that takes every item, recording what went on.
+    struct Wears(u64, Vec<(Guid, u32, Option<(u32,u32)>)>);
+    impl queue::MetaPedOps for Wears {
+        fn is_local_player(&mut self, _: Guid) -> bool { false }
+        fn is_active_puppet(&mut self, _: Guid, model: u64) -> bool { model == self.0 }
+        fn is_ped_live(&mut self, _: Guid) -> bool { true }
+        fn ped_model(&mut self, _: Guid) -> Option<u64> { Some(self.0) }
+        fn put_on(&mut self, ped: Guid, item: u32, keyed: Option<(u32,u32)>) -> bool { self.1.push((ped, item, keyed)); true }
+    }
+    #[test]
+    fn queued_outfit_replaced_by_an_empty_one_never_goes_on_and_keeps_its_pacing() {
+        let model = 0x2_0000_0042u64;
+        let (ped, other) = (Guid { low: 1, high: 7 }, Guid { low: 1, high: 8 });
+        let mut q = queue::MetaPedItemQueue::default();
+        let mut ops = Wears(model, Vec::new());
+        for item in 1..=5 { assert_eq!(q.enqueue(ped, model, item, None), queue::EnqueueResult::Queued); }
+        assert_eq!(q.enqueue(other, model, 9, None), queue::EnqueueResult::Queued);
+        // Tick 1: item 1 goes on and the ped's cooldown runs to tick 5.
+        assert_eq!(q.step(1, &mut ops).map(|s| (s.ped, s.item)), Some((ped, 1)));
+        // The look is replaced by an empty one: the four still queued are dropped.
+        assert_eq!(reconcile_queue(&mut q, ped, &[], &[]), 4);
+        assert_eq!(q.pending_for_ped(ped), 0);
+        assert_eq!(q.pending_for_ped(other), 1);
+        // The committed item can still land, so it stays tracked until it is taken off.
+        assert!(q.in_flight(ped, 1, 2));
+        assert!(!q.in_flight(ped, 2, 2));
+        assert!(!q.in_flight(ped, 1, 1 + queue::LANDING_TICKS));
+        // Pacing is not reset: the next item waits out the cooldown from tick 1.
+        assert_eq!(q.enqueue(ped, model, 20, None), queue::EnqueueResult::Queued);
+        assert_eq!(q.step(2, &mut ops).map(|s| (s.ped, s.item)), Some((other, 9)));
+        assert_eq!(q.step(3, &mut ops), None);
+        assert_eq!(q.step(4, &mut ops), None);
+        assert_eq!(q.step(5, &mut ops).map(|s| (s.ped, s.item)), Some((ped, 20)));
+        assert_eq!(ops.1, vec![(ped, 1, None), (other, 9, None), (ped, 20, None)]);
+    }
+    #[test]
+    fn look_change_drops_queued_colour_keys_the_new_look_does_not_want() {
+        let model = 0x2_0000_0042u64;
+        let ped = Guid { low: 1, high: 9 };
+        let mut q = queue::MetaPedItemQueue::default();
+        for (item, keyed) in [(7, Some((3, 0x70))), (8, Some((3, BASE_VARIANT))), (9, None), (10, Some((3, 0xa0)))] {
+            assert_eq!(q.enqueue(ped, model, item, keyed), queue::EnqueueResult::Queued);
+        }
+        // 7 now wants another colour, 8 and 9 no key, 10 is gone.
+        let (items, variants) = ([7, 8, 9], [(7, 0x71)]);
+        assert_eq!(reconcile_queue(&mut q, ped, &items, &variants), 2);
+        assert_eq!(q.pending_for_ped(ped), 2);
+        assert!(!q.in_flight(ped, 7, 0) && !q.in_flight(ped, 10, 0));
+        assert_eq!(q.enqueue(ped, model, 7, Some((3, 0x71))), queue::EnqueueResult::Queued);
+        // The same look again drops nothing.
+        assert_eq!(reconcile_queue(&mut q, ped, &items, &variants), 0);
+        assert_eq!(q.pending_for_ped(ped), 3);
     }
 
     #[test]

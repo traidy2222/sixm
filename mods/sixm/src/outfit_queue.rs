@@ -24,6 +24,10 @@ pub(crate) const MAX_PENDING_GLOBAL: usize = 128;
 /// Minimum tick gap between consecutive `PUT_ON` commits on the same ped.
 pub(crate) const APPLY_COOLDOWN_TICKS: u64 = 4;
 
+/// How long a committed `PUT_ON` may take to show on the ped (the item streams
+/// in after the call). Until then it still counts as in flight.
+pub(crate) const LANDING_TICKS: u64 = 90;
+
 /// Result of calling [`MetaPedItemQueue::enqueue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnqueueResult {
@@ -81,6 +85,8 @@ pub(crate) struct MetaPedItemQueue {
     entries: VecDeque<QueuedItem>,
     ped_cooldown_until: HashMap<Guid, u64>,
     rejected_by_ped: HashMap<Guid, usize>,
+    /// Committed `(ped, item, tick)` that may not show on the ped yet.
+    landing: VecDeque<(Guid, u32, u64)>,
     max_per_ped: usize,
     max_global: usize,
     cooldown_ticks: u64,
@@ -103,6 +109,7 @@ impl MetaPedItemQueue {
             entries: VecDeque::new(),
             ped_cooldown_until: HashMap::new(),
             rejected_by_ped: HashMap::new(),
+            landing: VecDeque::new(),
             max_per_ped: max_per_ped.clamp(1, 23),
             max_global: max_global.clamp(1, 255),
             cooldown_ticks,
@@ -198,6 +205,31 @@ impl MetaPedItemQueue {
         self.entries.retain(|e| e.ped != ped);
         self.ped_cooldown_until.remove(&ped);
         self.rejected_by_ped.remove(&ped);
+        self.landing.retain(|&(p, _, _)| p != ped);
+    }
+
+    /// Drops the items queued for `ped` that its new look no longer wants
+    /// (`wanted(item, keyed)` is false), and returns how many were dropped.
+    /// The ped's cooldown is kept, so a look change never resets the pacing.
+    pub(crate) fn reconcile_ped(
+        &mut self,
+        ped: Guid,
+        mut wanted: impl FnMut(u32, Option<(u32, u32)>) -> bool,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| e.ped != ped || wanted(e.item, e.keyed));
+        before - self.entries.len()
+    }
+
+    /// Whether `item` may still appear on `ped` without another request: it is
+    /// queued, or it was committed less than [`LANDING_TICKS`] before `tick`.
+    pub(crate) fn in_flight(&self, ped: Guid, item: u32, tick: u64) -> bool {
+        self.entries.iter().any(|e| e.ped == ped && e.item == item)
+            || self
+                .landing
+                .iter()
+                .any(|&(p, i, at)| p == ped && i == item && tick < at.saturating_add(LANDING_TICKS))
     }
 
     /// Clears all queued state (disconnect / session reset).
@@ -205,6 +237,7 @@ impl MetaPedItemQueue {
         self.entries.clear();
         self.ped_cooldown_until.clear();
         self.rejected_by_ped.clear();
+        self.landing.clear();
     }
 
     /// Advances the queue by at most one non-blocking apply step on `tick`.
@@ -212,6 +245,13 @@ impl MetaPedItemQueue {
         // Prune expired cooldown entries that no longer have queued work.
         self.ped_cooldown_until
             .retain(|&ped, &mut until| tick < until || self.entries.iter().any(|e| e.ped == ped));
+        while self
+            .landing
+            .front()
+            .is_some_and(|&(_, _, at)| tick >= at.saturating_add(LANDING_TICKS))
+        {
+            self.landing.pop_front();
+        }
 
         let ready_idx = self.entries.iter().position(|e| {
             let until = self.ped_cooldown_until.get(&e.ped).copied().unwrap_or(0);
@@ -254,6 +294,8 @@ impl MetaPedItemQueue {
         if ops.put_on(item.ped, item.item, item.keyed) {
             self.ped_cooldown_until
                 .insert(item.ped, tick.saturating_add(self.cooldown_ticks));
+            // At most one commit per tick, so this stays under LANDING_TICKS long.
+            self.landing.push_back((item.ped, item.item, tick));
             Some(ApplyStep {
                 ped: item.ped,
                 item: item.item,

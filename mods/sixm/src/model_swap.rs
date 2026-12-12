@@ -51,6 +51,18 @@ pub(crate) enum ModelPoll {
     Loading,
     /// Model hash is not valid in this game build.
     InvalidModel,
+    /// The validity check did not run: no answer, asked again on a later tick.
+    Unavailable,
+}
+
+/// What `IS_MODEL_VALID` says about a model, through the bad-model cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelValidity {
+    Valid,
+    /// The game said no: cached, and not asked again.
+    Invalid,
+    /// The call did not run. Nothing is cached or changed: try again later.
+    Unavailable,
 }
 
 /// Decision returned by [`ModelSwapTracker::evaluate`].
@@ -69,6 +81,9 @@ pub(crate) enum ModelSwapAction {
     TimedOut { target_model: u64 },
     /// Target model hash failed `IS_MODEL_VALID`; permanently cached and will not be polled again.
     InvalidModel { target_model: u64 },
+    /// The validity check did not run: nothing is cached and the copy stays as it
+    /// is; the model is polled again on the next tick.
+    Unavailable { target_model: u64 },
 }
 
 /// Pure decision for advancing an already-submitted [`PendingSwap`].
@@ -171,36 +186,46 @@ impl BadModelCache {
 static BAD_MODELS: LazyLock<Mutex<BadModelCache>> =
     LazyLock::new(|| Mutex::new(BadModelCache::default()));
 
-/// Cached `IS_MODEL_VALID`: known bad hashes return `false` without another native call.
-pub(crate) fn model_valid_cached(m: &Mod, model: u64) -> bool {
-    if model == 0 {
-        return false;
-    }
-    if BAD_MODELS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(model)
+/// Cached `IS_MODEL_VALID`: known bad hashes are invalid without another native call.
+pub(crate) fn model_validity_cached(m: &Mod, model: u64) -> ModelValidity {
+    cached_validity(&BAD_MODELS, model, |hash| world::model_validity(m, hash))
+}
+
+/// `check` is `IS_MODEL_VALID`, `None` when the call did not run. Only a real
+/// "no" is cached: a call that did not run says nothing about the model, and
+/// caching it would hide the model until the game restarts.
+fn cached_validity(
+    cache: &Mutex<BadModelCache>,
+    model: u64,
+    check: impl FnOnce(u64) -> Option<bool>,
+) -> ModelValidity {
+    if model == 0
+        || cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(model)
     {
-        return false;
+        return ModelValidity::Invalid;
     }
-    // A failed call (`None`) says nothing about the model: answer "not now"
-    // without caching it, or one bad tick would hide the model until restart.
-    match world::model_validity(m, model) {
-        Some(true) => return true,
-        None => return false,
-        Some(false) => {}
+    match check(model) {
+        Some(true) => ModelValidity::Valid,
+        None => ModelValidity::Unavailable,
+        Some(false) => {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(model);
+            ModelValidity::Invalid
+        }
     }
-    BAD_MODELS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(model);
-    false
 }
 
 /// Polls or requests `model`, caching invalid hashes so they are not re-queried.
 pub(crate) fn poll_model(m: &Mod, model: u64) -> ModelPoll {
-    if !model_valid_cached(m, model) {
-        return ModelPoll::InvalidModel;
+    match model_validity_cached(m, model) {
+        ModelValidity::Valid => {}
+        ModelValidity::Invalid => return ModelPoll::InvalidModel,
+        ModelValidity::Unavailable => return ModelPoll::Unavailable,
     }
     if world::load_model(m, model) {
         ModelPoll::Ready
@@ -341,6 +366,17 @@ impl ModelSwapTracker {
                     target_model: desired_model,
                 }
             }
+            Some(ModelPoll::Unavailable) => {
+                // No answer is not "invalid": nothing is cached. A stream window
+                // opened by this tick's poll request is dropped too, since no
+                // REQUEST_MODEL went out; it starts on the first real poll.
+                if requested_at == now {
+                    self.pending = None;
+                }
+                ModelSwapAction::Unavailable {
+                    target_model: desired_model,
+                }
+            }
             Some(ModelPoll::Loading) => {
                 if now.saturating_duration_since(requested_at) >= MODEL_SWAP_TIMEOUT {
                     self.pending = None;
@@ -454,12 +490,49 @@ fn swap_overlaps_at(sw: &PendingSwap, model: u64, at: Vector3) -> bool {
         && ped_spawn_sites_overlap(sw.at, at)
 }
 
+/// What a remote player's tick runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteModel {
+    /// Steer and dress on this model.
+    Use(u64),
+    /// The advertised model is invalid: the live copy stays on `had`.
+    KeepInvalid { had: u64 },
+    /// Nothing to use yet: no copy and no valid model, or the validity check did
+    /// not run. Wait without changing anything and ask again next tick.
+    Wait,
+}
+
+/// Decides [`RemoteModel`] from the advertised model, the model of the copy
+/// being made or shown (`known`), the live copy's model (`had`) and the cached
+/// validity check.
+pub(crate) fn remote_model(
+    advertised: u64,
+    known: Option<u64>,
+    had: Option<u64>,
+    validity: impl FnOnce(u64) -> ModelValidity,
+) -> RemoteModel {
+    let mut checked = ModelValidity::Valid;
+    let avatar = ped_identity::avatar(advertised, known, |model| {
+        checked = validity(model);
+        checked == ModelValidity::Valid
+    });
+    match (avatar, checked, had) {
+        (Some(model), _, _) => RemoteModel::Use(model),
+        (None, ModelValidity::Invalid, Some(had)) if advertised != 0 => {
+            RemoteModel::KeepInvalid { had }
+        }
+        _ => RemoteModel::Wait,
+    }
+}
+
 /// Resolves the model to use for a remote player tick.
 ///
 /// Returns `Some((resolved_model, invalid_advertised))`. When a live puppet's
 /// player advertises an invalid hash, the existing copy stays steered on its
 /// current model (`resolved_model = had`, `invalid_advertised = true`) and the
 /// invalid hash is cached so `IS_MODEL_VALID` is not re-queried every tick.
+/// When the check did not run, it returns `None`: nothing is recorded and the
+/// look is left alone until a later check answers.
 pub(super) fn resolve_remote_model(
     m: &Mod,
     p: &mut Puppet,
@@ -470,22 +543,23 @@ pub(super) fn resolve_remote_model(
         Slot::Have { model, .. } | Slot::Asked { model, .. } => Some(model),
         _ => None,
     };
-    match ped_identity::avatar(advertised, known, |m0| model_valid_cached(m, m0)) {
-        Some(valid) => Some((valid, false)),
-        None => {
-            if let Slot::Have { model: had, .. } = p.ped
-                && advertised != 0
-            {
-                if p.model_swap.mark_invalid(advertised) {
-                    m.log(&format!(
-                        "puppet: #{id} model change skipped target={advertised:016x} (invalid model hash)"
-                    ));
-                }
-                Some((had, true))
-            } else {
-                None
+    let had = match p.ped {
+        Slot::Have { model, .. } => Some(model),
+        _ => None,
+    };
+    match remote_model(advertised, known, had, |model| {
+        model_validity_cached(m, model)
+    }) {
+        RemoteModel::Use(model) => Some((model, false)),
+        RemoteModel::KeepInvalid { had } => {
+            if p.model_swap.mark_invalid(advertised) {
+                m.log(&format!(
+                    "puppet: #{id} model change skipped target={advertised:016x} (invalid model hash)"
+                ));
             }
+            Some((had, true))
         }
+        RemoteModel::Wait => None,
     }
 }
 
@@ -867,6 +941,7 @@ pub(super) fn step_model_swap(
         }
         ModelSwapAction::Streaming
         | ModelSwapAction::KeepCurrent
+        | ModelSwapAction::Unavailable { .. }
         | ModelSwapAction::NeedPoll(_) => {}
     }
 }
@@ -879,7 +954,9 @@ mod tests {
     fn deferred_plain_retry_waits_a_bounded_time_then_falls_back() {
         // Spawn spacing held the retry back right after the proof expired: keep waiting.
         assert!(retry_plain_may_wait(PLAYER_SPAWN_PROOF));
-        assert!(retry_plain_may_wait(PLAYER_SPAWN_PROOF + RETRY_PLAIN_WAIT - Duration::from_millis(1)));
+        assert!(retry_plain_may_wait(
+            PLAYER_SPAWN_PROOF + RETRY_PLAIN_WAIT - Duration::from_millis(1)
+        ));
         // Past the extra wait, the swap falls back to a normal respawn.
         assert!(!retry_plain_may_wait(PLAYER_SPAWN_PROOF + RETRY_PLAIN_WAIT));
     }
@@ -1042,6 +1119,145 @@ mod tests {
         assert_eq!(
             tracker.evaluate(model_b, bad, None, t0 + Duration::from_secs(3)),
             ModelSwapAction::KeepCurrent
+        );
+    }
+
+    #[test]
+    fn unavailable_model_check_caches_nothing_and_a_later_check_recovers() {
+        let cache = Mutex::new(BadModelCache::default());
+        let model = 0x5151_0001u64;
+        let bad = 0xbad0_0002u64;
+
+        // The call did not run: no answer, nothing cached.
+        assert_eq!(
+            cached_validity(&cache, model, |_| None),
+            ModelValidity::Unavailable
+        );
+        assert!(!cache.lock().unwrap().contains(model));
+        // A later check that runs recovers the model.
+        assert_eq!(
+            cached_validity(&cache, model, |_| Some(true)),
+            ModelValidity::Valid
+        );
+
+        // A real "no" is cached and never asked again.
+        assert_eq!(
+            cached_validity(&cache, bad, |_| Some(false)),
+            ModelValidity::Invalid
+        );
+        assert_eq!(
+            cached_validity(&cache, bad, |_| panic!("cached hash asked again")),
+            ModelValidity::Invalid
+        );
+        assert_eq!(cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unavailable_poll_changes_nothing_and_the_swap_goes_ahead_once_checked() {
+        let mut tracker = ModelSwapTracker::new();
+        let t0 = Instant::now();
+        let model_a = 0x1111u64;
+        let model_b = 0x2222u64;
+
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, None, t0),
+            ModelSwapAction::NeedPoll(model_b)
+        );
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, Some(ModelPoll::Unavailable), t0),
+            ModelSwapAction::Unavailable {
+                target_model: model_b
+            }
+        );
+        assert!(!tracker.is_bad_hash(model_b));
+
+        // Unavailable for longer than a stream timeout: still not cached, and
+        // the stream window only starts with the first real poll.
+        let t1 = t0 + MODEL_SWAP_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, None, t1),
+            ModelSwapAction::NeedPoll(model_b)
+        );
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, Some(ModelPoll::Unavailable), t1),
+            ModelSwapAction::Unavailable {
+                target_model: model_b
+            }
+        );
+        assert!(!tracker.is_bad_hash(model_b));
+
+        let t2 = t1 + Duration::from_millis(100);
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, None, t2),
+            ModelSwapAction::NeedPoll(model_b)
+        );
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, Some(ModelPoll::Loading), t2),
+            ModelSwapAction::Streaming
+        );
+        // One failed check mid-stream keeps the window that is already open.
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, None, t3),
+            ModelSwapAction::NeedPoll(model_b)
+        );
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, Some(ModelPoll::Unavailable), t3),
+            ModelSwapAction::Unavailable {
+                target_model: model_b
+            }
+        );
+        let t4 = t2 + MODEL_SWAP_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, Some(ModelPoll::Loading), t4),
+            ModelSwapAction::Streaming
+        );
+        assert_eq!(
+            tracker.evaluate(model_a, model_b, Some(ModelPoll::Ready), t4),
+            ModelSwapAction::SwapNow {
+                from_model: model_a,
+                to_model: model_b
+            }
+        );
+    }
+
+    #[test]
+    fn remote_model_waits_on_an_unavailable_check_and_recovers_when_it_answers() {
+        let had = 0xaaaa_0001u64;
+        let advertised = 0xbbbb_0002u64;
+
+        // Live copy, check did not run: wait, neither invalid nor the old model.
+        assert_eq!(
+            remote_model(advertised, Some(had), Some(had), |_| {
+                ModelValidity::Unavailable
+            }),
+            RemoteModel::Wait
+        );
+        // No copy yet: wait too.
+        assert_eq!(
+            remote_model(advertised, None, None, |_| ModelValidity::Unavailable),
+            RemoteModel::Wait
+        );
+        // A later check answers: the advertised model is used.
+        assert_eq!(
+            remote_model(advertised, Some(had), Some(had), |_| ModelValidity::Valid),
+            RemoteModel::Use(advertised)
+        );
+        // Only a real "invalid" keeps the live copy on its model.
+        assert_eq!(
+            remote_model(advertised, Some(had), Some(had), |_| {
+                ModelValidity::Invalid
+            }),
+            RemoteModel::KeepInvalid { had }
+        );
+        assert_eq!(
+            remote_model(advertised, Some(had), None, |_| ModelValidity::Invalid),
+            RemoteModel::Wait
+        );
+        // Nothing advertised: the known model, without a check.
+        assert_eq!(
+            remote_model(0, Some(had), Some(had), |_| panic!("no check for 0")),
+            RemoteModel::Use(had)
         );
     }
 
