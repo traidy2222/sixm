@@ -253,8 +253,8 @@ mod tests {
         assert_eq!(direct("[::1]:7777", ""), Ok(("[::1]:7777".into(), None)));
         let fingerprint = "AB".repeat(32);
         assert_eq!(
-            direct("10.0.0.2:7777", &format!(" {fingerprint} ")),
-            Ok(("10.0.0.2:7777".into(), Some("ab".repeat(32))))
+            direct("192.0.2.7:7777", &format!(" {fingerprint} ")),
+            Ok(("192.0.2.7:7777".into(), Some("ab".repeat(32))))
         );
         assert!(direct("play.example.org", "").is_err());
         assert!(direct(":7777", "").is_err());

@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn ordinary_names_are_left_alone() {
         for name in [
-            "Andy",
+            "Sam",
             "Scunthorpe",
             "Peacock",
             "Hancock",
