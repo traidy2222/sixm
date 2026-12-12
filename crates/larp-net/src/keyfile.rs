@@ -39,14 +39,15 @@ pub(crate) fn write_open(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 
 /// Held while a key is looked for and made, so that of programs starting at
 /// once one makes it and the others read that one. Let go when dropped, or
-/// when the program ends. A disk that has no locks at all is used without.
+/// when the program ends. Without a lock no key is made: two programs could
+/// then each go on with one of their own.
 pub(crate) fn hold(path: &Path) -> Result<File, Error> {
     let lock = beside(path, ".lock");
     let file = File::options().create(true).truncate(false).write(true).open(&lock).map_err(|e| failed(&lock, &e))?;
-    match file.lock() {
-        Err(e) if e.kind() != ErrorKind::Unsupported => Err(failed(&lock, &e)),
-        _ => Ok(file),
-    }
+    file.lock().map_err(|e| {
+        Error::Io(format!("{}: no new key is made, as files here can't be locked (keep it on another disk, or copy a key there): {e}", lock.display()))
+    })?;
+    Ok(file)
 }
 
 /// Written whole beside `path` first, then moved there: no one reads half a
@@ -72,6 +73,14 @@ fn publish(path: &Path, bytes: &[u8], private: bool) -> Result<(), Error> {
         let _ = std::fs::remove_file(&part);
         failed(path, &e)
     })
+}
+
+/// Moves what is at `path`, if anything, to `<path>.old`.
+pub(crate) fn set_aside(path: &Path) -> Result<(), Error> {
+    match std::fs::rename(path, beside(path, ".old")) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(failed(path, &e)),
+        _ => Ok(()),
+    }
 }
 
 /// The path with `end` added to its name.

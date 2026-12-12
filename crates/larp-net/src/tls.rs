@@ -79,11 +79,10 @@ fn certificate(keep: Option<&std::path::Path>) -> Result<(Vec<u8>, Vec<u8>), Err
         return Ok(pair);
     }
     let (cert, key) = new_certificate()?;
-    // Either is no use without the other, so what is left of a pair is replaced.
-    match std::fs::remove_file(&key_path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(keyfile::failed(&key_path, &e)),
-        _ => {}
-    }
+    // Either is no use without the other, so both are made again. What is left
+    // of the old pair is kept beside them, for an owner who finds the other half.
+    keyfile::set_aside(&key_path)?;
+    keyfile::set_aside(cert_path)?;
     keyfile::write_open(cert_path, &cert)?;
     keyfile::write(&key_path, &key)?;
     Ok((cert, key))
@@ -248,6 +247,30 @@ mod tests {
             std::fs::remove_dir(&part).unwrap();
         }
         server_config(Some(&cert), false).unwrap();
+    }
+
+    #[test]
+    fn the_half_that_is_left_is_kept_even_when_the_new_pair_fails() {
+        let cert = keyfile::tests::folder("half-kept").join("a.cert");
+        let key = keyfile::beside(&cert, ".key");
+        let old = |p: &std::path::Path| std::fs::read(keyfile::beside(p, ".old"));
+        let made = certificate(Some(&cert)).unwrap();
+        // The certificate is gone, and a new one can't be written.
+        std::fs::remove_file(&cert).unwrap();
+        let part = keyfile::beside(&cert, ".new");
+        std::fs::create_dir(&part).unwrap();
+        assert!(certificate(Some(&cert)).is_err());
+        assert!(!key.exists());
+        assert_eq!(old(&key).unwrap(), made.1);
+        // A later start that works leaves it there too.
+        std::fs::remove_dir(&part).unwrap();
+        let next = certificate(Some(&cert)).unwrap();
+        assert_ne!(next, made);
+        assert_eq!(old(&key).unwrap(), made.1);
+        // The key is gone: the certificate is kept.
+        std::fs::remove_file(&key).unwrap();
+        certificate(Some(&cert)).unwrap();
+        assert_eq!(old(&cert).unwrap(), next.0);
     }
 
     #[test]
