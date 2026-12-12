@@ -5,7 +5,7 @@
 //!   tasks), health set, deleted.
 //! - Phase 1 ([`net`], [`resources`], [`console`]): joining a sixm-server,
 //!   players, pings; the server's resources (its chat and the rest, client
-//!   scripts it sends); sixm's console (F8).
+//!   scripts it sends); sixm's console (F9).
 //! - Phase 2 ([`puppets`]): other players shown as puppets.
 //! - Phase 3 ([`combat`], [`objects`]): fights, deaths and respawns, the
 //!   server's time and weather, and shared cars owned by one player at a time.
@@ -91,6 +91,7 @@ mod markers;
 mod roam;
 mod resources;
 mod tp;
+mod ui;
 mod update;
 mod vehtrace;
 mod spawn_trace;
@@ -167,7 +168,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
     state().spawned.iter().any(|s| s.guid == g)
 }
 
-const HELP: &str = "sixm: menu (the server browser, F7) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | disconnect | name [n] | rules | players | settings | voice [on|off|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F8 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
+const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | disconnect | name [n] | rules | players | settings | voice [on|off|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
 update [now] (this build; load a newer one) | story [on|off] (switch between story mode and free roam; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | drop <id> | fights | spawnpoint [clear]";
@@ -223,6 +224,8 @@ fn main(m: Mod) {
     crashfix::apply(&m);
     direct_create::report(&m);
     story::start(&m);
+    ui::start(&m);
+    m.on_unload(ui::stop);
     let ticker = m.clone();
     m.on_tick(move || {
         let _working = crash_place::Working::now();
@@ -250,7 +253,7 @@ fn main(m: Mod) {
             timed(&ticker, "update", || update::tick(&ticker, net::joined()));
         }
         // The server's resources (they take the network's events net's
-        // tick queued, and the typed text), then the console (F8).
+        // tick queued, and the typed text), then the console (F9).
         timed(&ticker, "resources", || net::with_client_or_none(|c| resources::tick(&ticker, c, c.map(|c| c.view()))));
         timed(&ticker, "console", || console::tick(&ticker));
         net::with_client_or_none(|c| voice::tick(&ticker, c));
@@ -452,7 +455,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
                 let result = net::set_name(m, &requested)?;
                 if menu::unset_name(&requested) {
                     menu::open_character_setup(m);
-                    Ok("Name reset. Close F8 to choose a character name.".into())
+                    Ok("Name reset. Close F9 to choose a character name.".into())
                 } else {
                     Ok(result)
                 }

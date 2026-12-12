@@ -33,7 +33,7 @@
 //!
 //! What scripts can't do: run sixm's own commands (join, name, spawn...),
 //! touch files, the network or the game beyond this. While sixm's console
-//! (F8) is open, they get no keys.
+//! (F9) is open, they get no keys.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -666,7 +666,8 @@ impl Runtime {
     fn input(&mut self, m: &Mod) {
         let console_open = console::is_open();
         let menu_open = crate::menu::is_open();
-        let directory_ready = crate::directory::ready();
+        // Drawn with egui, the menu takes the typed text itself.
+        let directory_ready = crate::directory::ready() && !crate::menu::drawn_with_egui();
         let menu_text = crate::menu::wants_text() && !directory_ready;
         crate::nui::set_suspended(console_open || (menu_open && !directory_ready));
         let nui_capture = crate::nui::captures_game_input();

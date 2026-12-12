@@ -1,0 +1,402 @@
+//! The interface drawn with egui into the game's frames (`crates/sixm-egui`):
+//! the server browser and the name prompt, built here each tick from what
+//! `menu` knows, and the keys, mouse and typed text they are given.
+//!
+//! `no-egui.txt` in the mod's data folder keeps it off: the browser is then
+//! the one shown before (the page, or the panel of text).
+
+pub mod browser;
+pub mod list;
+pub mod store;
+
+use std::sync::Mutex;
+
+use larp_mod_api::{Mod, vk};
+use sixm_egui::egui;
+
+/// Virtual keys `larp_mod_api::vk` has no names for.
+const SHIFT: u32 = 0x10;
+const CONTROL: u32 = 0x11;
+const PAGE_UP: u32 = 0x21;
+const PAGE_DOWN: u32 = 0x22;
+const LEFT_BUTTON: u32 = 0x01;
+const RIGHT_BUTTON: u32 = 0x02;
+
+struct Ui {
+    context: egui::Context,
+    /// Typed since the last frame built (see [`typed`]).
+    typed: String,
+    /// The mouse buttons as last seen: left, right.
+    held: [bool; 2],
+    said_error: bool,
+    browser: browser::State,
+}
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+
+fn ui() -> std::sync::MutexGuard<'static, Option<Ui>> {
+    UI.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hooks the game's frames, unless `no-egui.txt` says not to.
+pub fn start(m: &Mod) {
+    let dir = m.data_dir();
+    if dir.join("no-egui.txt").exists() {
+        return m.log("ui: no-egui.txt: the browser is the one shown before");
+    }
+    match sixm_egui::install() {
+        Ok(()) => {
+            let context = egui::Context::default();
+            browser::style(&context);
+            *ui() = Some(Ui {
+                context,
+                typed: String::new(),
+                held: [false; 2],
+                said_error: false,
+                browser: browser::State::load(&dir),
+            });
+            m.log("ui: the game's frames are hooked for egui");
+        }
+        Err(e) => m.log(&format!("ui: {e}; the browser is the one shown before")),
+    }
+}
+
+/// Before the mod is unloaded: the frames are the game's alone again.
+pub fn stop() {
+    mouse::stop();
+    sixm_egui::uninstall();
+    *ui() = None;
+}
+
+/// Whether the interface can be drawn: the frames are hooked, one has been
+/// seen and nothing has failed.
+pub fn usable(m: &Mod) -> bool {
+    let mut held = ui();
+    let Some(u) = held.as_mut() else { return false };
+    let status = sixm_egui::status();
+    if let Some(error) = &status.error {
+        if !std::mem::replace(&mut u.said_error, true) {
+            m.log(&format!("ui: {error}; the browser is the one shown before"));
+        }
+        return false;
+    }
+    status.hooked && status.size.is_some()
+}
+
+/// Text typed while the interface has the keys (from `menu::typed`).
+pub fn typed(text: &str) {
+    if let Some(u) = ui().as_mut() {
+        u.typed.push_str(text);
+        // Never more than a paste's worth waiting.
+        if u.typed.len() > 4096 {
+            u.typed.clear();
+        }
+    }
+}
+
+/// Draws nothing from the next frame on.
+pub fn hide() {
+    sixm_egui::hide();
+}
+
+/// A server joined: it goes first in the browser's history.
+pub fn joined(m: &Mod, visit: store::Visit) {
+    if let Some(u) = ui().as_mut() {
+        u.browser.joined(&m.data_dir(), visit);
+    }
+}
+
+fn key(
+    m: &Mod,
+    events: &mut Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+    virtual_key: u32,
+    key: egui::Key,
+) {
+    if m.key_pressed(virtual_key) {
+        for pressed in [true, false] {
+            events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+        }
+    }
+}
+
+/// What the player did since the last frame, as egui takes it.
+fn input(m: &Mod, u: &mut Ui, size: (u32, u32), window: usize, points: f32) -> egui::RawInput {
+    let mut events = Vec::new();
+    let modifiers = egui::Modifiers {
+        ctrl: m.key_down(CONTROL),
+        shift: m.key_down(SHIFT),
+        command: m.key_down(CONTROL),
+        ..Default::default()
+    };
+    events.push(egui::Event::ModifiersChanged(modifiers));
+    for ch in std::mem::take(&mut u.typed).chars() {
+        let named = match ch {
+            '\r' | '\n' => Some(egui::Key::Enter),
+            '\u{8}' => Some(egui::Key::Backspace),
+            '\u{1b}' => Some(egui::Key::Escape),
+            '\t' => Some(egui::Key::Tab),
+            _ => None,
+        };
+        match named {
+            Some(key) => {
+                for pressed in [true, false] {
+                    events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    });
+                }
+            }
+            None if !ch.is_control() && !modifiers.ctrl => {
+                events.push(egui::Event::Text(ch.to_string()))
+            }
+            None => {}
+        }
+    }
+    for (virtual_key, named) in [
+        (vk::LEFT, egui::Key::ArrowLeft),
+        (vk::RIGHT, egui::Key::ArrowRight),
+        (vk::UP, egui::Key::ArrowUp),
+        (vk::DOWN, egui::Key::ArrowDown),
+        (vk::DELETE, egui::Key::Delete),
+        (vk::HOME, egui::Key::Home),
+        (vk::END, egui::Key::End),
+        (PAGE_UP, egui::Key::PageUp),
+        (PAGE_DOWN, egui::Key::PageDown),
+    ] {
+        key(m, &mut events, modifiers, virtual_key, named);
+    }
+    if modifiers.ctrl {
+        if m.key_pressed(b'V' as u32)
+            && let Some(text) = mouse::clipboard()
+        {
+            events.push(egui::Event::Paste(text));
+        }
+        key(m, &mut events, modifiers, b'A' as u32, egui::Key::A);
+    }
+    if let Some((x, y)) = mouse::position(window) {
+        let at = egui::pos2(x as f32 / points, y as f32 / points);
+        events.push(egui::Event::PointerMoved(at));
+        for (i, (virtual_key, button)) in [
+            (LEFT_BUTTON, egui::PointerButton::Primary),
+            (RIGHT_BUTTON, egui::PointerButton::Secondary),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let down = mouse::down(virtual_key);
+            if down != u.held[i] {
+                u.held[i] = down;
+                events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed: down,
+                    modifiers,
+                });
+            }
+        }
+        let wheel = mouse::take_wheel();
+        if wheel != 0.0 {
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, wheel),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers,
+            });
+        }
+    } else {
+        events.push(egui::Event::PointerGone);
+    }
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(size.0 as f32 / points, size.1 as f32 / points),
+        )),
+        time: Some(m.seconds()),
+        events,
+        focused: true,
+        ..Default::default()
+    }
+}
+
+/// Builds the browser for this frame from `view` and hands it to be drawn.
+/// What the player asked for comes back.
+pub fn browse(m: &Mod, view: &browser::View) -> Vec<browser::Action> {
+    let mut held = ui();
+    let Some(u) = held.as_mut() else {
+        return Vec::new();
+    };
+    let status = sixm_egui::status();
+    let Some(size) = status.size else {
+        return Vec::new();
+    };
+    // Text the size it is at 1080 lines, and no smaller than at 720.
+    let points = (size.1 as f32 / 1080.0).clamp(0.67, 4.0);
+    mouse::start(status.window);
+    let raw = input(m, u, size, status.window, points);
+    let context = u.context.clone();
+    context.set_pixels_per_point(points);
+    let mut actions = Vec::new();
+    let dir = m.data_dir();
+    let browser = &mut u.browser;
+    let output = context.run_ui(raw, |ui| {
+        browser.show(ui, view, &dir, &mut actions);
+        browser::cursor(ui);
+    });
+    let primitives = context.tessellate(output.shapes, output.pixels_per_point);
+    sixm_egui::submit(sixm_egui::Frame {
+        primitives,
+        textures: output.textures_delta,
+        pixels_per_point: output.pixels_per_point,
+    });
+    actions
+}
+
+/// The mouse and the clipboard, read from Windows.
+#[cfg(windows)]
+mod mouse {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, MSG,
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE, WM_MOUSEWHEEL,
+    };
+
+    /// Wheel turns since last taken, in 120ths of a notch.
+    static WHEEL: AtomicI32 = AtomicI32::new(0);
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: a WH_GETMESSAGE hook: `lparam` is the message read.
+        unsafe {
+            if code >= 0 && wparam == 1 {
+                let msg = &*(lparam as *const MSG);
+                if msg.message == WM_MOUSEWHEEL {
+                    WHEEL.fetch_add(i32::from((msg.wParam >> 16) as i16), Ordering::Relaxed);
+                }
+            }
+            CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+        }
+    }
+
+    /// Listens for the wheel among the messages of the game window's
+    /// thread, once. Where that fails the wheel is not heard, and the bars
+    /// are dragged.
+    pub fn start(window: usize) {
+        if window == 0 || HOOK.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        // SAFETY: a hook on a thread of this process, taken off in `stop`.
+        unsafe {
+            let mut process = 0;
+            let thread = GetWindowThreadProcessId(window as HWND, &mut process);
+            if thread == 0 || process != GetCurrentProcessId() {
+                return;
+            }
+            let hook =
+                SetWindowsHookExW(WH_GETMESSAGE, Some(message), std::ptr::null_mut(), thread);
+            // A hook not set is not asked for again.
+            HOOK.store(
+                if hook.is_null() { 1 } else { hook as usize },
+                Ordering::Release,
+            );
+        }
+    }
+
+    pub fn stop() {
+        let hook = HOOK.swap(0, Ordering::AcqRel);
+        if hook > 1 {
+            // SAFETY: the hook `start` set.
+            unsafe { UnhookWindowsHookEx(hook as _) };
+        }
+    }
+
+    /// Notches the wheel turned since last asked, up positive.
+    pub fn take_wheel() -> f32 {
+        WHEEL.swap(0, Ordering::Relaxed) as f32 / 120.0
+    }
+
+    /// Where the pointer is in the game's window, in pixels, while that
+    /// window is in front.
+    pub fn position(window: usize) -> Option<(i32, i32)> {
+        let window = window as HWND;
+        // SAFETY: plain queries on the game's window.
+        unsafe {
+            if window.is_null() || GetForegroundWindow() != window {
+                return None;
+            }
+            let mut at = POINT { x: 0, y: 0 };
+            (GetCursorPos(&mut at) != 0 && ScreenToClient(window, &mut at) != 0)
+                .then_some((at.x, at.y))
+        }
+    }
+
+    pub fn down(virtual_key: u32) -> bool {
+        // SAFETY: a plain query.
+        unsafe { GetAsyncKeyState(virtual_key as i32) < 0 }
+    }
+
+    /// The text on the clipboard, at most 512 characters of it.
+    pub fn clipboard() -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        // SAFETY: the clipboard opened, read and closed here; the text ends in a zero.
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            let mut text = None;
+            if !handle.is_null() {
+                let at = GlobalLock(handle) as *const u16;
+                if !at.is_null() {
+                    let len = (0..512).take_while(|&i| *at.add(i) != 0).count();
+                    text = Some(
+                        String::from_utf16_lossy(std::slice::from_raw_parts(at, len))
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect(),
+                    );
+                    GlobalUnlock(handle);
+                }
+            }
+            CloseClipboard();
+            text
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod mouse {
+    pub fn start(_: usize) {}
+    pub fn stop() {}
+    pub fn take_wheel() -> f32 {
+        0.0
+    }
+    pub fn position(_: usize) -> Option<(i32, i32)> {
+        None
+    }
+    pub fn down(_: u32) -> bool {
+        false
+    }
+    pub fn clipboard() -> Option<String> {
+        None
+    }
+}

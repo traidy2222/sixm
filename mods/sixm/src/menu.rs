@@ -1,6 +1,8 @@
 //! The first-launch welcome and server browser: a panel listing servers, with their
 //! names in large text. It opens by itself once the world is up and the game
-//! is in no server, and **F7** (pad: RB + d-pad up) opens or closes it.
+//! is in no server, and **F9** (pad: RB + d-pad up) opens or closes it.
+//! It is drawn with egui into the game's frames (`ui`) where those can be
+//! hooked, and otherwise as the page or the panel of text it was before.
 //! **Up/Down** choose, **Enter** (A) joins, **M** (Y) switches mode when asked, **R** (X) reads the list again,
 //! **Esc** (B) closes it. While it is open the game gets no keys.
 //! `no-browser.txt` in the mod's data folder keeps it from opening by itself.
@@ -98,6 +100,8 @@ struct State {
     prewarmed: bool,
     directory_opened: Option<Instant>,
     directory_retry: Option<Instant>,
+    /// The browser is drawn with egui this tick.
+    egui: bool,
     /// It has opened by itself, or must not (a server was joined first).
     offered: bool,
     /// The chosen server's key, so a new read keeps the choice.
@@ -129,11 +133,19 @@ pub fn is_open() -> bool {
     with(|s| s.open)
 }
 
+/// Whether the open menu is drawn with egui (`ui`), not as the page or panel.
+pub fn drawn_with_egui() -> bool {
+    with(|s| s.open && s.egui)
+}
+
 pub fn wants_text() -> bool {
-    with(|s| s.open && s.setup.is_some())
+    with(|s| s.open && (s.setup.is_some() || s.egui))
 }
 
 pub fn typed(text: &str) {
+    if with(|s| s.open && s.egui) {
+        return crate::ui::typed(text);
+    }
     with(|s| {
         if s.open
             && let Some(setup) = s.setup.as_mut()
@@ -329,6 +341,7 @@ fn set_open(m: &Mod, open: bool) {
         if !open {
             s.directory_ready = false;
             s.rebinds = false;
+            s.egui = false;
         }
         s.offered = true;
         s.confirm = None;
@@ -342,6 +355,7 @@ fn set_open(m: &Mod, open: bool) {
     });
     if !open {
         crate::directory::close();
+        crate::ui::hide();
         hide(m);
     }
 }
@@ -623,11 +637,11 @@ fn opening_directory(m: &Mod) {
 }
 
 pub fn tick(m: &Mod) {
-    // Start the hidden helper while the game is loading, not on F7. It has
+    // Start the hidden helper while the game is loading, not on F8. It has
     // no focus or visible pane until a directory snapshot is ready to show.
     if m.seconds() >= 0.8 && !with(|s| std::mem::replace(&mut s.prewarm_checked, true)) {
         let dir = m.data_dir();
-        if !dir.join("no-nui-browser.txt").exists() && !dir.join("no-nui-preload.txt").exists() {
+        if !crate::ui::usable(m) && !dir.join("no-nui-browser.txt").exists() && !dir.join("no-nui-preload.txt").exists() {
             match crate::directory::prewarm() {
                 Ok(()) => m.log("menu: starting hidden NUI preload"),
                 Err(error) => m.log(&format!("menu: could not preload NUI: {error}")),
@@ -647,7 +661,9 @@ pub fn tick(m: &Mod) {
         }
     }
     let chord = keys::pad_pressed(m,keys::Action::Menu);
-    if keys::pressed(m,keys::Action::Menu) && !console::is_open() && (!with(|s|s.rebinds)||!crate::directory::ready()) {
+    // The name asked for at first stays until one is saved.
+    let naming = is_open() && with(|s| s.egui && s.setup.as_ref().is_some_and(|p| p.server.is_none())) && unset_name(&net::name(m));
+    if keys::pressed(m,keys::Action::Menu) && !console::is_open() && !naming && (!with(|s|s.rebinds)||!crate::directory::ready()) {
         set_open_for_name(m, !is_open());
     }
     if !is_open() {
@@ -681,6 +697,9 @@ pub fn tick(m: &Mod) {
                 ),
                 5000,
             );
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let l = &join.server.listing;
+            crate::ui::joined(m, crate::ui::store::Visit { key: join.server.key.clone(), name: l.name.clone(), join: join.server.join.clone(), fingerprint: l.fingerprint.clone(), at });
             return set_open(m, false);
         }
         let _ = name;
@@ -688,10 +707,14 @@ pub fn tick(m: &Mod) {
         join_failed(m, &join.server, NO_ANSWER);
     }
     if console::is_open() {
+        crate::ui::hide();
+        with(|s| s.egui = false);
         return hide(m);
     }
 
     if with(|s|s.rebinds) {
+        crate::ui::hide();
+        with(|s| s.egui = false);
         browser_calls(m,&[]);
         if !is_open(){return;}
         let mut payload=keys::model(m);
@@ -701,7 +724,7 @@ pub fn tick(m: &Mod) {
             crate::directory::Visible::Waiting => opening_directory(m),
             crate::directory::Visible::Released => set_open(m,false),
             crate::directory::Visible::Failed(_) => {
-                m.notify("SixM settings needs the browser. Use voice or bind in F8 as a fallback.",5000);
+                m.notify("SixM settings needs the browser. Use voice or bind in F9 as a fallback.",5000);
                 set_open(m,false);
             }
         }
@@ -719,6 +742,14 @@ pub fn tick(m: &Mod) {
     if !is_open() {
         return;
     }
+    if crate::ui::usable(m) {
+        if !with(|s| std::mem::replace(&mut s.egui, true)) {
+            crate::directory::hide();
+            hide(m);
+        }
+        return egui_tick(m, &servers, reading, error);
+    }
+    with(|s| s.egui = false);
     if !with(|s| s.classic) && !m.data_dir().join("no-nui-browser.txt").exists() {
         if with(|s| {
             s.directory_retry
@@ -836,8 +867,105 @@ fn choose(m: &Mod, server: &Listed) {
     }
 }
 
+/// What a [`Tone`] looks like where egui draws the note.
+fn rgb(tone: Tone) -> [u8; 3] {
+    match tone {
+        Tone::Text | Tone::Heading => [230, 230, 235],
+        Tone::Dim => [150, 150, 160],
+        Tone::Value => [140, 190, 255],
+        Tone::Good => [120, 210, 140],
+        Tone::Warn => [240, 190, 90],
+        Tone::Accent => [255, 160, 60],
+        Tone::Rgb(r, g, b) => [r, g, b],
+    }
+}
+
+/// The browser as egui draws it: what is known goes in, what the player
+/// asked for comes out and is done as the page's calls are.
+fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
+    use crate::ui::browser::{Action, Naming, Pad, View};
+    let name = net::name(m);
+    // No browsing under the default name: it is asked for first.
+    if unset_name(&name) && with(|s| s.setup.is_none() && s.joining.is_none()) {
+        set_setup(m, None, None);
+    }
+    let (note, confirm, joining, setup) = with(|s| {
+        (
+            s.note.clone(),
+            s.confirm.clone(),
+            s.joining.as_ref().map(|j| mode(&j.server.listing.name).1.to_owned()),
+            s.setup.as_ref().map(|p| (p.server.as_ref().map(|v| mode(&v.listing.name).1.to_owned()), p.note)),
+        )
+    });
+    let saved = if valid_name(&name) { name.clone() } else { String::new() };
+    let rules = basic_rules();
+    let (menu_key, console_key) = (keys::name(m, keys::Action::Menu), keys::name(m, keys::Action::Console));
+    let chord = keys::pad_pressed(m, keys::Action::Menu);
+    let pad = Pad {
+        step: i32::from(keys::pad_pressed(m, keys::Action::Down)) - i32::from(keys::pad_pressed(m, keys::Action::Up) && !chord),
+        accept: keys::pad_pressed(m, keys::Action::Accept),
+        back: keys::pad_pressed(m, keys::Action::Back),
+        refresh: keys::pad_pressed(m, keys::Action::Secondary),
+        switch: keys::pad_pressed(m, keys::Action::Tertiary),
+    };
+    let view = View {
+        servers,
+        reading,
+        error: error.as_deref(),
+        note: note.as_ref().map(|(text, tone)| (text.as_str(), rgb(*tone))),
+        confirm: confirm.as_deref(),
+        joining: joining.as_deref(),
+        naming: setup.as_ref().map(|(server, note)| Naming { server: server.as_deref(), note: *note, saved: &saved, required: unset_name(&name), hint: NAME_HINT, rules: &rules, valid: valid_name }),
+        name: &name,
+        version: larp_net::proto::VERSION,
+        now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        menu_key: &menu_key,
+        console_key: &console_key,
+        pad,
+    };
+    let listed = |key: &str| servers.iter().find(|s| s.key == key);
+    for action in crate::ui::browse(m, &view) {
+        match action {
+            Action::Close => {
+                if !unset_name(&net::name(m)) {
+                    return set_open(m, false);
+                }
+            }
+            Action::Refresh => {
+                browse::refresh(m);
+                with(|s| s.read = Some(Instant::now()));
+            }
+            Action::Join(key) => {
+                if let Some(server) = listed(&key) {
+                    with(|s| s.chosen = Some(key.clone()));
+                    choose(m, server);
+                }
+            }
+            Action::Switch(key) => {
+                if let Some(server) = listed(&key).filter(|s| with(|st| st.confirm.as_ref() == Some(&s.key))) {
+                    return switch(m, server);
+                }
+            }
+            Action::Direct { name, address, fingerprint } => {
+                if with(|s| s.joining.is_none()) {
+                    let listing = larp_net::list::Listing { name, fingerprint: fingerprint.unwrap_or_default(), version: larp_net::proto::VERSION, ..Default::default() };
+                    begin_join(m, &Listed { listing, key: String::new(), join: address, seen: 0 });
+                }
+            }
+            Action::Name(name) => submit_name(m, &name),
+            Action::Back => with(|s| s.setup = None),
+            Action::Rename => set_setup(m, None, None),
+            Action::Settings => return open_rebinds(m, false),
+        }
+    }
+}
+
 fn begin_join(m: &Mod, server: &Listed) {
-    match net::connect_pinned(m, &server.join, Some(&server.listing.fingerprint)) {
+    // A listed server is always checked against its fingerprint; an address
+    // typed in (no key) only when one was given with it.
+    let fingerprint = &server.listing.fingerprint;
+    let pin = (!server.key.is_empty() || !fingerprint.is_empty()).then_some(fingerprint.as_str());
+    match net::connect_pinned(m, &server.join, pin) {
         Ok(_) => with(|s| {
             s.joining = Some(Join {
                 server: server.clone(),

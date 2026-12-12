@@ -1,9 +1,9 @@
-//! sixm's console (F8), as FiveM has one beside its chat: sixm's own
+//! sixm's console (F9), as FiveM has one beside its chat: sixm's own
 //! commands in the game, before and after joining a server: `servers`,
 //! `join 1`, `name ...`, `players`, `resources`, `help`. It shows sixm's
 //! messages and the server's resources' (their prints and errors).
 //!
-//! **F8** opens and closes it, **Enter** runs the line, **Esc** closes,
+//! **F9** opens and closes it, **Enter** runs the line, **Esc** closes,
 //! **Up/Down** go through what was run, **Page Up/Down** scroll. While it is
 //! open the game and the resources get no keys. The chat is not here: it
 //! is a resource the server sends (`resources`).
@@ -108,7 +108,7 @@ pub fn typed(_m: &Mod, text: &str) {
     }
 }
 
-/// Once a tick: F8 and the keys, a line to run, drawing.
+/// Once a tick: F9 and the keys, a line to run, drawing.
 pub fn focus(m: &Mod) {
     let mut c = console();
     // Fixed recovery even when the regular console shortcut was rebound.
@@ -117,7 +117,7 @@ pub fn focus(m: &Mod) {
         c.native_only = true;
         c.scroll = 0;
     } else if crate::menu::choosing_keys() {
-        // F8 pressed there is F8 being bound.
+        // F9 pressed there is F9 being bound.
     } else if keys::pressed(m, keys::Action::Console) {
         c.native_only = false;
         c.open = !c.open;

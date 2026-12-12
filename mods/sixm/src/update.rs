@@ -2,7 +2,7 @@
 //! release for a newer `sixm.dll` signed with the release key. It is put over
 //! the one in the mods' folder (which is loaded from a copy), and larp loads
 //! it as it does any changed mod. Every automatic install waits while connected.
-//! F8: `update check` checks without applying during play; `update now` explicitly
+//! F9: `update check` checks without applying during play; `update now` explicitly
 //! requests a check and applies the verified result. `LARP_SIXM_UPDATE_EVERY` overrides
 //! the normal 45?75 second interval; errors and rate limits lengthen it.
 //! `no-update.txt` in the mod's data folder turns it off.
@@ -161,7 +161,7 @@ pub fn tick(m: &Mod, playing: bool) {
                 (
                     s.waiting.as_ref().map_or_else(
                         || format!("no newer build advertised (running {BUILD})"),
-                        |(b, _)| format!("build {b} ready; F8: update now to load it"),
+                        |(b, _)| format!("build {b} ready; F9: update now to load it"),
                     ),
                     new || manual,
                 )
@@ -261,7 +261,7 @@ fn install_waiting(m: &Mod) {
             s.waiting=Some((build,dll));
             s.install_failed=true;
             drop(s);
-            say(m, format!("build {build} still staged; could not replace files: {e}. F8: update now to retry"));
+            say(m, format!("build {build} still staged; could not replace files: {e}. F9: update now to retry"));
         }
     }
 }

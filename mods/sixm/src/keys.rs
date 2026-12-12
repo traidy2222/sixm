@@ -41,10 +41,10 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
         Menu,
         "menu",
         "Server browser",
-        vk::F7,
+        vk::F8,
         pad::RIGHT_SHOULDER | pad::UP,
     ),
-    (Console, "console", "SixM console", vk::F8, 0),
+    (Console, "console", "SixM console", vk::F9, 0),
     (
         Ride,
         "ride",
@@ -336,7 +336,7 @@ fn save(m: &Mod, p: Profile) -> Result<(), String> {
         .enumerate()
         .map(|(i, (_, id, _, _, _))| json!({"id":id,"key":p[i].key,"pad":p[i].pad}))
         .collect::<Vec<_>>();
-    let bytes = serde_json::to_vec_pretty(&json!({"rows":rows})).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&json!({"layout":LAYOUT,"rows":rows})).map_err(|e| e.to_string())?;
     let mut kept = BOUND.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(dir)
         .and_then(|()| fs::write(&temp, bytes))
@@ -482,6 +482,25 @@ pub fn model(m: &Mod) -> Value {
 /// The saved file: one from before the talk key could be changed (build 169)
 /// has no row for it. Everything else in it stays as the player set it; the talk
 /// key is N as it was, or unbound if they gave N to something else.
+/// The layout the saved bindings were made for: 2 since the browser took F8
+/// and the console F9.
+const LAYOUT: u64 = 2;
+
+/// Bindings saved before [`LAYOUT`] 2 that still hold what were then the
+/// defaults (browser F7, console F8) move to the new ones. Keys the player
+/// chose stay.
+fn moved(saved_layout: u64, mut p: Profile) -> Profile {
+    if saved_layout < LAYOUT && p[Menu as usize].key == vk::F7 && p[Console as usize].key == vk::F8 {
+        let mut trial = p;
+        trial[Menu as usize].key = vk::F8;
+        trial[Console as usize].key = vk::F9;
+        if validate(&trial).is_ok() {
+            p = trial;
+        }
+    }
+    p
+}
+
 fn parse_saved(mut body: Value) -> Result<Profile, String> {
     if let Some(rows) = body["rows"].as_array_mut()
         && rows.len() == N - 1
@@ -491,7 +510,8 @@ fn parse_saved(mut body: Value) -> Result<Profile, String> {
         let taken = rows.iter().any(|r| r["key"] == default && r["id"].as_str().and_then(index).is_some_and(|a| !modal(a)));
         rows.push(json!({"id":"talk","key":if taken { 0 } else { default },"pad":0}));
     }
-    parse_rows(&body)
+    let layout = body["layout"].as_u64().unwrap_or(1);
+    parse_rows(&body).map(|p| moved(layout, p))
 }
 fn parse_rows(body: &Value) -> Result<Profile, String> {
     let rows = body["rows"]
@@ -604,6 +624,49 @@ mod tests {
         assert!(validate(&p).is_ok());
         p[Roster as usize].pad = p[Chat as usize].pad;
         assert!(validate(&p).is_err());
+    }
+    fn saved(p: &Profile, layout: Option<u64>) -> Value {
+        let rows = ACTIONS.iter().enumerate().map(|(i, (_, id, _, _, _))| json!({"id":id,"key":p[i].key,"pad":p[i].pad})).collect::<Vec<_>>();
+        match layout {
+            Some(layout) => json!({"layout":layout,"rows":rows}),
+            None => json!({"rows":rows}),
+        }
+    }
+    #[test]
+    fn the_browser_is_f8_and_the_console_f9() {
+        let p = defaults();
+        assert_eq!(p[Menu as usize].key, vk::F8);
+        assert_eq!(p[Console as usize].key, vk::F9);
+    }
+    #[test]
+    fn bindings_saved_with_the_old_defaults_move_once() {
+        // Saved before the move, still the old defaults: moved.
+        let mut old = defaults();
+        old[Menu as usize].key = vk::F7;
+        old[Console as usize].key = vk::F8;
+        old[Chat as usize].key = b'U' as u32;
+        let p = parse_saved(saved(&old, None)).unwrap();
+        assert_eq!((p[Menu as usize].key, p[Console as usize].key), (vk::F8, vk::F9));
+        assert_eq!(p[Chat as usize].key, b'U' as u32, "the player's other keys stay");
+        // A key the player chose stays.
+        let mut chosen = old;
+        chosen[Menu as usize].key = vk::HOME;
+        let p = parse_saved(saved(&chosen, None)).unwrap();
+        assert_eq!((p[Menu as usize].key, p[Console as usize].key), (vk::HOME, vk::F8));
+        // Chosen after the move, F7 and F8 are the player's own.
+        let p = parse_saved(saved(&old, Some(LAYOUT))).unwrap();
+        assert_eq!((p[Menu as usize].key, p[Console as usize].key), (vk::F7, vk::F8));
+        // F9 taken by something that clashes: nothing moves.
+        let mut taken = old;
+        taken[Ride as usize].key = vk::F9;
+        if validate(&taken).is_ok() {
+            let p = parse_saved(saved(&taken, None)).unwrap();
+            let mut trial = taken;
+            trial[Menu as usize].key = vk::F8;
+            trial[Console as usize].key = vk::F9;
+            let expect = if validate(&trial).is_ok() { (vk::F8, vk::F9) } else { (vk::F7, vk::F8) };
+            assert_eq!((p[Menu as usize].key, p[Console as usize].key), expect);
+        }
     }
     #[cfg(windows)]
     #[test]
