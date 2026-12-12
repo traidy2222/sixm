@@ -84,7 +84,10 @@ fn certificate(keep: Option<&std::path::Path>) -> Result<(Vec<u8>, Vec<u8>), Err
     keyfile::set_aside(&key_path)?;
     keyfile::set_aside(cert_path)?;
     keyfile::write_open(cert_path, &cert)?;
-    keyfile::write(&key_path, &key)?;
+    keyfile::write(&key_path, &key).inspect_err(|_| {
+        // Of no use without its key, and the next start would set it aside too.
+        let _ = std::fs::remove_file(cert_path);
+    })?;
     Ok((cert, key))
 }
 
@@ -288,6 +291,9 @@ mod tests {
                 assert!(certificate(Some(&cert)).is_err());
                 assert!(!key.exists());
                 assert_eq!(&std::fs::read(keyfile::beside(kept, ".old")).unwrap(), bytes);
+                // Nothing of the failed start stays behind.
+                assert!(!cert.exists());
+                assert!(!keyfile::beside(&cert, ".old2").exists());
             }
             std::fs::remove_dir(&part).unwrap();
             server_config(Some(&cert), false).unwrap();

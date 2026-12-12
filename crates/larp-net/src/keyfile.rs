@@ -107,12 +107,12 @@ pub(crate) fn failed(path: &Path, e: &std::io::Error) -> Error {
 #[cfg(unix)]
 fn make_private(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(mode) = std::fs::metadata(path).map(|m| m.permissions().mode())
-        && mode & 0o077 != 0
-    {
-        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o700)) {
-            eprintln!("warning: others on this machine may read the key in {}, and that could not be changed: {e}", path.display());
-        }
+    let done = std::fs::metadata(path).map(|m| m.permissions().mode()).and_then(|mode| match mode & 0o077 {
+        0 => Ok(()),
+        _ => std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o700)),
+    });
+    if let Err(e) = done {
+        eprintln!("warning: others on this machine may be able to read the key in {}, and that could not be changed: {e}", path.display());
     }
 }
 
