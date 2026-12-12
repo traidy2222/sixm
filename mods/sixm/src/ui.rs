@@ -63,6 +63,7 @@ pub fn start(m: &Mod) {
     }
     match sixm_egui::install() {
         Ok(()) => {
+            clear_host_note_soon(m);
             let context = egui::Context::default();
             browser::style(&context);
             *ui() = Some(Ui {
@@ -88,6 +89,9 @@ pub fn start(m: &Mod) {
 
 /// Before the mod is unloaded: the frames are the game's alone again.
 pub fn stop() {
+    if let Some(clearing) = CLEARING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = clearing.join();
+    }
     mouse::stop();
     sixm_egui::uninstall();
     *ui() = None;
@@ -145,11 +149,40 @@ pub fn hide_panel(surface: larp_mod_api::Surface) {
     }
 }
 
+/// The thread that clears sixm_host's note, joined on unload.
+static CLEARING: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// Set in the game's environment once the host's note was cleared, so a
+/// reload (whose host shows no note) leaves the left panel alone.
+const HOST_NOTE_CLEARED: &str = "SIXM_HOST_NOTE_CLEARED";
+
+/// sixm_host (p11.185 and before) puts a text note that sixm is loaded on
+/// the runner's left panel just after it loads sixm, and leaves it there
+/// through the whole loading screen, long before sixm's first tick. egui
+/// shows its own note once the game runs (F8 does nothing before then), so
+/// the host's goes at once: a few tries over the first two seconds, from a
+/// thread of its own, as sixm loads before the host shows it.
+fn clear_host_note_soon(m: &Mod) {
+    if std::env::var_os(HOST_NOTE_CLEARED).is_some() {
+        return;
+    }
+    // SAFETY: at load, on the thread loading the mods; no thread of sixm's
+    // reads the environment now.
+    unsafe { std::env::set_var(HOST_NOTE_CLEARED, "1") };
+    let m = m.clone();
+    let clearing = std::thread::spawn(move || {
+        for wait in [50, 100, 250, 500, 1000] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            clear_host_banner(&m);
+        }
+    });
+    *CLEARING.lock().unwrap_or_else(|e| e.into_inner()) = Some(clearing);
+}
+
 /// Takes away sixm_host's own text note that sixm is loaded. The host
 /// puts it straight on the runner's left panel, not as a mod's panel, so a
 /// mod's `hide_panel` alone leaves it: a blank panel of ours takes the
-/// place, then goes. Until egui draws its own note (every tick until
-/// then, as the host may put its note up after sixm's first tick).
+/// place, then goes.
 fn clear_host_banner(m: &Mod) {
     let mut blank = larp_mod_api::Panel::new(4);
     blank.row(
@@ -183,12 +216,19 @@ const NOTICE: std::time::Duration = std::time::Duration::from_secs(15);
 /// After everything else in the tick: the resources' panels drawn when no
 /// screen was, or nothing drawn when there is nothing to draw.
 pub fn end_tick(m: &Mod) {
-    // Once egui draws: the note that sixm is loaded, in its look, in place
-    // of the runner's text one (sixm_host's), which this takes away.
-    // Where egui failed, the host's note stays: it is the only one shown.
-    let greeting = ui().as_ref().is_some_and(|u| !u.greeted) && sixm_egui::status().error.is_none();
-    if greeting {
-        clear_host_banner(m);
+    // Once egui draws: the note that sixm is loaded, in its look (the
+    // host's text one was taken away at load). Where egui failed, the
+    // runner's text says it instead.
+    let greeting = ui().as_ref().is_some_and(|u| !u.greeted);
+    if greeting && sixm_egui::status().error.is_some() {
+        if let Some(u) = ui().as_mut() {
+            u.greeted = true;
+        }
+        let key = crate::keys::name(m, crate::keys::Action::Menu);
+        m.notify(
+            &format!("sixm is loaded - press {key} (on a laptop it may be Fn+{key})"),
+            15_000,
+        );
     }
     let greet = greeting && usable(m);
     if greet {
