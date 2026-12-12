@@ -1,6 +1,6 @@
 //! The first-launch welcome and server browser: a panel listing servers, with their
 //! names in large text. It opens by itself once the world is up and the game
-//! is in no server, and **F9** (pad: RB + d-pad up) opens or closes it.
+//! is in no server, and **F8** (pad: RB + d-pad up) opens or closes it.
 //! It is drawn with egui into the game's frames (`ui`) where those can be
 //! hooked, and otherwise as the page or the panel of text it was before.
 //! **Up/Down** choose, **Enter** (A) joins, **M** (Y) switches mode when asked, **R** (X) reads the list again,
