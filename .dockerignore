@@ -3,7 +3,9 @@ target-*
 dist
 .git
 **/node_modules
-*.key
-*.pem
-*.cert
-.env*
+# A running server's own files (settings, admins, key, certificate) stay out of every image.
+apps/sixm-server/docker/data
+**/*.key
+**/*.pem
+**/*.cert
+**/.env*
