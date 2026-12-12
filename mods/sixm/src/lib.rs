@@ -36,6 +36,7 @@ mod damage;
 mod paint_factory;
 mod vehicle_paint;
 mod directory;
+mod carinput;
 mod drive;
 mod console;
 mod console_ui;

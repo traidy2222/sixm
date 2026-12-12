@@ -1094,7 +1094,7 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool) {
 /// later, a few at a time. Deleted at once among a burst of others the game's
 /// worker threads read a freed car and faulted (2026-12-09, in a city drive).
 pub(crate) fn retire_car(m: &Mod, car: Guid) {
-    crate::drive::forget_brake(car);
+    crate::drive::release(car, false);
     if retired(car) || !world::exists(m, car) { return; }
     let hidden = if car_is_clear(m, car) {
         hide_car(m, car);
@@ -1323,6 +1323,7 @@ fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Dur
     let k = k as f32;
     let lerp = |x: f32, y: f32| x + (y - x) * k;
     let mut s = if k < 0.5 { *a } else { *b };
+    s.driver_inputs = crate::drive::blend(a.driver_inputs, b.driver_inputs, k);
     s.pos = [lerp(a.pos[0], b.pos[0]), lerp(a.pos[1], b.pos[1]), lerp(a.pos[2], b.pos[2])];
     let turn = ((b.heading - a.heading + 540.0) % 360.0) - 180.0;
     s.heading = (a.heading + turn * k.min(1.0) + 360.0) % 360.0;
@@ -3267,7 +3268,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     let occupied = occupied_by_us(m);
     let local_rider = occupied == Some(Some(veh));
     if local_rider && game::player_ped(m).is_some_and(|me| world::seat_occupant(m, veh, -1) == Some(Some(me))) {
-        crate::drive::forget_brake(veh);
+        crate::drive::release(veh, false);
         p.ambient_burst = None;
         p.doing = "holding for local driver authority";
         return;
@@ -3275,6 +3276,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     let protect = local_rider || occupied.is_none();
     crate::damage::follow(m, veh, s);
     if crate::damage::wrecked(s) {
+        crate::drive::release(veh, true);
         if p.engine != Some(false) { world::set_engine(m, veh, false); p.engine = Some(false); }
         p.ambient_burst = None;
         p.doing = "replica wreck (no blast)";
@@ -3533,6 +3535,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
         if p.yields == 0 { m.log(&format!("puppet: vehicle {why}")); }
         p.yields += 1;
         p.ambient_burst = None;
+        crate::drive::release(veh, true);
         world::set_velocity(m, veh, Vector3::new(0.0, 0.0, 0.0));
         p.doing = why;
         return;
@@ -3556,25 +3559,9 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
             return;
         }
     }
-    // The front wheels as the path turns: pushed along, nothing else moves
-    // them, and they stayed at whatever angle they had.
+    // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
-    let angle = match crate::drive::unpack(s) {
-        Some((steer, handbrake)) => {
-            crate::drive::apply_brake(m, veh, Some(handbrake));
-            crate::drive::angle(steer, s.speed)
-        }
-        None => { crate::drive::apply_brake(m, veh, None); guessed },
-    };
-    // A small heading error is left to the wheels: a car that is moving is
-    // turned by its steering, and only a larger one by writing its rotation
-    // (below). Written every tick at the 20 Hz we are sent, a rotation reset
-    // the car's hold on the road; the game itself starts correcting at 2.9
-    // degrees for that reason, and FiveM raised that to 4.6 for the same.
-    let moving_fast = s.speed > 3.0;
-    let off = world::heading(m, veh).map_or(0.0, |h| ((s.heading - h + 540.0) % 360.0) - 180.0);
-    let angle = if moving_fast && off.abs() <= HEADING_DEAD_BAND { (angle + off.to_radians() * 0.5).clamp(-0.6, 0.6) } else { angle };
-    world::steer(m, veh, angle);
+    crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND);
     // A parked car that is where it should be is left alone.
     let parked = s.speed < 0.3 && grounded && (target.x - at.x).hypot(target.y - at.y) < 0.35;
     let mut cabin_report = None;
