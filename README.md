@@ -132,6 +132,9 @@ GPL-3.0-or-later (`LICENSE`). The natives list in
 The Docker files in `apps/sixm-server/docker/` are ported from GotTwoApples
 (https://github.com/TideOPL/GotTwoApples) by TideOPL (GPL-3.0-or-later); the
 Dockerfile names its source in its header.
+Parts of the server, server list, vehicle and player code are ported from
+GotTwoApples (https://github.com/TideOPL/GotTwoApples) by TideOPL and
+contributors (GPL-3.0-or-later); each such file names its source in its header.
 
 ## Launcher development
 
