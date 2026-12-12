@@ -674,6 +674,10 @@ pub const RADIO: u8 = 7;
 pub const RADIO_LEN: usize = 27;
 /// Maximum accepted car radio datagram length (allows trailing extensions).
 pub const MAX_RADIO: usize = 64;
+/// Tag of the trailing extension the server puts on a relayed shared vehicle
+/// radio datagram: tag, length 4, the owner it came from. Extensions follow
+/// the fixed part as tag, length, bytes; decoders skip tags they do not know.
+pub const RADIO_EXT_OWNER: u8 = 1;
 /// Upper bound (ms) on a valid track playback timestamp (1 hour).
 pub const MAX_RADIO_TRACK_TIME_MS: u32 = 3_600_000;
 /// [`VehicleRadio::flags`] bit: car radio is powered on.
@@ -725,6 +729,30 @@ pub fn encode_radio(target: EntityRef, seq: u32, radio: VehicleRadio) -> Vec<u8>
     b.extend_from_slice(&radio.track_sound_hash.to_le_bytes());
     b.extend_from_slice(&radio.track_time_ms.to_le_bytes());
     b
+}
+
+/// [`encode_radio`] with the owner the server took it from, as a trailing
+/// [`RADIO_EXT_OWNER`] extension.
+pub fn encode_radio_owned(target: EntityRef, seq: u32, radio: VehicleRadio, owner: u32) -> Vec<u8> {
+    let mut b = encode_radio(target, seq, radio);
+    b.push(RADIO_EXT_OWNER);
+    b.push(4);
+    b.extend_from_slice(&owner.to_le_bytes());
+    b
+}
+
+/// The owner stamp of a car radio datagram, if it has a well-formed one.
+pub fn radio_owner(b: &[u8]) -> Option<u32> {
+    decode_radio(b)?;
+    let mut ext = &b[RADIO_LEN..];
+    while let [tag, len, rest @ ..] = ext {
+        let body = rest.get(..usize::from(*len))?;
+        if *tag == RADIO_EXT_OWNER {
+            return Some(u32::from_le_bytes(body.try_into().ok()?));
+        }
+        ext = &rest[body.len()..];
+    }
+    None
 }
 
 /// `(target, seq, radio)` of a car radio datagram. Ignores trailing bytes up to
@@ -1022,6 +1050,28 @@ mod tests {
         let mut bad_kind = encode_radio(EntityRef::Player(1), 1, radio);
         bad_kind[1] = 2;
         assert!(decode_radio(&bad_kind).is_none());
+    }
+
+    #[test]
+    fn radio_owner_stamp_is_a_trailing_extension() {
+        let radio = VehicleRadio { flags: RADIO_ENABLED, station_hash: 0x1122_3344, ..Default::default() };
+        let target = EntityRef::Object(99);
+        let plain = encode_radio(target, 5, radio);
+        assert_eq!(radio_owner(&plain), None);
+        let owned = encode_radio_owned(target, 5, radio, 42);
+        // A decoder without the extension reads the same radio.
+        assert_eq!(decode_radio(&owned), Some((target, 5, radio)));
+        assert_eq!(radio_owner(&owned), Some(42));
+        // Unknown extensions before it are skipped.
+        let mut skipped = plain.clone();
+        skipped.extend_from_slice(&[9, 2, 0xAA, 0xBB, RADIO_EXT_OWNER, 4]);
+        skipped.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(radio_owner(&skipped), Some(7));
+        // A cut or wrongly sized stamp is no stamp.
+        assert_eq!(radio_owner(&owned[..owned.len() - 1]), None);
+        let mut short = plain.clone();
+        short.extend_from_slice(&[RADIO_EXT_OWNER, 2, 1, 2]);
+        assert_eq!(radio_owner(&short), None);
     }
 
     #[test]

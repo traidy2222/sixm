@@ -70,8 +70,14 @@ pub const RADIO_PEER_RETUNE_REFILL_MS: f64 = 1000.0;
 pub const RADIO_PEER_FORCE_BURST: f64 = 2.0;
 /// Refill interval (ms) per forced track token for one peer (1 per 3 s steady state).
 pub const RADIO_PEER_FORCE_REFILL_MS: f64 = 3000.0;
-/// Ignore stale radio packets older than this for track force/seek authority.
-const RADIO_TRACK_STALE: Duration = Duration::from_secs(10);
+/// Most car radio datagrams sent at once (the server takes 24 a second).
+pub const RADIO_SEND_BURST: f64 = 8.0;
+/// Refill interval (ms) per send token: 12 a second, so no second holds more
+/// than `8 + 12 = 20` sends, under the server's 24.
+pub const RADIO_SEND_REFILL_MS: f64 = 1000.0 / 12.0;
+/// Received radio state older than this (twice the OFF heartbeat) is no longer
+/// applied: not the station or power, not the track.
+pub const RADIO_STALE: Duration = Duration::from_secs(10);
 /// Minimum interval between game-thread radio sync ticks.
 const TICK_EVERY: Duration = Duration::from_millis(50);
 
@@ -118,20 +124,24 @@ pub fn clamp_track_time_s(target_s: f64, known_dur_s: Option<f64>) -> Option<f64
     Some(if clamped == 0.0 { 0.0 } else { clamped })
 }
 
-/// Validates resolved pointers and offset before clearing the station queue
-/// and enqueuing a forced track. `station_sound_ptr` must come strictly from
-/// `station_find_sound` on the target station (no global lookup fallback).
+/// Validates resolved pointers, offset and the station's clock before clearing
+/// the station queue and enqueuing a forced track: `(sound, list, offset_s,
+/// clock_s)`. `station_sound_ptr` must come strictly from `station_find_sound`
+/// on the target station (no global lookup fallback). Without a readable clock
+/// the queue is kept and only the station is synced.
 pub fn validate_track_enqueue(
     station_sound_ptr: usize,
     list_ptr: usize,
     target_s: f64,
+    start_clock_s: Option<f64>,
     min_addr: usize,
-) -> Option<(usize, usize, f64)> {
+) -> Option<(usize, usize, f64, f64)> {
     if station_sound_ptr < min_addr || list_ptr < min_addr {
         return None;
     }
+    let clock_s = start_clock_s.filter(|c| c.is_finite() && *c >= 0.0)?;
     let safe_target_s = clamp_track_time_s(target_s, None)?;
-    Some((station_sound_ptr, list_ptr, safe_target_s))
+    Some((station_sound_ptr, list_ptr, safe_target_s, clock_s))
 }
 
 /// Per-peer token bucket limiting how often one peer can force emitter
@@ -162,6 +172,11 @@ impl PeerRetuneLimiter {
 
     pub const fn for_track_force() -> Self {
         Self::new(RADIO_PEER_FORCE_BURST, RADIO_PEER_FORCE_REFILL_MS)
+    }
+
+    /// Our own send budget, kept under the server's per-second radio limit.
+    pub const fn for_radio_send() -> Self {
+        Self::new(RADIO_SEND_BURST, RADIO_SEND_REFILL_MS)
     }
 
     /// Consumes one token if available at `now_ms`. Rejects non-finite
@@ -221,8 +236,9 @@ pub struct RemoteRadioTarget {
 
 /// Filters remote radio states down to vehicles the local player neither
 /// drives nor owns/controls, taking state only from each car's driver (never a
-/// passenger) and deduplicating deterministically by vehicle handle so a stale
-/// passenger entry cannot shadow a live driver.
+/// passenger) and no older than [`RADIO_STALE`], and deduplicating
+/// deterministically by vehicle handle so a stale passenger entry cannot
+/// shadow a live driver.
 pub fn select_remote_radio_targets(
     me: u32,
     local_driver_veh: Option<Guid>,
@@ -232,7 +248,7 @@ pub fn select_remote_radio_targets(
     let mut eligible: Vec<RemoteRadioTarget> = sources
         .iter()
         .filter_map(|s| {
-            if s.peer == me || s.owned_by_local || !s.sender_is_driver {
+            if s.peer == me || s.owned_by_local || !s.sender_is_driver || s.recv_age > RADIO_STALE {
                 return None;
             }
             let guid = s.guid?;
@@ -306,7 +322,9 @@ pub struct RadioSendTracker {
 }
 
 impl RadioSendTracker {
-    pub fn step(&mut self, read: Option<VehicleRadio>, now_ms: f64) -> Option<VehicleRadio> {
+    /// The reading to send now, if one is due. Changes nothing: only
+    /// [`Self::sent`] does, once it has gone out.
+    pub fn due(&self, read: Option<VehicleRadio>, now_ms: f64) -> Option<VehicleRadio> {
         let r = read?;
         let due = match self.last_sent {
             None => true,
@@ -329,13 +347,53 @@ impl RadioSendTracker {
                 changed || time_jumped || elapsed_ms >= heartbeat
             }
         };
-        if due {
-            self.last_sent = Some((r, now_ms));
-            Some(r)
-        } else {
-            None
-        }
+        due.then_some(r)
     }
+
+    /// Records a reading as sent.
+    pub fn sent(&mut self, r: VehicleRadio, now_ms: f64) {
+        self.last_sent = Some((r, now_ms));
+    }
+}
+
+/// Picks the due radio updates to send this tick within `budget`: the car we
+/// sit in first, then the rest round-robin from just after the last one sent
+/// (`cursor`), so the same cars cannot miss every time. Only those picked are
+/// marked as sent; the rest stay due for the next tick.
+pub fn pick_radio_sends(
+    trackers: &mut HashMap<EntityRef, RadioSendTracker>,
+    reads: &[(EntityRef, Option<VehicleRadio>)],
+    occupied: Option<EntityRef>,
+    cursor: &mut Option<EntityRef>,
+    budget: &mut PeerRetuneLimiter,
+    now_ms: f64,
+) -> Vec<(EntityRef, VehicleRadio)> {
+    let mut due: Vec<(EntityRef, VehicleRadio)> = reads
+        .iter()
+        .filter_map(|&(t, read)| Some((t, trackers.entry(t).or_default().due(read, now_ms)?)))
+        .collect();
+    due.sort_by_key(|&(t, _)| (Some(t) != occupied, t));
+    let first = usize::from(due.first().is_some_and(|&(t, _)| Some(t) == occupied));
+    if let Some(last) = *cursor {
+        let rest = &mut due[first..];
+        let next = rest
+            .iter()
+            .position(|&(t, _)| t > last)
+            .unwrap_or(rest.len());
+        rest.rotate_left(next);
+    }
+    let mut out = Vec::new();
+    for (t, r) in due {
+        if !budget.allow(now_ms) {
+            break;
+        }
+        trackers.entry(t).or_default().sent(r, now_ms);
+        if Some(t) != occupied {
+            *cursor = Some(t);
+        }
+        out.push((t, r));
+    }
+    out
 }
 
 /// Emitter-level action to apply to a remote vehicle copy.
@@ -522,7 +580,9 @@ pub fn compute_target_s(track_time_ms: u32, sent_ms: u32, clock_ms: u32) -> f64 
 /// near-end guard.
 ///
 /// `local_track` is `Some((local_sound_hash, local_time_s, local_dur_s))` when
-/// a music track is playing locally, or `None` during DJ talk / ads / silence.
+/// a music track is playing locally, or `None` during DJ talk / ads / silence
+/// or when it cannot be read: then the queue is kept and only the station is
+/// synced.
 pub fn plan_track_sync(
     state: &mut RadioTrackState,
     remote: &VehicleRadio,
@@ -581,6 +641,9 @@ pub fn plan_track_sync(
         return RadioTrackAction::None;
     }
 
+    if local_track.is_none() {
+        return RadioTrackAction::None;
+    }
     let force_ready = state
         .last_track_force_ms
         .is_none_or(|t| now_ms - t >= RADIO_FORCE_COOLDOWN_MS);
@@ -606,6 +669,8 @@ struct RadioState {
     last_tick: Option<Instant>,
     seq: u32,
     send_trackers: HashMap<EntityRef, RadioSendTracker>,
+    send_budget: PeerRetuneLimiter,
+    send_cursor: Option<EntityRef>,
     apply_states: HashMap<EntityRef, RadioApply>,
     peer_retunes: HashMap<u32, PeerRetuneLimiter>,
     peer_track_forces: HashMap<u32, PeerRetuneLimiter>,
@@ -621,6 +686,8 @@ impl Default for RadioState {
             last_tick: None,
             seq: 0,
             send_trackers: HashMap::new(),
+            send_budget: PeerRetuneLimiter::for_radio_send(),
+            send_cursor: None,
             apply_states: HashMap::new(),
             peer_retunes: HashMap::new(),
             peer_track_forces: HashMap::new(),
@@ -1173,6 +1240,12 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         }
     }
 
+    // The car we sit in goes first when sends are short.
+    let occupied = owned_sources
+        .iter()
+        .find(|&&(_, g)| cur_veh == Some(g))
+        .map(|&(t, _)| t);
+
     // 2. Remote vehicle copies with a received radio state.
     let mut remote_candidates: Vec<RemoteRadioSource> = Vec::new();
     for (&oid, &(_seq, radio, recv_at)) in &view.object_radios {
@@ -1275,17 +1348,27 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         let _ = crate::pool::with_native_lock(|base| {
             // Send path: sample our owned/driven vehicles directly.
             if caps.read_ok {
+                let mut reads: Vec<(EntityRef, Option<VehicleRadio>)> = Vec::new();
                 for &(target, guid) in &owned_sources {
                     // SAFETY: native lock held on game thread; `caps()` verified entry bytes.
                     let Some(veh) = (unsafe { engine::resolve_vehicle(base, guid) }) else {
                         continue;
                     };
-                    let read = unsafe { engine::read_vehicle_radio(base, caps, veh) };
-                    let tracker = st.send_trackers.entry(target).or_default();
-                    if let Some(radio) = tracker.step(read, now_ms) {
-                        st.seq = crate::net::rising_seq(st.seq);
-                        outgoing.push((target, st.seq, radio));
-                    }
+                    reads.push((target, unsafe {
+                        engine::read_vehicle_radio(base, caps, veh)
+                    }));
+                }
+                let picked = pick_radio_sends(
+                    &mut st.send_trackers,
+                    &reads,
+                    occupied,
+                    &mut st.send_cursor,
+                    &mut st.send_budget,
+                    now_ms,
+                );
+                for (target, radio) in picked {
+                    st.seq = crate::net::rising_seq(st.seq);
+                    outgoing.push((target, st.seq, radio));
                 }
             } else if !owned_sources.is_empty() {
                 st.warn_once(
@@ -1419,7 +1502,7 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                 if input.desired.enabled()
                     && input.desired.has_track()
                     && is_concrete_station_hash(input.desired.station_hash)
-                    && input.recv_age <= RADIO_TRACK_STALE
+                    && input.recv_age <= RADIO_STALE
                 {
                     let dist_m = local_pos.map_or(f32::INFINITY, |lp| {
                         let dx = lp[0] - input.pos[0];
@@ -1540,20 +1623,6 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                             0
                         };
 
-                        let Some((sound_ptr, list_ptr, safe_target_s)) = validate_track_enqueue(
-                            sound_ptr,
-                            list_ptr,
-                            target_s,
-                            engine::USER_MIN_ADDR,
-                        ) else {
-                            continue;
-                        };
-
-                        let mut req = engine::RadioTrackReqBuf([0u8; 0x50]);
-                        let req_ctor: extern "system" fn(*mut u8) -> *mut u8 =
-                            unsafe { std::mem::transmute(base + engine::RVA_TRACK_REQ_CTOR) };
-                        req_ctor(req.0.as_mut_ptr());
-
                         let start_clock_s = if caps.track_clock_ok
                             && let Some(station_id) = engine::read_mem::<u16>(
                                 station_ptr + engine::RADIO_STATION_ID_OFF,
@@ -1562,16 +1631,37 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                                 std::mem::transmute(base + engine::RVA_STATION_CLOCK_LOOKUP)
                             };
                             let p = clk_lookup(station_id);
-                            if p >= engine::USER_MIN_ADDR {
-                                engine::read_mem::<f64>(p)
-                                    .filter(|v| v.is_finite())
-                                    .unwrap_or(0.0)
-                            } else {
-                                0.0
-                            }
+                            (p >= engine::USER_MIN_ADDR)
+                                .then(|| engine::read_mem::<f64>(p))
+                                .flatten()
                         } else {
-                            0.0
+                            None
                         };
+
+                        let Some((sound_ptr, list_ptr, safe_target_s, start_clock_s)) =
+                            validate_track_enqueue(
+                                sound_ptr,
+                                list_ptr,
+                                target_s,
+                                start_clock_s,
+                                engine::USER_MIN_ADDR,
+                            )
+                        else {
+                            st.log_rate_limited(
+                                now,
+                                &mut logs,
+                                format!(
+                                    "station {:#010x} ({}) track or clock unreadable; queue kept, station-only sync",
+                                    w.station_hash, w.target
+                                ),
+                            );
+                            continue;
+                        };
+
+                        let mut req = engine::RadioTrackReqBuf([0u8; 0x50]);
+                        let req_ctor: extern "system" fn(*mut u8) -> *mut u8 =
+                            unsafe { std::mem::transmute(base + engine::RVA_TRACK_REQ_CTOR) };
+                        req_ctor(req.0.as_mut_ptr());
 
                         req.0[0x00..0x08].copy_from_slice(&start_clock_s.to_le_bytes());
                         req.0[0x10..0x18].copy_from_slice(&(list_ptr as u64).to_le_bytes());
@@ -1692,45 +1782,54 @@ mod tests {
         assert_eq!(huge_track.track_time_ms, MAX_RADIO_TRACK_TIME_MS);
     }
 
+    /// One reading through a tracker, sent whenever it is due.
+    fn step(t: &mut RadioSendTracker, read: Option<VehicleRadio>, now_ms: f64) -> Option<VehicleRadio> {
+        let due = t.due(read, now_ms);
+        if let Some(r) = due {
+            t.sent(r, now_ms);
+        }
+        due
+    }
+
     #[test]
     fn radio_send_tracker_handles_heartbeats_changes_and_time_jumps() {
         let mut tracker = RadioSendTracker::default();
 
         // First read sends immediately.
         let r0 = song_radio(0x1111, 0x3333, 10_000);
-        assert_eq!(tracker.step(Some(r0), 1000.0), Some(r0));
+        assert_eq!(step(&mut tracker, Some(r0), 1000.0), Some(r0));
 
         // Normal playback advancement within 2500 ms ON heartbeat is suppressed.
         assert_eq!(
-            tracker.step(Some(song_radio(0x1111, 0x3333, 11_000)), 2000.0),
+            step(&mut tracker, Some(song_radio(0x1111, 0x3333, 11_000)), 2000.0),
             None
         );
         assert_eq!(
-            tracker.step(Some(song_radio(0x1111, 0x3333, 12_400)), 3400.0),
+            step(&mut tracker, Some(song_radio(0x1111, 0x3333, 12_400)), 3400.0),
             None
         );
 
         // Periodic ON heartbeat at 2500 ms.
         let r_hb = song_radio(0x1111, 0x3333, 12_500);
-        assert_eq!(tracker.step(Some(r_hb), 3500.0), Some(r_hb));
+        assert_eq!(step(&mut tracker, Some(r_hb), 3500.0), Some(r_hb));
 
         // Track-time jump > 1500 ms triggers immediate send.
         let r_jump = song_radio(0x1111, 0x3333, 16_000);
-        assert_eq!(tracker.step(Some(r_jump), 4000.0), Some(r_jump));
+        assert_eq!(step(&mut tracker, Some(r_jump), 4000.0), Some(r_jump));
 
         // Station change triggers immediate send.
         let r_st = song_radio(0x9999, 0x3333, 16_100);
-        assert_eq!(tracker.step(Some(r_st), 4100.0), Some(r_st));
+        assert_eq!(step(&mut tracker, Some(r_st), 4100.0), Some(r_st));
 
         // Track change triggers immediate send.
         let r_trk = song_radio(0x9999, 0x4444, 0);
-        assert_eq!(tracker.step(Some(r_trk), 4200.0), Some(r_trk));
+        assert_eq!(step(&mut tracker, Some(r_trk), 4200.0), Some(r_trk));
 
         // Power off triggers immediate send, then waits 5000 ms for OFF heartbeat.
         let r_off = VehicleRadio::default();
-        assert_eq!(tracker.step(Some(r_off), 4300.0), Some(r_off));
-        assert_eq!(tracker.step(Some(r_off), 8000.0), None);
-        assert_eq!(tracker.step(Some(r_off), 9300.0), Some(r_off));
+        assert_eq!(step(&mut tracker, Some(r_off), 4300.0), Some(r_off));
+        assert_eq!(step(&mut tracker, Some(r_off), 8000.0), None);
+        assert_eq!(step(&mut tracker, Some(r_off), 9300.0), Some(r_off));
     }
 
     #[test]
@@ -2176,17 +2275,132 @@ mod tests {
     #[test]
     fn track_enqueue_validation_blocks_unverified_station_lookups_and_bad_offsets() {
         let min = 0x1_0000;
+        let clk = Some(12.0);
         // Missing station-verified sound pointer (no global fallback) -> apply nothing.
-        assert_eq!(validate_track_enqueue(0, 0x2_0000, 10.0, min), None);
-        assert_eq!(validate_track_enqueue(0x2_0000, 0, 10.0, min), None);
+        assert_eq!(validate_track_enqueue(0, 0x2_0000, 10.0, clk, min), None);
+        assert_eq!(validate_track_enqueue(0x2_0000, 0, 10.0, clk, min), None);
         // Invalid offsets -> apply nothing.
-        assert_eq!(validate_track_enqueue(0x2_0000, 0x3_0000, f64::NAN, min), None);
-        assert_eq!(validate_track_enqueue(0x2_0000, 0x3_0000, -1.0, min), None);
+        assert_eq!(validate_track_enqueue(0x2_0000, 0x3_0000, f64::NAN, clk, min), None);
+        assert_eq!(validate_track_enqueue(0x2_0000, 0x3_0000, -1.0, clk, min), None);
         // Valid pointers + oversized offset -> clamped to RADIO_MAX_TRACK_TIME_S.
         assert_eq!(
-            validate_track_enqueue(0x2_0000, 0x3_0000, 99_999.0, min),
-            Some((0x2_0000, 0x3_0000, RADIO_MAX_TRACK_TIME_S))
+            validate_track_enqueue(0x2_0000, 0x3_0000, 99_999.0, clk, min),
+            Some((0x2_0000, 0x3_0000, RADIO_MAX_TRACK_TIME_S, 12.0))
         );
+    }
+
+    #[test]
+    fn unreadable_clock_or_track_keeps_the_queue_and_syncs_the_station_only() {
+        let min = 0x1_0000;
+        // No clock, or a broken one: never clear the queue (no `0` start).
+        assert_eq!(validate_track_enqueue(0x2_0000, 0x3_0000, 10.0, None, min), None);
+        assert_eq!(validate_track_enqueue(0x2_0000, 0x3_0000, 10.0, Some(f64::NAN), min), None);
+        assert_eq!(validate_track_enqueue(0x2_0000, 0x3_0000, 10.0, Some(-1.0), min), None);
+        assert_eq!(
+            validate_track_enqueue(0x2_0000, 0x3_0000, 10.0, Some(0.0), min),
+            Some((0x2_0000, 0x3_0000, 10.0, 0.0))
+        );
+
+        // Current track unreadable: no force, no cooldown or token spent.
+        let mut st = RadioTrackState::default();
+        let mut limiter = PeerRetuneLimiter::for_track_force();
+        let remote = song_radio(0x1111, 0x5555, 10_000);
+        assert_eq!(
+            plan_track_sync(&mut st, &remote, 1_000, 1_200, None, false, 1000.0, &mut limiter),
+            RadioTrackAction::None
+        );
+        assert_eq!(st, RadioTrackState::default());
+        // Once it reads, the force goes ahead at once.
+        assert!(matches!(
+            plan_track_sync(
+                &mut st,
+                &remote,
+                1_000,
+                1_200,
+                Some((0x9999, 5.0, 180.0)),
+                false,
+                1050.0,
+                &mut limiter
+            ),
+            RadioTrackAction::ForceTrack { sound_hash: 0x5555, .. }
+        ));
+    }
+
+    #[test]
+    fn stale_radio_state_is_not_applied_to_the_station_or_power() {
+        let fresh = remote_source(EntityRef::Object(1), 2, Some(guid(10)), true, false, 0x1111);
+        let mut old = remote_source(EntityRef::Object(3), 4, Some(guid(11)), true, false, 0x1111);
+        old.recv_age = RADIO_STALE + Duration::from_millis(1);
+        let mut edge = remote_source(EntityRef::Object(5), 6, Some(guid(12)), true, false, 0x1111);
+        edge.recv_age = RADIO_STALE;
+        let picked = select_remote_radio_targets(99, None, &HashSet::new(), &[fresh, old, edge]);
+        let targets: Vec<EntityRef> = picked.iter().map(|t| t.target).collect();
+        assert_eq!(targets, vec![EntityRef::Object(1), EntityRef::Object(5)]);
+
+        // A stale driver entry does not shadow a fresh one for the same car.
+        let mut stale_same = remote_source(EntityRef::Object(0), 7, Some(guid(10)), true, false, 0x1111);
+        stale_same.recv_age = Duration::from_secs(60);
+        let picked = select_remote_radio_targets(99, None, &HashSet::new(), &[stale_same, fresh]);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].target, EntityRef::Object(1));
+    }
+
+    #[test]
+    fn radio_sends_go_round_robin_within_the_budget_occupied_car_first() {
+        let mut trackers: HashMap<EntityRef, RadioSendTracker> = HashMap::new();
+        let mut cursor = None;
+        let mut budget = PeerRetuneLimiter::for_radio_send();
+        let occupied = Some(EntityRef::Player(0));
+        // Station-only readings: due on the first read, then only by heartbeat.
+        let on = |station| Some(VehicleRadio { flags: RADIO_ENABLED, station_hash: station, ..Default::default() });
+        let mut reads: Vec<(EntityRef, Option<VehicleRadio>)> =
+            (1..=30).map(|id| (EntityRef::Object(id), on(0x1111))).collect();
+        reads.push((EntityRef::Player(0), on(0x2222)));
+
+        // 31 cars due at once, burst of 8: ours first, then 7 others.
+        let first = pick_radio_sends(&mut trackers, &reads, occupied, &mut cursor, &mut budget, 0.0);
+        assert_eq!(first.len(), RADIO_SEND_BURST as usize);
+        assert_eq!(first[0].0, EntityRef::Player(0));
+        let first_ids: Vec<EntityRef> = first[1..].iter().map(|s| s.0).collect();
+        assert_eq!(first_ids, (1..=7).map(EntityRef::Object).collect::<Vec<_>>());
+        // Those not sent were not marked: still due.
+        assert!(trackers[&EntityRef::Object(8)].due(reads[7].1, 0.0).is_some());
+        assert!(trackers[&EntityRef::Object(1)].due(reads[0].1, 0.0).is_none());
+
+        // Every 50 ms tick until just before the first heartbeat (2500 ms):
+        // every car goes out once, none twice, and no second holds more than
+        // the server takes (24).
+        let mut sent: Vec<(EntityRef, f64)> = first.iter().map(|s| (s.0, 0.0)).collect();
+        let mut now = 0.0;
+        while now < 2400.0 {
+            now += 50.0;
+            for (t, _) in pick_radio_sends(&mut trackers, &reads, occupied, &mut cursor, &mut budget, now) {
+                assert!(!sent.iter().any(|s| s.0 == t), "{t} sent again before the rest");
+                sent.push((t, now));
+            }
+        }
+        assert_eq!(sent.len(), reads.len(), "every car sent before its heartbeat");
+        for &(_, t0) in &sent {
+            let in_second = sent.iter().filter(|s| s.1 >= t0 && s.1 < t0 + 1000.0).count();
+            assert!(in_second <= 20, "{in_second} sends in one second");
+        }
+        let order: Vec<EntityRef> = sent[1..].iter().map(|s| s.0).collect();
+        assert_eq!(order, (1..=30).map(EntityRef::Object).collect::<Vec<_>>());
+
+        // Round-robin starts after the cursor and wraps, ours still first.
+        let mut trackers: HashMap<EntityRef, RadioSendTracker> = HashMap::new();
+        let mut cursor = Some(EntityRef::Object(10));
+        let mut budget = PeerRetuneLimiter::new(3.0, 1000.0);
+        let picked = pick_radio_sends(&mut trackers, &reads, occupied, &mut cursor, &mut budget, 0.0);
+        let ids: Vec<EntityRef> = picked.iter().map(|s| s.0).collect();
+        assert_eq!(ids, vec![EntityRef::Player(0), EntityRef::Object(11), EntityRef::Object(12)]);
+        assert_eq!(cursor, Some(EntityRef::Object(12)));
+        let mut trackers: HashMap<EntityRef, RadioSendTracker> = HashMap::new();
+        let mut cursor = Some(EntityRef::Object(30));
+        let mut budget = PeerRetuneLimiter::new(2.0, 1000.0);
+        let picked = pick_radio_sends(&mut trackers, &reads, occupied, &mut cursor, &mut budget, 0.0);
+        let ids: Vec<EntityRef> = picked.iter().map(|s| s.0).collect();
+        assert_eq!(ids, vec![EntityRef::Player(0), EntityRef::Object(1)]);
     }
 
     #[test]
@@ -2240,19 +2454,19 @@ mod tests {
         let mut st2 = RadioTrackState::default();
         let mut st3 = RadioTrackState::default();
         assert!(matches!(
-            plan_track_sync(&mut st1, &song_radio(1, 10, 5_000), 100, 100, None, false, 100.0, &mut force_lim),
+            plan_track_sync(&mut st1, &song_radio(1, 10, 5_000), 100, 100, Some((0x9999, 5.0, 180.0)), false, 100.0, &mut force_lim),
             RadioTrackAction::ForceTrack { .. }
         ));
         assert!(matches!(
-            plan_track_sync(&mut st2, &song_radio(2, 20, 5_000), 100, 100, None, false, 200.0, &mut force_lim),
+            plan_track_sync(&mut st2, &song_radio(2, 20, 5_000), 100, 100, Some((0x9999, 5.0, 180.0)), false, 200.0, &mut force_lim),
             RadioTrackAction::ForceTrack { .. }
         ));
         assert_eq!(
-            plan_track_sync(&mut st3, &song_radio(3, 30, 5_000), 100, 100, None, false, 300.0, &mut force_lim),
+            plan_track_sync(&mut st3, &song_radio(3, 30, 5_000), 100, 100, Some((0x9999, 5.0, 180.0)), false, 300.0, &mut force_lim),
             RadioTrackAction::None
         );
         assert!(matches!(
-            plan_track_sync(&mut st3, &song_radio(3, 30, 5_000), 100, 100, None, false, 3300.0, &mut force_lim),
+            plan_track_sync(&mut st3, &song_radio(3, 30, 5_000), 100, 100, Some((0x9999, 5.0, 180.0)), false, 3300.0, &mut force_lim),
             RadioTrackAction::ForceTrack { .. }
         ));
     }

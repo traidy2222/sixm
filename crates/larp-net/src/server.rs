@@ -1765,7 +1765,12 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                         }
                         let relay = hub(&shared).radio_audience(id, conn.stable_id(), target, Instant::now());
                         if let Some((stamped, others)) = relay {
-                            let out = bytes::Bytes::from(crate::proto::encode_radio(stamped, seq, radio));
+                            // A shared car carries its owner, so a peer can drop what
+                            // an old owner sent after a handover.
+                            let out = bytes::Bytes::from(match stamped {
+                                EntityRef::Object(_) => crate::proto::encode_radio_owned(stamped, seq, radio, id),
+                                EntityRef::Player(_) => crate::proto::encode_radio(stamped, seq, radio),
+                            });
                             for c in others {
                                 let _ = c.send_datagram(out.clone());
                             }

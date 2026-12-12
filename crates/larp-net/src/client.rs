@@ -195,7 +195,10 @@ impl View {
         }
     }
 
-    fn heard_radio(&mut self, target: EntityRef, seq: u32, radio: VehicleRadio) {
+    /// Object radio needs the server's owner stamp to match the owner we know:
+    /// a late packet from an old owner never becomes the new owner's baseline.
+    /// Every server that relays radio stamps it, so an unstamped one is dropped.
+    fn heard_radio(&mut self, target: EntityRef, seq: u32, radio: VehicleRadio, owner: Option<u32>) {
         match target {
             EntityRef::Player(id) => {
                 let driving = self.states.get(&id).is_some_and(|(s, _)| is_player_driver(s));
@@ -207,11 +210,19 @@ impl View {
                 }
             }
             EntityRef::Object(id) => {
-                let known = self.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Vehicle);
+                let known = self.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Vehicle && Some(o.owner) == owner);
                 if known && self.object_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2)) {
                     self.object_radios.insert(id, (seq, radio, Instant::now()));
                 }
             }
+        }
+    }
+
+    /// An object update: a new owner has its own pose and radio sequence.
+    fn heard_object_owner(&mut self, id: u32, owner: u32) {
+        if self.objects.get(&id).is_some_and(|o| o.owner != owner) {
+            self.object_poses.remove(&id);
+            self.object_radios.remove(&id);
         }
     }
 
@@ -844,11 +855,7 @@ async fn run(
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
-                    // The new owner has its own pose and radio sequence.
-                    if old.is_some_and(|(owner, _)| owner != object.owner) {
-                        v.object_poses.remove(&object.id);
-                        v.object_radios.remove(&object.id);
-                    }
+                    v.heard_object_owner(object.id, object.owner);
                     object.tag=ped_tag::observed_tag(object.kind==ObjectKind::Ped,old,object.owner,object.tag);
                     v.objects.insert(object.id,object.clone());
                     drop(v);
@@ -895,7 +902,7 @@ async fn run(
                 }
                 Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
                     if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
-                        lock(&view).heard_radio(target, seq, radio);
+                        lock(&view).heard_radio(target, seq, radio, crate::proto::radio_owner(&bytes));
                     }
                 }
                 Ok(bytes) => match Datagram::decode(&bytes) {
@@ -1011,10 +1018,10 @@ mod order_tests {
         let radio = VehicleRadio { flags: RADIO_ENABLED, station_hash: 0x1111, ..Default::default() };
 
         // Before any state or while on foot: player radio is ignored.
-        v.heard_radio(EntityRef::Player(id), 1, radio);
+        v.heard_radio(EntityRef::Player(id), 1, radio, None);
         assert!(!v.player_radios.contains_key(&id));
         v.heard_motion(id, PlayerState { seq: 1, ..Default::default() }, false);
-        v.heard_radio(EntityRef::Player(id), 2, radio);
+        v.heard_radio(EntityRef::Player(id), 2, radio, None);
         assert!(!v.player_radios.contains_key(&id));
 
         // While driving (`IN_VEHICLE | DRIVER`, seat -1): accepted.
@@ -1026,7 +1033,7 @@ mod order_tests {
             ..Default::default()
         };
         v.heard_motion(id, driving, false);
-        v.heard_radio(EntityRef::Player(id), 3, radio);
+        v.heard_radio(EntityRef::Player(id), 3, radio, None);
         assert_eq!(v.player_radios.get(&id).map(|r| (r.0, r.1)), Some((3, radio)));
 
         // Switching to passenger drops the stale entry and blocks new player radio.
@@ -1039,15 +1046,63 @@ mod order_tests {
         };
         v.heard_motion(id, passenger, false);
         assert!(!v.player_radios.contains_key(&id));
-        v.heard_radio(EntityRef::Player(id), 4, radio);
+        v.heard_radio(EntityRef::Player(id), 4, radio, None);
         assert!(!v.player_radios.contains_key(&id));
 
         // Stepping out on foot also drops any driver radio entry.
         v.heard_motion(id, PlayerState { seq: 4, ..driving }, false);
-        v.heard_radio(EntityRef::Player(id), 5, radio);
+        v.heard_radio(EntityRef::Player(id), 5, radio, None);
         assert!(v.player_radios.contains_key(&id));
         v.heard_motion(id, PlayerState { seq: 5, ..Default::default() }, false);
         assert!(!v.player_radios.contains_key(&id));
+    }
+
+    #[test]
+    fn object_radio_from_an_old_owner_never_sets_the_new_baseline() {
+        use crate::proto::RADIO_ENABLED;
+
+        let (id, old, new) = (40, 2, 3);
+        let car = |owner| NetObject { id, owner, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None };
+        // As the receive loop takes `ServerMsg::Object`.
+        let hand_over = |v: &mut View, owner| {
+            v.heard_object_owner(id, owner);
+            v.objects.insert(id, car(owner));
+        };
+        let station = |hash| VehicleRadio { flags: RADIO_ENABLED, station_hash: hash, ..Default::default() };
+        let (a, b) = (station(0xA), station(0xB));
+
+        // Old owner's packet comes before the handover: kept, then cleared by it.
+        let mut v = View::default();
+        v.objects.insert(id, car(old));
+        v.heard_radio(EntityRef::Object(id), 500, a, Some(old));
+        assert_eq!(v.object_radios[&id].1, a);
+        hand_over(&mut v, new);
+        assert!(!v.object_radios.contains_key(&id));
+        v.heard_radio(EntityRef::Object(id), 1, b, Some(new));
+        assert_eq!(v.object_radios[&id].1, b);
+
+        // Old owner's packet comes after the handover: dropped, before and
+        // after the new owner's first packet.
+        let mut v = View::default();
+        v.objects.insert(id, car(old));
+        v.heard_radio(EntityRef::Object(id), 500, a, Some(old));
+        hand_over(&mut v, new);
+        v.heard_radio(EntityRef::Object(id), 501, a, Some(old));
+        assert!(!v.object_radios.contains_key(&id), "late old-owner packet became the baseline");
+        v.heard_radio(EntityRef::Object(id), 1, b, Some(new));
+        v.heard_radio(EntityRef::Object(id), 502, a, Some(old));
+        assert_eq!(v.object_radios[&id].0, 1);
+        assert_eq!(v.object_radios[&id].1, b);
+
+        // The new owner's packet before we hear of the handover waits for it;
+        // an unstamped packet is never taken.
+        let mut v = View::default();
+        v.objects.insert(id, car(old));
+        v.heard_radio(EntityRef::Object(id), 1, b, Some(new));
+        assert!(!v.object_radios.contains_key(&id));
+        v.heard_radio(EntityRef::Object(id), 2, a, None);
+        assert!(!v.object_radios.contains_key(&id));
     }
 }
 
