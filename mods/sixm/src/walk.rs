@@ -48,6 +48,16 @@ pub const CONVERGE_MIN_ACTUAL_SPEED_MPS: f32 = 0.25;
 pub const CONVERGE_MIN_MBR: f32 = 0.25;
 /// Consecutive frames of `GET_SCRIPT_TASK_STATUS >= 3` confirming interruption.
 pub const TASK_ENDED_CONFIRM_FRAMES: u8 = 2;
+/// Re-issues allowed for one stationary target after its go-to ended short of
+/// [`ARRIVE_M`] or stopped making progress; past this the copy stays where it is
+/// until the target moves or the copy is handed back.
+pub const STAND_RETRY_MAX: u8 = 3;
+/// Wait before the first re-issue (frames); doubles with each further retry.
+pub const STAND_RETRY_BACKOFF_FRAMES: u64 = 15;
+/// Frames without [`STAND_PROGRESS_M`] of progress that count a live go-to as stalled.
+pub const STAND_STALL_FRAMES: u64 = 45;
+/// Flat progress (m) toward a stationary target that counts as movement.
+pub const STAND_PROGRESS_M: f32 = 0.05;
 /// Lag along track (m) above which sprint move-rate boost ramps in.
 pub const SPRINT_RATE_ALONG_M: f32 = 0.8;
 /// Verified engine ceiling for `PED::SET_PED_MOVE_RATE_OVERRIDE`.
@@ -699,6 +709,12 @@ pub struct Walker {
     turn_since: Option<(u64, f32)>,
     turn_achieve: Option<(u64, f32)>,
     task_ended_streak: u8,
+    /// Re-issues spent on the current stationary target.
+    stand_retries: u8,
+    /// First frame the next re-issue may go out.
+    retry_after: u64,
+    /// Frame of the last progress toward a stationary target, and the best flat distance.
+    stand_best: Option<(u64, f32)>,
 }
 
 impl Walker {
@@ -709,6 +725,48 @@ impl Walker {
         self.turn_since = None;
         self.turn_achieve = None;
         self.task_ended_streak = 0;
+        self.clear_stand_retry();
+    }
+
+    fn clear_stand_retry(&mut self) {
+        self.stand_retries = 0;
+        self.retry_after = 0;
+        self.stand_best = None;
+    }
+
+    /// Books one re-issue for the current stationary target, with a doubling
+    /// backoff. False once [`STAND_RETRY_MAX`] are spent.
+    fn schedule_stand_retry(&mut self, frame: u64) -> bool {
+        if self.stand_retries >= STAND_RETRY_MAX {
+            return false;
+        }
+        self.stand_retries += 1;
+        self.retry_after =
+            frame.saturating_add(STAND_RETRY_BACKOFF_FRAMES << (self.stand_retries - 1));
+        self.stand_best = None;
+        true
+    }
+
+    /// A live standing go-to that has not closed [`STAND_PROGRESS_M`] on its
+    /// target for [`STAND_STALL_FRAMES`].
+    fn stand_stalled(&mut self, frame: u64, off_xy: f32) -> bool {
+        match self.stand_best {
+            Some((_, best)) if off_xy < best - STAND_PROGRESS_M => {
+                self.stand_best = Some((frame, off_xy));
+                false
+            }
+            Some((since, _)) => frame.saturating_sub(since) >= STAND_STALL_FRAMES,
+            None => {
+                self.stand_best = Some((frame, off_xy));
+                false
+            }
+        }
+    }
+
+    /// True while the current standing order is for this stationary target and
+    /// every re-issue for it is spent.
+    fn stand_retries_spent(&self) -> bool {
+        self.stand_retries >= STAND_RETRY_MAX && self.order.is_some_and(|o| !o.moving)
     }
 
     /// Full reset when handing control back from ragdoll / vehicle / air / guarded snap.
@@ -722,11 +780,15 @@ impl Walker {
         self.order.is_some_and(|o| o.moving)
     }
 
+    /// Whether the current go-to's status is worth reading: a walking order, or a
+    /// standing one short of the same [`ARRIVE_M`] the planner still steers for,
+    /// while it has re-issues left.
     #[inline]
     pub fn needs_liveness_check(&self, frame: u64, off_xy: f32) -> bool {
-        self.order.is_some_and(|o| {
-            frame.saturating_sub(o.frame) >= 2 && (o.moving || off_xy > ARRIVE_M + 0.2)
-        })
+        !self.stand_retries_spent()
+            && self.order.is_some_and(|o| {
+                frame.saturating_sub(o.frame) >= 2 && (o.moving || off_xy > ARRIVE_M)
+            })
     }
 
     fn update_dir_ema(&mut self, raw_dir: [f32; 2]) -> [f32; 2] {
@@ -793,9 +855,20 @@ impl Walker {
         if i.task_ended && self.order.is_some() && (self.moving || off_xy > ARRIVE_M) {
             self.task_ended_streak = self.task_ended_streak.saturating_add(1);
             if self.task_ended_streak >= TASK_ENDED_CONFIRM_FRAMES {
-                self.order = None;
                 self.task_ended_streak = 0;
-                plan.task_restarted = true;
+                // A standing go-to that ended short of a target that has not moved:
+                // re-issue it, a bounded number of times with backoff.
+                let same_target = !self.moving
+                    && self
+                        .order
+                        .is_some_and(|o| !o.moving && dist_xy(i.pos, o.origin) <= ARRIVE_M);
+                if !same_target {
+                    self.clear_stand_retry();
+                }
+                if !same_target || self.schedule_stand_retry(i.frame) {
+                    self.order = None;
+                    plan.task_restarted = true;
+                }
             }
         } else {
             self.task_ended_streak = 0;
@@ -810,6 +883,7 @@ impl Walker {
         if self.moving && v > 1e-3 {
             self.turn_since = None;
             self.turn_achieve = None;
+            self.clear_stand_retry();
             let raw_dir = [i.vel[0] / v, i.vel[1] / v];
             let dir_xy = self.update_dir_ema(raw_dir);
             let dir_deg = heading_of(dir_xy);
@@ -892,6 +966,7 @@ impl Walker {
         let walking_order = self.order.is_some_and(|o| o.moving);
 
         if off_xy <= ARRIVE_M {
+            self.clear_stand_retry();
             if walking_order {
                 self.order = None;
                 self.task_ended_streak = 0;
@@ -907,9 +982,28 @@ impl Walker {
             };
             plan.speed = Some(stop_speed);
             let renew = match self.order {
-                None => true,
-                Some(o) if o.moving => true,
-                Some(o) => dist_xy(i.pos, o.origin) > ARRIVE_M,
+                // No order: the first one, or a re-issue once its backoff is over.
+                None => i.frame >= self.retry_after,
+                Some(o) if o.moving => {
+                    self.clear_stand_retry();
+                    true
+                }
+                Some(o) if dist_xy(i.pos, o.origin) > ARRIVE_M => {
+                    self.clear_stand_retry();
+                    true
+                }
+                Some(_) => {
+                    // A live go-to that stopped closing on a stationary target it
+                    // still steers for: drop it and re-issue after the backoff.
+                    if !self.stand_retries_spent()
+                        && self.stand_stalled(i.frame, off_xy)
+                        && self.schedule_stand_retry(i.frame)
+                    {
+                        self.order = None;
+                        plan.task_restarted = true;
+                    }
+                    false
+                }
             };
             if renew {
                 if !free && !walking_order {
@@ -928,6 +1022,7 @@ impl Walker {
                     });
                     self.last_task = Some(i.frame);
                     self.task_ended_streak = 0;
+                    self.stand_best = None;
                     self.turn_since = None;
                     self.turn_achieve = None;
                     plan.go = Some(GoOrder {
@@ -2094,5 +2189,106 @@ mod tests {
         );
         assert_eq!(stop.speed, Some(0.0));
         assert!(stop.go.is_none());
+    }
+
+    /// Drives the planner against a stationary target for `frames`, with an
+    /// engine stand-in: each go-to runs `ends_after` frames (never, if `None`) and
+    /// then reports ended, and the copy sits at `here(frame)`.
+    fn drive_standing(
+        w: &mut Walker,
+        frames: std::ops::Range<u64>,
+        target: [f32; 3],
+        here: impl Fn(u64) -> [f32; 3],
+        ends_after: Option<u64>,
+    ) -> (Vec<u64>, u32) {
+        let s = LocoSettings::DEFAULT;
+        let mut budget = PedOrderBudget::default();
+        let mut issued = Vec::new();
+        let mut checks_after_spent = 0;
+        for frame in frames {
+            let at = here(frame);
+            let off_xy = dist_xy(target, at);
+            let check = w.needs_liveness_check(frame, off_xy);
+            if check && issued.len() > STAND_RETRY_MAX as usize {
+                checks_after_spent += 1;
+            }
+            let dead = match (issued.last(), ends_after) {
+                (Some(&from), Some(n)) => frame >= from + n,
+                _ => false,
+            };
+            let plan = w.plan(
+                &s,
+                &LocoInput {
+                    frame,
+                    pos: target,
+                    heading_deg: 90.0,
+                    here: at,
+                    here_heading_deg: 90.0,
+                    task_ended: check && dead,
+                    ..Default::default()
+                },
+                &mut budget,
+                PedOrderTier::Friend,
+            );
+            if let Some(go) = plan.go {
+                assert_eq!(go.target, target);
+                issued.push(frame);
+            }
+        }
+        (issued, checks_after_spent)
+    }
+
+    #[test]
+    fn walker_reissues_interrupted_standing_order_a_bounded_number_of_times() {
+        let target = [10.0, 10.0, 0.0];
+        // The go-to gives up 0.55 m short: past ARRIVE_M, so the planner still
+        // steers for it, but inside the old `ARRIVE_M + 0.2` liveness band.
+        let here = [10.55, 10.0, 0.0];
+        let off_xy = dist_xy(target, here);
+        assert!(off_xy > ARRIVE_M && off_xy <= ARRIVE_M + 0.2);
+
+        let mut w = Walker::default();
+        let (issued, checks_after_spent) =
+            drive_standing(&mut w, 100..1100, target, |_| here, Some(5));
+        // The first order, then exactly STAND_RETRY_MAX re-issues.
+        assert_eq!(issued.len(), 1 + STAND_RETRY_MAX as usize, "{issued:?}");
+        // Seen through the task status (the liveness check now covers this
+        // band), not only through the slower no-progress fallback.
+        assert!(issued[1] - issued[0] < STAND_STALL_FRAMES, "{issued:?}");
+        for (k, pair) in issued.windows(2).enumerate() {
+            assert!(
+                pair[1] - pair[0] >= STAND_RETRY_BACKOFF_FRAMES << k,
+                "retry {k} came early: {issued:?}"
+            );
+        }
+        // Once the retries are spent the task status is no longer read every frame.
+        assert_eq!(checks_after_spent, 0);
+        assert!(!w.needs_liveness_check(1100, off_xy));
+
+        // The target moving re-arms it: a new order, checked again.
+        let moved = [9.0, 10.0, 0.0];
+        let (issued, _) = drive_standing(&mut w, 1100..1104, moved, |_| here, None);
+        assert_eq!(issued, vec![1100]);
+        assert!(w.needs_liveness_check(1103, dist_xy(moved, here)));
+    }
+
+    #[test]
+    fn walker_reissues_stalled_standing_order_but_not_one_still_closing() {
+        let target = [0.0, 0.0, 0.0];
+
+        // The go-to stays "running" but the copy never closes on the target.
+        let stuck = [0.0, 1.2, 0.0];
+        let mut w = Walker::default();
+        let (issued, _) = drive_standing(&mut w, 10..1010, target, |_| stuck, None);
+        assert_eq!(issued.len(), 1 + STAND_RETRY_MAX as usize, "{issued:?}");
+        for (k, pair) in issued.windows(2).enumerate() {
+            assert!(pair[1] - pair[0] >= STAND_STALL_FRAMES + (STAND_RETRY_BACKOFF_FRAMES << k));
+        }
+
+        // A copy walking in from 3 m at 1.2 m/s keeps its one order.
+        let mut w = Walker::default();
+        let closing = |f: u64| [0.0, (3.0 - 0.02 * (f - 10) as f32).max(0.3), 0.0];
+        let (issued, _) = drive_standing(&mut w, 10..400, target, closing, None);
+        assert_eq!(issued, vec![10]);
     }
 }
