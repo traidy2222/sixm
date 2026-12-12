@@ -34,14 +34,13 @@ fn pack(steer: f32, handbrake: bool) -> f32 {
     (SENT | (steer as u32) << 1 | if handbrake { HANDBRAKE } else { 0 }) as f32
 }
 
-/// (steering, -1 left to 1 right, handbrake/braking) from a state that has them.
+/// (steering, -1 left to 1 right, handbrake) from a state that has them.
 /// Prefers real [`PlayerState::driver_inputs`] when present (unaffected by
 /// drive-by aiming), falling back to legacy `aim[1]`.
 pub fn unpack(s: &PlayerState) -> Option<(f32, bool)> {
     if let Some(d) = s.driver_inputs {
         let steer = if d.steer.is_finite() { (-d.steer).clamp(-1.0, 1.0) } else { 0.0 };
-        let brake = if d.brake.is_finite() { d.brake } else { 0.0 };
-        return Some((steer, d.handbrake || brake > 0.5));
+        return Some((steer, d.handbrake));
     }
     let v = s.aim[1];
     let aiming = s.flags & (flags::AIMING | flags::SHOOTING) != 0;
@@ -51,6 +50,17 @@ pub fn unpack(s: &PlayerState) -> Option<(f32, bool)> {
     let v = v as u32;
     let steer = ((v >> 1 & 0xFF) as i32 - 128) as f32 / 127.0;
     Some((steer.clamp(-1.0, 1.0), v & HANDBRAKE != 0))
+}
+
+/// Whether the driver is actively braking (handbrake, or service brake > 0.5
+/// when [`PlayerState::driver_inputs`] is present). Returns `None` when the
+/// state carries no driver input.
+pub fn braking(s: &PlayerState) -> Option<bool> {
+    if let Some(d) = s.driver_inputs {
+        let brake = if d.brake.is_finite() { d.brake } else { 0.0 };
+        return Some(d.handbrake || brake > 0.5);
+    }
+    unpack(s).map(|(_, handbrake)| handbrake)
 }
 
 /// Reads real driver controls from our Road/Bike vehicle's control component;
@@ -127,6 +137,36 @@ pub fn forget_brake(car:Guid) {
     if let Some(b)=BRAKES.lock().unwrap_or_else(PoisonError::into_inner).as_mut(){b.remove(&car);}
 }
 
+fn dispatch_controls(
+    road_model: bool,
+    s: &PlayerState,
+    guessed: f32,
+    apply_component: impl FnOnce(DriverInputs) -> bool,
+    release_component: impl FnOnce(bool),
+    apply_legacy_brake: impl FnOnce(Option<bool>),
+) -> Option<f32> {
+    if road_model && let Some(inputs) = s.driver_inputs && apply_component(inputs) {
+        // Release any legacy native handbrake SixM previously engaged on this car
+        // before handing full control to the control component.
+        apply_legacy_brake(None);
+        return None;
+    }
+    let leave_parked = s.flags & flags::ENGINE == 0 && s.speed <= 1.0;
+    release_component(leave_parked);
+
+    // Fallback: steer bias + edge-tracked handbrake (real handbrake bit only).
+    Some(match unpack(s) {
+        Some((steer, handbrake)) => {
+            apply_legacy_brake(Some(handbrake));
+            angle(steer, s.speed)
+        }
+        None => {
+            apply_legacy_brake(None);
+            guessed
+        }
+    })
+}
+
 /// Applies driver controls to a remote vehicle copy.
 ///
 /// Uses the vehicle's control-input component (`CI_FORCED`) on Road/Bike
@@ -135,23 +175,15 @@ pub fn forget_brake(car:Guid) {
 /// (and always for aircraft and boats), releasing any stale `carinput` hold.
 pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading_dead_band: f32) {
     let road_model = !crate::flight::flies(m, s.vehicle) && !crate::flight::floats(m, s.vehicle);
-    if road_model && let Some(inputs) = s.driver_inputs && crate::carinput::apply(m, veh, inputs) {
-        forget_brake(veh);
+    let Some(angle) = dispatch_controls(
+        road_model,
+        s,
+        guessed,
+        |inputs| crate::carinput::apply(m, veh, inputs),
+        |leave_parked| crate::carinput::release(veh, leave_parked, false),
+        |requested| apply_brake(m, veh, requested),
+    ) else {
         return;
-    }
-    let leave_parked = s.flags & flags::ENGINE == 0 && s.speed <= 1.0;
-    crate::carinput::release(veh, leave_parked, false);
-
-    // Fallback: steer bias + edge-tracked handbrake.
-    let angle = match unpack(s) {
-        Some((steer, handbrake)) => {
-            apply_brake(m, veh, Some(handbrake));
-            angle(steer, s.speed)
-        }
-        None => {
-            apply_brake(m, veh, None);
-            guessed
-        }
     };
     // A small heading error is left to the wheels: a car that is moving is
     // turned by its steering, and only a larger one by writing its rotation.
@@ -214,12 +246,21 @@ mod tests {
         };
         assert_eq!(unpack(&s), Some((-0.5, true)));
 
-        // Service brake > 0.5 also counts as braking for cabin/traffic guards.
-        let braking = PlayerState {
+        // Service brake > 0.5 reports braking() without setting the handbrake bit.
+        let service_braking = PlayerState {
             driver_inputs: Some(DriverInputs { steer: 0.0, throttle: 0.0, brake: 0.8, handbrake: false }),
             ..PlayerState::default()
         };
-        assert_eq!(unpack(&braking), Some((0.0, true)));
+        assert_eq!(unpack(&service_braking), Some((0.0, false)));
+        assert_eq!(braking(&service_braking), Some(true));
+        let light_brake = PlayerState {
+            driver_inputs: Some(DriverInputs { steer: 0.0, throttle: 0.0, brake: 0.5, handbrake: false }),
+            ..PlayerState::default()
+        };
+        assert_eq!(braking(&light_brake), Some(false));
+        assert_eq!(braking(&PlayerState::default()), None);
+        let legacy_hb = PlayerState { aim: [0.0, pack(0.0, true), 0.0], ..PlayerState::default() };
+        assert_eq!(braking(&legacy_hb), Some(true));
 
         // Blend interpolates continuous channels and takes handbrake from nearer sample.
         let a = DriverInputs { steer: -1.0, throttle: 0.0, brake: 0.25, handbrake: false };
@@ -237,5 +278,134 @@ mod tests {
         assert_eq!(blend(Some(a), None, 0.2), Some(a));
         assert_eq!(blend(Some(a), None, 0.8), None);
         assert_eq!(blend(None, Some(b), 0.8), Some(b));
+    }
+
+    #[test]
+    fn service_brake_only_fallback_does_not_engage_handbrake() {
+        let car = Guid { low: 7, high: 11 };
+        let mut cache = HashMap::new();
+        let s = PlayerState {
+            speed: 10.0,
+            flags: flags::ENGINE,
+            driver_inputs: Some(DriverInputs { steer: 0.5, throttle: 0.0, brake: 0.9, handbrake: false }),
+            ..PlayerState::default()
+        };
+        assert_eq!(braking(&s), Some(true));
+
+        // Fallback on an ordinary stop must pass handbrake=false, never true.
+        let mut writes = Vec::new();
+        let mut released = None;
+        let out = dispatch_controls(
+            true,
+            &s,
+            0.0,
+            |_| false,
+            |parked| released = Some(parked),
+            |req| sync_brake(&mut cache, car, req, |on| { writes.push(on); true }),
+        );
+        assert_eq!(out, Some(angle(-0.5, 10.0)));
+        assert_eq!(released, Some(false));
+        assert_eq!(writes, vec![false]);
+        assert_eq!(cache.get(&car), Some(&false));
+
+        // If a prior frame engaged the handbrake, service-brake-only fallback releases it.
+        cache.insert(car, true);
+        writes.clear();
+        let out = dispatch_controls(
+            false,
+            &s,
+            0.0,
+            |_| panic!("non-road fallback must not invoke component writer"),
+            |_| {},
+            |req| sync_brake(&mut cache, car, req, |on| { writes.push(on); true }),
+        );
+        assert_eq!(out, Some(angle(-0.5, 10.0)));
+        assert_eq!(writes, vec![false]);
+        assert_eq!(cache.get(&car), Some(&false));
+    }
+
+    #[test]
+    fn legacy_to_component_handoff_releases_applied_handbrake() {
+        let car = Guid { low: 9, high: 13 };
+        let mut cache = HashMap::new();
+
+        // 1. Legacy path engages the native handbrake on `car`.
+        let legacy = PlayerState {
+            speed: 4.0,
+            flags: flags::ENGINE,
+            aim: [0.0, pack(0.25, true), 0.0],
+            ..PlayerState::default()
+        };
+        let mut writes = Vec::new();
+        let out = dispatch_controls(
+            true,
+            &legacy,
+            0.0,
+            |_| panic!("legacy state has no driver_inputs"),
+            |_| {},
+            |req| sync_brake(&mut cache, car, req, |on| { writes.push(on); true }),
+        );
+        assert!(out.is_some());
+        assert_eq!(writes, vec![true]);
+        assert_eq!(cache.get(&car), Some(&true));
+
+        // 2. First component write attempts to release the legacy handbrake; a failed
+        //    native write retains the record so the next tick retries.
+        let modern = PlayerState {
+            speed: 6.0,
+            flags: flags::ENGINE,
+            driver_inputs: Some(DriverInputs { steer: 0.2, throttle: 0.7, brake: 0.0, handbrake: false }),
+            ..PlayerState::default()
+        };
+        writes.clear();
+        let out = dispatch_controls(
+            true,
+            &modern,
+            0.0,
+            |_| true,
+            |_| panic!("component handled frame"),
+            |req| sync_brake(&mut cache, car, req, |on| { writes.push(on); false }),
+        );
+        assert_eq!(out, None);
+        assert_eq!(writes, vec![false]);
+        assert_eq!(cache.get(&car), Some(&true));
+
+        // 3. Next component write retries and clears the legacy native handbrake.
+        writes.clear();
+        let out = dispatch_controls(
+            true,
+            &modern,
+            0.0,
+            |_| true,
+            |_| panic!("component handled frame"),
+            |req| sync_brake(&mut cache, car, req, |on| { writes.push(on); true }),
+        );
+        assert_eq!(out, None);
+        assert_eq!(writes, vec![false]);
+        assert_eq!(cache.get(&car), Some(&false));
+
+        // 4. Subsequent component frames issue no further legacy handbrake calls.
+        let out = dispatch_controls(
+            true,
+            &modern,
+            0.0,
+            |_| true,
+            |_| panic!("component handled frame"),
+            |req| sync_brake(&mut cache, car, req, |_| panic!("already released")),
+        );
+        assert_eq!(out, None);
+
+        // An untracked car going straight to component never touches the legacy native.
+        let fresh = Guid { low: 10, high: 14 };
+        let out = dispatch_controls(
+            true,
+            &modern,
+            0.0,
+            |_| true,
+            |_| panic!("component handled frame"),
+            |req| sync_brake(&mut cache, fresh, req, |_| panic!("untracked car must not write")),
+        );
+        assert_eq!(out, None);
+        assert!(!cache.contains_key(&fresh));
     }
 }

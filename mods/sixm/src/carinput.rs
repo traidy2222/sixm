@@ -344,44 +344,56 @@ fn put_state(veh: Guid, st: CarInputState) {
         .insert(veh, st);
 }
 
+enum CompLookup {
+    /// Live Road/Bike vehicle with a readable control-input component.
+    Ready(VehicleClass, u32, usize),
+    /// Handle is confirmed absent (null lookup, non-vehicle, or non-Road/Bike).
+    Gone,
+    /// Transient lookup failure (unreadable entity/model_info or unresolved component).
+    Unavailable,
+}
+
 /// Resolves a vehicle `Guid` under the native lock and verifies it is a live
 /// Road or Bike `CVehicle` with a valid control-input component.
 ///
 /// # Safety
 /// Caller must hold the title's native lock (`pool::with_native_lock`) and have
 /// verified [`available()`].
-unsafe fn resolve_road_comp(base: usize, veh: Guid) -> Option<(VehicleClass, u32, usize)> {
+unsafe fn resolve_road_comp(base: usize, veh: Guid) -> CompLookup {
     let words = GuidWords([veh.low, veh.high]);
     let resolve: extern "system" fn(*const GuidWords) -> usize =
         unsafe { std::mem::transmute(base + RESOLVE_GUID.0) };
     let entity = resolve(&words);
+    if entity == 0 {
+        return CompLookup::Gone;
+    }
     if !pool::readable(entity, 0x100) {
-        return None;
+        return CompLookup::Unavailable;
     }
     if unsafe { *((entity + OFF_ENTITY_TYPE) as *const u8) } != ENTITY_TYPE_VEHICLE {
-        return None;
+        return CompLookup::Gone;
     }
     let model_info = unsafe { *((entity + OFF_ENTITY_MODEL_INFO) as *const usize) };
     if !pool::readable(model_info, OFF_MODEL_INFO_VEH_TYPE + 1) {
-        return None;
+        return CompLookup::Unavailable;
     }
     let veh_type = unsafe { *((model_info + OFF_MODEL_INFO_VEH_TYPE) as *const u8) };
     let class_byte = unsafe { *((entity + OFF_VEH_CLASS_BYTE) as *const u8) };
     let class = classify_raw(Some(veh_type), Some(class_byte));
     if !class.is_road_or_bike() {
-        return None;
+        return CompLookup::Gone;
     }
     let entity_id = unsafe { *((entity + OFF_ENTITY_ID) as *const u32) };
     if (entity_id & VEH_ID_KIND_MASK) != VEH_ID_KIND_VEHICLE {
-        return None;
+        return CompLookup::Unavailable;
     }
     let steer_comp: extern "system" fn(u32) -> usize =
         unsafe { std::mem::transmute(base + VEH_STEER_COMP.0) };
     let comp = steer_comp(entity_id);
     if !pool::readable(comp, 0x30) {
-        return None;
+        return CompLookup::Unavailable;
     }
-    Some((class, entity_id, comp))
+    CompLookup::Ready(class, entity_id, comp)
 }
 
 /// Fetches one float value from `comp` via `veh_ci_fetch` (`0x04EC2DA0`).
@@ -478,7 +490,9 @@ pub fn read_inputs(veh: Guid) -> Option<DriverInputs> {
         // holds the title's native lock; `resolve_road_comp` checks readability
         // and enforces `Road | Bike`.
         unsafe {
-            let (_class, _id, comp) = resolve_road_comp(base, veh)?;
+            let CompLookup::Ready(_class, _id, comp) = resolve_road_comp(base, veh) else {
+                return None;
+            };
             let fn_steer: extern "system" fn(usize) -> f32 =
                 std::mem::transmute(base + VEH_GET_STEERING.0);
             let fn_thr: extern "system" fn(usize) -> f32 =
@@ -522,7 +536,7 @@ pub fn apply(m: &Mod, veh: Guid, inputs: DriverInputs) -> bool {
         // holds the native lock; no logging, allocation, or `m.call` occurs
         // inside this closure.
         unsafe {
-            let Some((class, entity_id, comp)) = resolve_road_comp(base, veh) else {
+            let CompLookup::Ready(class, entity_id, comp) = resolve_road_comp(base, veh) else {
                 return false;
             };
             if !st.defs_probed {
@@ -587,39 +601,109 @@ pub fn apply(m: &Mod, veh: Guid, inputs: DriverInputs) -> bool {
     applied
 }
 
-/// If `veh` was actively driven via `carinput`, writes neutral inputs once
-/// (`steer=0, throttle=0, brake=0, handbrake=leave_parked`) so `ci_resolve`
-/// clears stale/latched values. Does nothing if `veh` was not active.
-pub fn release(veh: Guid, leave_parked: bool, remove: bool) {
-    let was_active = {
-        let mut guard = STATES.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(map) = guard.as_mut() else {
-            return;
-        };
-        if remove {
-            map.remove(&veh).is_some_and(|st| st.active)
-        } else if let Some(st) = map.get_mut(&veh) {
-            let was = st.active;
-            st.active = false;
-            st.last_written = None;
-            was
-        } else {
-            false
-        }
-    };
-    if !was_active || !veh.is_some() || !available() {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleaseOutcome {
+    /// Neutral write ran on the live control component.
+    Written,
+    /// Entity is confirmed absent (or no longer a Road/Bike vehicle).
+    EntityGone,
+    /// Transient failure acquiring native context or resolving the component.
+    Retry,
+}
+
+#[inline]
+const fn neutral_vals(leave_parked: bool) -> [f32; 4] {
+    [0.0, 0.0, 0.0, if leave_parked { 1.0 } else { 0.0 }]
+}
+
+fn try_release_live(veh: Guid, vals: [f32; 4]) -> ReleaseOutcome {
+    if !veh.is_some() {
+        return ReleaseOutcome::EntityGone;
     }
-    let vals = [0.0, 0.0, 0.0, if leave_parked { 1.0 } else { 0.0 }];
-    let _ = pool::with_native_lock(|base| {
+    if !available() {
+        return ReleaseOutcome::Retry;
+    }
+    pool::with_native_lock(|base| {
         // SAFETY: `available()` verified all entry bytes; `resolve_road_comp`
         // re-checks that `veh` is still a live Road/Bike entity before writing.
         unsafe {
-            if let Some((_class, entity_id, _comp)) = resolve_road_comp(base, veh) {
-                write_four(base, entity_id, vals);
+            match resolve_road_comp(base, veh) {
+                CompLookup::Ready(_class, entity_id, _comp) => {
+                    write_four(base, entity_id, vals);
+                    ReleaseOutcome::Written
+                }
+                CompLookup::Gone => ReleaseOutcome::EntityGone,
+                CompLookup::Unavailable => ReleaseOutcome::Retry,
             }
         }
-    });
+    })
+    .unwrap_or(ReleaseOutcome::Retry)
+}
+
+fn needs_release(map: &mut HashMap<Guid, CarInputState>, veh: Guid, remove: bool) -> bool {
+    match map.get(&veh) {
+        Some(st) if st.active => true,
+        Some(_) => {
+            if remove {
+                map.remove(&veh);
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+fn finish_release(
+    map: &mut HashMap<Guid, CarInputState>,
+    veh: Guid,
+    remove: bool,
+    outcome: ReleaseOutcome,
+) {
+    match outcome {
+        ReleaseOutcome::Written | ReleaseOutcome::EntityGone => {
+            if remove {
+                map.remove(&veh);
+            } else if let Some(st) = map.get_mut(&veh) {
+                st.active = false;
+                st.last_written = None;
+            }
+        }
+        ReleaseOutcome::Retry => {
+            if let Some(st) = map.get_mut(&veh) {
+                st.last_written = None;
+            }
+        }
+    }
+}
+
+fn release_with(
+    states: &Mutex<Option<HashMap<Guid, CarInputState>>>,
+    veh: Guid,
+    leave_parked: bool,
+    remove: bool,
+    attempt: impl FnOnce(Guid, [f32; 4]) -> ReleaseOutcome,
+) -> bool {
+    let pending = {
+        let mut guard = states.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_mut().is_some_and(|map| needs_release(map, veh, remove))
+    };
+    if !pending {
+        return false;
+    }
+    let outcome = attempt(veh, neutral_vals(leave_parked));
+    let mut guard = states.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(map) = guard.as_mut() {
+        finish_release(map, veh, remove, outcome);
+    }
+    outcome != ReleaseOutcome::Retry
+}
+
+/// If `veh` was actively driven via `carinput`, writes neutral inputs once
+/// (`steer=0, throttle=0, brake=0, handbrake=leave_parked`) so `ci_resolve`
+/// clears stale/latched values. Retains the pending release on transient
+/// failure until a neutral write succeeds or the entity is confirmed gone.
+pub fn release(veh: Guid, leave_parked: bool, remove: bool) {
+    let _ = release_with(&STATES, veh, leave_parked, remove, try_release_live);
 }
 
 #[cfg(test)]
@@ -746,5 +830,87 @@ mod tests {
             handbrake: true,
         });
         assert_eq!(vals, [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn failed_release_retains_pending_state_until_retry_succeeds_or_entity_gone() {
+        let veh = Guid { low: 42, high: 7 };
+        let initial = CarInputState {
+            active: true,
+            engine_primed: true,
+            defs_probed: true,
+            last_written: Some([0.5, 0.8, 0.0, 0.0]),
+            ..Default::default()
+        };
+
+        // Fallback release (`remove = false`): transient failure keeps `active = true`,
+        // then retry succeeds and clears `active` while preserving probed metadata.
+        let states = Mutex::new(Some(HashMap::from([(veh, initial)])));
+        let mut attempts = Vec::new();
+        assert!(!release_with(&states, veh, true, false, |v, vals| {
+            attempts.push((v, vals));
+            ReleaseOutcome::Retry
+        }));
+        {
+            let guard = states.lock().unwrap();
+            let st = guard.as_ref().unwrap().get(&veh).unwrap();
+            assert!(st.active);
+            assert_eq!(st.last_written, None);
+            assert!(st.engine_primed);
+        }
+        assert!(release_with(&states, veh, false, false, |v, vals| {
+            attempts.push((v, vals));
+            ReleaseOutcome::Written
+        }));
+        assert_eq!(
+            attempts,
+            vec![(veh, [0.0, 0.0, 0.0, 1.0]), (veh, [0.0, 0.0, 0.0, 0.0])]
+        );
+        {
+            let guard = states.lock().unwrap();
+            let st = guard.as_ref().unwrap().get(&veh).unwrap();
+            assert!(!st.active);
+            assert!(st.engine_primed);
+            assert!(st.defs_probed);
+        }
+        // Once cleared, a further release is a no-op.
+        assert!(!release_with(&states, veh, false, false, |_, _| {
+            panic!("already released")
+        }));
+
+        // Takeover / retire release (`remove = true`): failed attempt keeps the handle
+        // tracked until retry writes neutral inputs or confirms the entity is gone.
+        let states = Mutex::new(Some(HashMap::from([(veh, initial)])));
+        assert!(!release_with(&states, veh, false, true, |_, _| {
+            ReleaseOutcome::Retry
+        }));
+        assert!(states.lock().unwrap().as_ref().unwrap().get(&veh).unwrap().active);
+        assert!(release_with(&states, veh, false, true, |v, vals| {
+            assert_eq!(v, veh);
+            assert_eq!(vals, [0.0, 0.0, 0.0, 0.0]);
+            ReleaseOutcome::Written
+        }));
+        assert!(!states.lock().unwrap().as_ref().unwrap().contains_key(&veh));
+        assert!(!release_with(&states, veh, false, true, |_, _| {
+            panic!("removed after successful release")
+        }));
+
+        // Confirmed gone also clears the pending release and drops the handle when `remove = true`.
+        let states = Mutex::new(Some(HashMap::from([(veh, initial)])));
+        assert!(!release_with(&states, veh, false, true, |_, _| {
+            ReleaseOutcome::Retry
+        }));
+        assert!(release_with(&states, veh, false, true, |_, _| {
+            ReleaseOutcome::EntityGone
+        }));
+        assert!(!states.lock().unwrap().as_ref().unwrap().contains_key(&veh));
+
+        // Inactive entry with `remove = true` is cleaned up without writing.
+        let inactive = CarInputState { active: false, engine_primed: true, ..Default::default() };
+        let states = Mutex::new(Some(HashMap::from([(veh, inactive)])));
+        assert!(!release_with(&states, veh, false, true, |_, _| {
+            panic!("inactive vehicle must not write neutral inputs")
+        }));
+        assert!(!states.lock().unwrap().as_ref().unwrap().contains_key(&veh));
     }
 }

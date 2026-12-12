@@ -3473,7 +3473,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     }
     let correction = vehicle_correction(target.x - at.x, target.y - at.y, gain, s.speed);
     let assist = if precise && (target.z-at.z).abs() <= 0.85
-        && crate::drive::unpack(s).is_some_and(|(_,braking)| !braking)
+        && crate::drive::braking(s) == Some(false)
         && let Some(w)=travel_window {
         cabin_forward_assist((target.x-at.x,target.y-at.y),w.owner,(w.actual.x,w.actual.y))
     } else { (0.0,0.0) };
@@ -3576,7 +3576,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
             let args=Args::new().guid(veh);
             let get=|native|m.call(native,&args).map(|r|r.bool());
             latch=cabin_latches(get(n::_IS_ENTITY_FROZEN),get(n::IS_ENTITY_STATIC),get(n::_IS_VEHICLE_BROUGHT_TO_HALT));
-            let braking=crate::drive::unpack(s).map(|(_,b)|b);
+            let braking=crate::drive::braking(s);
             let seat=game::player_ped(m).and_then(|me|world::seat_of(m,me,veh));
             if cabin_release_allowed(matches!(source, "shared" | "ambient_shared") && car_id!=0,seat,retired(veh)||crate::tp::busy(),braking) && world::screen_faded_in(m) {
                 // The velocity native alone cannot transition a frozen/static/halted body.
@@ -3617,7 +3617,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
             let mut released = 0u8;
             if active & 1 != 0 && m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(veh).bool(false)).is_some() { released |= 1; }
             if active & 2 != 0 && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true)).is_some() { released |= 2; }
-            if active & 4 != 0 && crate::drive::unpack(s).is_none_or(|(_, braking)| !braking)
+            if active & 4 != 0 && crate::drive::braking(s).is_none_or(|braking| !braking)
                 && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some() { released |= 4; }
             let woke = m.call(n::ACTIVATE_PHYSICS, &args).is_some();
             ambient_latches = Some((known, active, released, woke));
@@ -3704,7 +3704,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     let before_write = if cabin_report.is_some() && yaw_delta.is_some() && write_velocity { probe_velocity() } else { -1.0 };
     if write_last && write_velocity { dispatched = world::set_velocity(m, veh, v); }
     let can_push = ambient && !protect && fresh_owner && grounded
-        && crate::drive::unpack(s).is_none_or(|(_, braking)| !braking);
+        && crate::drive::braking(s).is_none_or(|braking| !braking);
     if let Some(mut burst) = p.ambient_burst.take() {
         let age = now.saturating_duration_since(burst.start);
         // Never carry a burst between vehicle handles or through occupancy,
@@ -3737,7 +3737,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
         let angle = yaw_delta.unwrap_or(0.0);
         let applied = if dispatched { probe_velocity() } else { -1.0 };
         if dispatched { p.cabin_write_probe = Some((veh, now)); }
-        let brake = crate::drive::unpack(s).map_or(-1, |(_, b)| i8::from(b));
+        let brake = crate::drive::braking(s).map_or(-1, i8::from);
         let assist_mps=assist.0.hypot(assist.1);
         let window_owner=travel_window.map_or(-1.0,|w|w.owner.0.hypot(w.owner.1));
         crate::stats::event(format!("ev=cabin_motion src={source} car={car_id} gap_m={error:.1} dz={:.1} actual_mps={:.1} travel_mps={:.1} cmd_mps={:.1} owner_mps={:.1} wake={} known={known} latch={latch} release={released} brake={brake} dispatch={} immediate_mps={applied:.1} before_write_mps={before_write:.1} yaw_deg={angle:.2} assist_mps={assist_mps:.2} window_owner_mps={window_owner:.1}",target.z-at.z,measured.map_or(-1.0,|r|r.x.hypot(r.y)),travel.map_or(-1.0,|r|r.x.hypot(r.y)),v.x.hypot(v.y),s.speed,u8::from(woke),u8::from(dispatched)));
