@@ -219,9 +219,11 @@ screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= fals
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
 ped = { set = log("ped.set"), face = log("ped.face") }
 me = function() return { id = 3 } end
+spectating = function() return watching end
 input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
+    NetworkGetPlayerIndexFromPed = function(e) return if e == 44 then 8 elseif e == 11 then 3 else -1 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
     GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
     IsPedInAnyVehicle = function(p) return p == 11 and in_car ~= nil end,

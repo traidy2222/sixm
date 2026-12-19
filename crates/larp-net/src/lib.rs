@@ -2234,6 +2234,71 @@ mod tests {
         assert_eq!(far.view().states.get(&ia).map(|(s, _)| s.seq), Some(1), "far only gets one a second");
     }
 
+    /// One who spectates is out of everyone's sight, a newcomer's too, and
+    /// gets every state of the one they watch however far; back in sight
+    /// when it ends.
+    #[test]
+    fn a_spectator_is_unseen_and_gets_the_watched_player_however_far() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let admin = Client::connect(&addr, "admin", Identity::generate().unwrap()).unwrap();
+        let target = Client::connect(&addr, "target", Identity::generate().unwrap()).unwrap();
+        let other = Client::connect(&addr, "other", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&admin, |v| v.players.len() == 2).id.unwrap();
+        let it = wait_for(&target, |v| v.players.len() == 2).id.unwrap();
+        wait_for(&other, |v| v.players.len() == 2);
+        let far = [server::RELEVANT + 500.0, 0.0, 0.0];
+        admin.send_state(PlayerState { seq: 1, pos: far, ..PlayerState::default() });
+        other.send_state(PlayerState { seq: 1, pos: [10.0, 0.0, 0.0], ..PlayerState::default() });
+        target.send_state(PlayerState { seq: 1, pos: [0.0; 3], ..PlayerState::default() });
+        assert!(wait_for(&other, |v| v.states.contains_key(&ia)).states.contains_key(&ia));
+        wait_for(&admin, |v| v.states.contains_key(&it));
+
+        // A game says it takes spectating; one from before it never does.
+        assert!(!handle.takes_spectate(ia));
+        admin.emit(world::SPECTATE_READY, Vec::new());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !handle.takes_spectate(ia) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.takes_spectate(ia) && !handle.takes_spectate(it));
+
+        assert!(!handle.spectate(ia, Some(ia)), "not themselves");
+        assert!(!handle.spectate(ia, Some(999)), "nobody");
+        assert!(!handle.spectate(999, Some(it)), "nobody");
+        assert_eq!(handle.spectating(ia), None);
+        assert!(handle.spectate(ia, Some(it)));
+        assert_eq!(handle.spectating(ia), Some(it));
+        for c in [&target, &other] {
+            let v = wait_for(c, |v| !v.players.contains_key(&ia));
+            assert!(!v.players.contains_key(&ia) && !v.states.contains_key(&ia), "{v:?}");
+        }
+        // However far, each state of the watched player comes as it is sent.
+        for seq in 2..=5 {
+            target.send_state(PlayerState { seq, pos: [seq as f32, 0.0, 0.0], ..PlayerState::default() });
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let seq_of = |v: &View| v.states.get(&it).map(|(s, _)| s.seq);
+        assert_eq!(seq_of(&wait_for(&admin, |v| seq_of(v) == Some(5))), Some(5), "the spectator gets every state");
+        // What the spectator's game sends goes to nobody.
+        admin.send_state(PlayerState { seq: 2, pos: [1.0, 0.0, 0.0], health: 50, ..PlayerState::default() });
+        let late = Client::connect(&addr, "late", Identity::generate().unwrap()).unwrap();
+        let vl = wait_for(&late, |v| v.players.len() == 2);
+        assert!(!vl.players.contains_key(&ia), "a newcomer doesn't see them: {vl:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        for c in [&target, &other, &late] {
+            assert!(!c.view().states.contains_key(&ia), "nothing of the spectator");
+        }
+        // Back in sight, for everyone, and heard again.
+        assert!(handle.spectate(ia, None));
+        assert_eq!(handle.spectating(ia), None);
+        for c in [&target, &other, &late] {
+            assert!(wait_for(c, |v| v.players.contains_key(&ia)).players.contains_key(&ia));
+        }
+        admin.send_state(PlayerState { seq: 3, pos: [1.0, 0.0, 0.0], ..PlayerState::default() });
+        assert!(wait_for(&other, |v| v.states.contains_key(&ia)).states.contains_key(&ia));
+    }
+
     /// Connections that never join don't keep anybody out, nor stay for ever:
     /// the longest waiting make way. Who is in stays in.
     #[test]
