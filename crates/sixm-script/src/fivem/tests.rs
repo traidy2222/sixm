@@ -2753,3 +2753,25 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn get_seat_ped_is_using_finds_driver_and_passenger_seats() {
+    let (vm, _) = vm_with("seat", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            local veh_of = { [1] = 10, [2] = 10 }
+            local seats = { [-1] = 1, [1] = 2 }
+            __fivem.game = {
+                GetVehiclePedIsIn = function(p) return veh_of[p] or 0 end,
+                GetVehicleMaxNumberOfPassengers = function() return 3 end,
+                GetPedInVehicleSeat = function(_, s) return seats[s] or 0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem("seat.lua", "GOT = { GetSeatPedIsUsing(1), GetSeatPedIsUsing(2), GetSeatPedIsUsing(3) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([-1, 1, -2]));
+}
