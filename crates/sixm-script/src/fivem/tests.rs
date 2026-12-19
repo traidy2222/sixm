@@ -2662,6 +2662,9 @@ fn entity_alpha_set_get_and_reset() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([255, 128, 255, 0, 255, 255]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
