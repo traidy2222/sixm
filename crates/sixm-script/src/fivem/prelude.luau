@@ -2486,6 +2486,15 @@ if game.DeleteEntity then
                     math.max(0, math.floor(tonumber(drawable) or 0)),
                     math.max(0, math.floor(tonumber(texture) or 0)),
                     math.clamp(math.floor(tonumber(palette) or 0), 0, 3),
+    local props = {}
+    if not game.SetPedPropIndex then
+        function SetPedPropIndex(ped, prop_id, drawable, texture)
+            if ped ~= nil and ped ~= 0 then
+                local slot = math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)
+                props[ped] = props[ped] or {}
+                props[ped][slot] = {
+                    math.max(0, math.floor(tonumber(drawable) or 0)),
+                    math.max(0, math.floor(tonumber(texture) or 0)),
                 }
             end
         end
@@ -2503,6 +2512,26 @@ if game.DeleteEntity then
     end
     if not game.GetPedPaletteVariation then
         function GetPedPaletteVariation(ped, comp) return get_comp(ped, comp, 3) end
+    if not game.ClearPedProp then
+        function ClearPedProp(ped, prop_id)
+            if props[ped] then
+                props[ped][math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)] = nil
+            end
+        end
+    end
+    if not game.GetPedPropIndex then
+        function GetPedPropIndex(ped, prop_id)
+            local p = props[ped]
+            local slot = math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)
+            return if p and p[slot] then p[slot][1] else -1
+        end
+    end
+    if not game.GetPedPropTextureIndex then
+        function GetPedPropTextureIndex(ped, prop_id)
+            local p = props[ped]
+            local slot = math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)
+            return if p and p[slot] then p[slot][2] else -1
+        end
     end
 end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
