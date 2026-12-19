@@ -26,7 +26,7 @@ mod policy;
 pub mod server;
 
 /// This build. Raised for every release: only a higher one replaces it.
-pub const BUILD: u32 = 195;
+pub const BUILD: u32 = 196;
 /// A test build of a pull request: `SIXM_TEST_BUILD` when it was built, `<number>-<short commit>`
 /// (CI's `test-build` label, `.github/workflows/test.yml`). None in a release. A test build never
 /// updates itself, neither to a release nor to a server's build, so the release can't replace
@@ -122,11 +122,13 @@ const OFF_FILE: &str = "no-update.txt";
 
 /// What the updater says while it is off.
 fn off_words() -> String {
+    if cfg!(not(windows)) { return "the Linux build doesn't update itself yet: download new releases by hand".into(); }
     if TEST_BUILD.is_some() { "a test build: updates stay off".into() } else { "updates are off (no-update.txt)".into() }
 }
 
 fn off(m: &Mod) -> bool {
-    TEST_BUILD.is_some() || m.data_dir().join(OFF_FILE).exists()
+    // The updater fetches and swaps sixm.dll; the Linux .so has no signed update yet.
+    cfg!(not(windows)) || TEST_BUILD.is_some() || m.data_dir().join(OFF_FILE).exists()
 }
 
 /// Whether FasterMP updates itself.
