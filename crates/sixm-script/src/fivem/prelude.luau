@@ -2373,6 +2373,23 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
         end
     end
 end
+if game.GetEntityPitch and game.GetEntityRoll then
+    function GetEntityUprightValue(e)
+        if game.DoesEntityExist and game.DoesEntityExist(e) ~= true then return 0.0 end
+        local p = tonumber(game.GetEntityPitch(e)) or 0.0
+        local r = tonumber(game.GetEntityRoll(e)) or 0.0
+        return math.clamp(math.cos(math.rad(p)) * math.cos(math.rad(r)), -1.0, 1.0)
+    end
+    function IsEntityUpright(e, angle)
+        if game.DoesEntityExist and game.DoesEntityExist(e) ~= true then return false end
+        local deg = tonumber(angle) or 90.0
+        return GetEntityUprightValue(e) >= math.cos(math.rad(math.clamp(deg, 0.0, 180.0)))
+    end
+    function IsEntityUpsidedown(e)
+        if game.DoesEntityExist and game.DoesEntityExist(e) ~= true then return false end
+        return GetEntityUprightValue(e) < 0.0
+    end
+end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.
     function IsPlayerPlaying(player)

@@ -878,6 +878,9 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntitySpeed` | `e` | Scalar game speed. | `GetEntitySpeed(e)` |
 | `GetEntityVelocity` | `e` | Velocity vector3. | `GetEntityVelocity(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
+| `GetEntityUprightValue` | `e` | Client. `cos(pitch) * cos(roll)` in `[-1, 1]` from `GetEntityPitch` and `GetEntityRoll` (`0` if missing). | `GetEntityUprightValue(veh)` |
+| `IsEntityUpright` | `e, angle?` | Client. Boolean: entity's upright value is at least `cos(angle)` (default `90`). | `IsEntityUpright(veh, 45.0)` |
+| `IsEntityUpsidedown` | `e` | Client. Boolean: `GetEntityUprightValue(e) < 0`. | `IsEntityUpsidedown(veh)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
 | `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |

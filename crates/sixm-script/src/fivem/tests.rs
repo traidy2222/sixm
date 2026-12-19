@@ -2753,3 +2753,26 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn entity_upright_value_and_checks_use_pitch_and_roll() {
+    let (vm, _) = vm_with("upright", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                DoesEntityExist = function(e) return e == 1 or e == 2 end,
+                GetEntityPitch = function(e) return 0.0 end,
+                GetEntityRoll = function(e) return if e == 1 then 0.0 else 180.0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "upright.lua",
+        "GOT = { GetEntityUprightValue(1), IsEntityUpright(1, 45), IsEntityUpsidedown(1), GetEntityUprightValue(2), IsEntityUpright(2, 45), IsEntityUpsidedown(2), IsEntityUpright(99, 90) }",
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([1, true, false, -1, false, true, false]));
+}
