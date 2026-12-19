@@ -238,7 +238,15 @@ fn car_clear_for_eviction(
         *unreadable_streak = None;
         return EvictCheck::RefusedLocal;
     }
-    let seats_empty = world::all_seats_empty(m, g);
+    let seats_empty = match world::all_seats_empty(m, g) {
+        // Only other games' NPCs seated by link: they go with the car.
+        Some(false) if npc_riders_may_go(
+            || puppets::only_npc_copies_aboard(m, g),
+            || world::model_of(m, g).is_none_or(crate::vehicle_looks::is_police_model),
+            || is_siren_on(m, g),
+        ) => Some(true),
+        other => other,
+    };
     if seats_empty == Some(false) {
         *unreadable_streak = None;
         return EvictCheck::RefusedSeatsOccupied;
@@ -286,6 +294,28 @@ fn unreadable_fallback_eligible(
         && !entering_this
         && local_d.is_some_and(|d| d.is_finite() && d > crate::background_room::CORE)
         && net_d.is_some_and(|d| d.is_finite() && d > crate::background_room::CORE)
+}
+
+/// Whether a car copy whose taken seats hold only other games' NPCs (seated
+/// by link) may still be taken for room: never a police car, nor one whose
+/// siren is on or unread (a chase keeps its cars).
+fn npc_riders_may_go(
+    only_npcs: impl FnOnce() -> Option<bool>,
+    police: impl FnOnce() -> bool,
+    siren: impl FnOnce() -> Option<bool>,
+) -> bool {
+    only_npcs() == Some(true) && !police() && siren() == Some(false)
+}
+
+#[test]
+fn a_car_copy_with_only_npc_riders_may_make_room_unless_it_is_police() {
+    let go = |only, police, siren| npc_riders_may_go(|| only, || police, || siren);
+    assert!(go(Some(true), false, Some(false)));
+    assert!(!go(Some(false), false, Some(false)), "a player or a local ped aboard");
+    assert!(!go(None, false, Some(false)), "an unread seat");
+    assert!(!go(Some(true), true, Some(false)), "police keep their cars");
+    assert!(!go(Some(true), false, Some(true)), "a siren on keeps the car");
+    assert!(!go(Some(true), false, None), "an unread siren keeps the car");
 }
 
 /// Returns `Some(true)` if the siren is on, `Some(false)` if confirmed off, and
@@ -676,6 +706,11 @@ struct Local {
     /// Our copy was taken away to make room for a player's car
     /// ([`make_room`]): not made again until then.
     room_until: Option<Instant>,
+    /// When the copy got its car this time (for how long it lived when taken
+    /// away to make room, and [`crate::background_room::MIN_AGE`]).
+    made_at: Option<Instant>,
+    /// Times taken away to make room for a moving car, for a longer hold each time.
+    room_taken: u32,
     /// Continuous unreadable-read streak for an eligible far parked copy.
     unreadable_streak: Option<UnreadableStreak>,
     owner_epoch: u32,
@@ -788,7 +823,7 @@ fn objects() -> std::sync::MutexGuard<'static, Objects> {
 #[cfg(test)]
 pub(crate) fn bind_for_test(net: &larp_net::NetObject, car: Guid) {
     let slot = Slot::Have { guid: car, model: net.model };
-    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, made_at: None, room_taken: 0, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
         received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
         looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() });
 }
@@ -1427,36 +1462,60 @@ fn make_traffic_room(
     }
     let mut taken = Vec::new();
     let mut outer_freed = 0usize;
+    let mut detail = Vec::new();
     for id in evict {
-        let Some(g) = take_for_room(m, &mut o, id, now) else { continue };
-        if copies.iter().find(|(_, cid)| *cid == id).is_some_and(|(d, _)| *d > PARKED_INNER) {
+        let Some((g, lived)) = take_for_room(m, &mut o, id, now) else { continue };
+        let d = copies.iter().find(|(_, cid)| *cid == id).map_or(f32::NAN, |(d, _)| *d);
+        if d > PARKED_INNER {
             outer_freed += 1;
         }
+        detail.push((id, d, lived));
         taken.push(g);
     }
     drop(o);
     if !taken.is_empty() {
         crate::background_room::record_evictions(&taken, now);
         crate::background_room::note_traffic_room_evictions(taken.len() as u64);
-        m.log(&format!("objects: {} traffic copies ({outer_freed} outer) taken away by make_traffic_room", taken.len()));
+        m.log(&format!("objects: {} traffic copies ({outer_freed} outer) taken away by make_traffic_room {}", taken.len(), taken_detail(detail)));
     }
     retire_taken(m, &taken);
     (taken.len(), outer_freed)
 }
 
 /// Takes copy `id`'s car off its slot, not to be made again for
-/// [`ROOM_HOLD`]; the car itself goes in [`retire_taken`], outside the lock.
-fn take_for_room(m: &Mod, o: &mut Objects, id: u32, now: Instant) -> Option<Guid> {
+/// [`ROOM_HOLD`], longer if it was taken before
+/// ([`crate::background_room::hold_for`]); the car itself goes in
+/// [`retire_taken`], outside the lock. Also gives how long it had lived.
+fn take_for_room(m: &Mod, o: &mut Objects, id: u32, now: Instant) -> Option<(Guid, Option<Duration>)> {
     let l = o.by_id.get_mut(&id)?;
     let g = l.slot.guid()?;
+    let lived = l.made_at.map(|t| now.saturating_duration_since(t));
+    if l.room_taken > 0 {
+        crate::background_room::note_taken_again(lived.is_some_and(|a| a < crate::background_room::AGAIN_WITHIN));
+    }
+    l.room_taken = l.room_taken.saturating_add(1);
     l.copied.stop_horn_and_reset_lights(m, g);
     l.slot = Slot::None;
+    l.made_at = None;
     l.copied = Default::default();
     l.looks_receiver = Default::default();
     l.paint_playback = Default::default();
-    l.room_until = Some(now + ROOM_HOLD);
+    l.room_until = Some(now + crate::background_room::hold_for(l.room_taken));
     l.unreadable_streak = None;
-    Some(g)
+    Some((g, lived))
+}
+
+/// What a room-making pass took, for its log line: a few ids with their
+/// distance and how long they had lived (s, `?` unknown), nearest first.
+fn taken_detail(mut taken: Vec<(u32, f32, Option<Duration>)>) -> String {
+    taken.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    // Bounded so the line stays under the server's 400 characters.
+    let m = |d: f32| if d.is_finite() { format!("{:.0}", d.clamp(0.0, 99_999.0)) } else { "?".to_owned() };
+    let near = taken.first().map_or_else(|| "?".to_owned(), |t| m(t.1));
+    let ids: Vec<String> = taken.iter().take(4).map(|(id, d, age)| {
+        format!("{id}@{}m/{}s", m(*d), age.map_or_else(|| "?".to_owned(), |a| a.as_secs().min(99_999).to_string()))
+    }).collect();
+    format!("nearest={near}m ids={}", ids.join(","))
 }
 
 fn retire_taken(m: &Mod, taken: &[Guid]) {
@@ -1585,13 +1644,17 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
             unread_allowed.insert(*id, (net.model, seats_unreadable, attach_unreadable, unreadable_for));
         }
         kinds.insert(*id, queue_kind(net, owner_driving, true, net_d));
-        Some(crate::background_room::Candidate { id: *id, distance, parked: is_parked })
+        let age = l.made_at.map(|t| now.saturating_duration_since(t));
+        Some(crate::background_room::Candidate { id: *id, distance, parked: is_parked, age })
     }).collect();
     let evict = crate::background_room::evictions(need, &candidates, crate::background_room::MARGIN, allowance);
     let (mut taken, mut freed, mut parked) = (Vec::new(), (0usize, 0usize), 0u64);
+    let mut detail = Vec::new();
     for id in evict {
         let slot = o.by_id.get(&id).map(|l| l.slot);
-        let Some(g) = take_for_room(m, &mut o, id, now) else { continue };
+        let Some((g, lived)) = take_for_room(m, &mut o, id, now) else { continue };
+        let d = candidates.iter().find(|c| c.id == id).map_or(f32::NAN, |c| c.distance);
+        detail.push((id, d, lived));
         if let Some((model, seats_unread, attach_unread, unreadable_for)) = unread_allowed.get(&id) {
             crate::background_room::note_refusal(crate::background_room::Refusal::UnreadOk);
             m.log(&format!(
@@ -1612,7 +1675,12 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
     if !taken.is_empty() {
         crate::background_room::record_evictions(&taken, now);
         crate::background_room::room_made(parked, taken.len() as u64 - parked);
-        m.log(&format!("objects: {} copies ({parked} parked) taken away to make room for nearer moving cars", taken.len()));
+        m.log(&format!(
+            "objects: {} copies ({parked} parked) taken away to make room for nearer moving cars, nearest waiting {:.0}m {}",
+            taken.len(),
+            need.first().copied().unwrap_or(f32::NAN).clamp(0.0, 99_999.0),
+            taken_detail(detail),
+        ));
     }
     retire_taken(m, &taken);
     freed
@@ -1798,7 +1866,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         let mut parked_original=None;
         if kept.is_none() && net.claims_local_parked(me,view.street_session) {
             let claimed = if net.is_traffic_vehicle() {
-                crate::traffic_vehicles::claim(m, net.tag, net.model, net.pos)
+                crate::traffic_vehicles::claim(m, net.tag, net.model, net.pos, crate::traffic_vehicles::seat_links(view))
             } else {
                 crate::parked::claim(m, net.tag, net.model, net.pos)
             };
@@ -1841,7 +1909,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, made_at: None, room_taken: 0, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
                 looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
         });
@@ -1864,6 +1932,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.looks_sender.on_leave_driver_seat();
             }
             l.local_sync.reset();
+        }
+        match (l.slot.guid().is_some(), l.made_at.is_some()) {
+            (true, false) => l.made_at = Some(Instant::now()),
+            (false, true) => l.made_at = None,
+            _ => {}
         }
         // Where it is: the owner's latest state, else where the server last had it.
         let motion = view.object_states.get(id)
@@ -2785,4 +2858,13 @@ mod spawn_tests {
         assert!(crate::vehicle_looks::is_police_model(0x006f_b871_5d52_8cae));
         assert!(crate::vehicle_looks::is_police_model(0xe72c_8698_3fef_4c16));
     }
+}
+
+#[test]
+fn a_room_line_names_a_few_copies_nearest_first_and_stays_short() {
+    let line = taken_detail(vec![(7, 140.4, Some(Duration::from_secs(41))), (3, 95.0, None), (9, 300.0, Some(Duration::from_secs(5)))]);
+    assert_eq!(line, "nearest=95m ids=3@95m/?s,7@140m/41s,9@300m/5s");
+    let many: Vec<_> = (0..50).map(|i| (u32::MAX - i, 1.0e30, Some(Duration::MAX))).collect();
+    let long = format!("objects: 4 copies (0 parked) taken away to make room for nearer moving cars, nearest waiting 120m {}", taken_detail(many));
+    assert!(long.len() < 400, "{} {long}", long.len());
 }

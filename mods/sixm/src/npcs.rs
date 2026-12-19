@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod, Vector3, game};
-use larp_net::{Client, EntityRef, Impact, ObjectKind, PlayerState, View, flags};
+use larp_net::{Client, EntityRef, Impact, ObjectKind, PlayerState, SeatLink, View, flags};
 
 use crate::{puppets, world};
 
@@ -76,6 +76,80 @@ const SEND_CAR_EVERY: Duration = Duration::from_millis(50);
 /// With no other player within this (m) of it, an entity is sent less often.
 const WATCHED: f32 = 100.0;
 const SEND_UNWATCHED_EVERY: Duration = Duration::from_millis(200);
+/// Someone seated in one of our shared cars: the car's object carries the
+/// motion, so their own state is only a heartbeat (and is sent at once when
+/// their seat or life changes).
+const SEND_SEATED_EVERY: Duration = Duration::from_millis(500);
+/// With seat links on, how long a driven car may go without being shared as
+/// its own object (`traffic_vehicles`, which scans every 500 ms) before its
+/// driver is shared the old way, carrying the car. Without this a car the
+/// object path refused (1,277 unreadable-seat refusals in 8.5 min live,
+/// 2026-12-19) was shared by neither path, and other games showed its car
+/// with nobody in it or not at all.
+const LEGACY_DRIVER_AFTER: Duration = Duration::from_secs(2);
+
+/// With seat links on, whether a driven car's driver is now shared the old
+/// way: only once the car has gone [`LEGACY_DRIVER_AFTER`] unshared as an
+/// object (`as_object`: shared, or asked to be). Records when it was first
+/// seen; a car shared as an object starts over.
+fn legacy_driver_due(first: &mut HashMap<Guid, Instant>, car: Guid, as_object: bool, now: Instant) -> bool {
+    if as_object {
+        first.remove(&car);
+        return false;
+    }
+    now.saturating_duration_since(*first.entry(car).or_insert(now)) >= LEGACY_DRIVER_AFTER
+}
+const SEND_SEATED_UNWATCHED_EVERY: Duration = Duration::from_secs(1);
+/// Most people shared seated in our cars per scan (500 ms): 16 a second, under
+/// the server's 20 seat changes a second per player.
+const MAX_NEW_SEATED_PER_SCAN: usize = 8;
+
+/// How often the state of one of our people is due.
+fn send_every(seated: bool, watched: bool, in_car: bool) -> Duration {
+    match (seated, watched, in_car) {
+        (true, true, _) => SEND_SEATED_EVERY,
+        (true, false, _) => SEND_SEATED_UNWATCHED_EVERY,
+        (false, false, _) => SEND_UNWATCHED_EVERY,
+        (false, true, true) => SEND_CAR_EVERY,
+        (false, true, false) => SEND_EVERY,
+    }
+}
+
+/// The object a person of ours sitting in `object` (the car's shared object,
+/// its owner, and whether it is moving traffic) is seated in: only our own
+/// traffic cars, and only with seat links on. Anything else keeps the old
+/// rules (a driver carries its car, a passenger is not shared).
+fn seat_parent_of(links: bool, me: u32, object: Option<(u32, u32, bool)>) -> Option<u32> {
+    let (id, owner, traffic) = object?;
+    (links && owner == me && traffic).then_some(id)
+}
+
+#[test]
+fn only_our_own_traffic_cars_seat_our_people_and_only_with_seat_links() {
+    let me = 3;
+    // Our traffic car's object, seat links on: seated in it (any seat).
+    assert_eq!(seat_parent_of(true, me, Some((40, me, true))), Some(40));
+    // Seat links off (switch off, no capability, or a server that dropped
+    // them): the old rules, exactly as before.
+    assert_eq!(seat_parent_of(false, me, Some((40, me, true))), None);
+    // Someone else's car, a parked car's object (old games would draw a second
+    // car under its driver), or a car with no object: the old rules.
+    assert_eq!(seat_parent_of(true, me, Some((40, 9, true))), None);
+    assert_eq!(seat_parent_of(true, me, Some((40, me, false))), None);
+    assert_eq!(seat_parent_of(true, me, None), None);
+}
+
+#[test]
+fn seated_people_send_a_heartbeat_and_the_rest_send_as_before() {
+    assert_eq!(send_every(true, true, true), SEND_SEATED_EVERY);
+    assert_eq!(send_every(true, false, true), SEND_SEATED_UNWATCHED_EVERY);
+    assert_eq!(send_every(false, true, true), SEND_CAR_EVERY);
+    assert_eq!(send_every(false, true, false), SEND_EVERY);
+    assert_eq!(send_every(false, false, true), SEND_UNWATCHED_EVERY);
+    assert_eq!(send_every(false, false, false), SEND_UNWATCHED_EVERY);
+    // New seated shares stay under the server's 20 seat changes a second.
+    assert!(MAX_NEW_SEATED_PER_SCAN as u128 * 1000 / SCAN_EVERY.as_millis() < 20);
+}
 
 fn share_radius() -> f32 {
     if traffic() { TRAFFIC_SHARE_RADIUS } else { SHARE_RADIUS }
@@ -141,6 +215,8 @@ struct Mine {
     /// Keep the GUID claimed until the server removes or transfers this ID.
     remove_requested: Option<Instant>,
     looks_sender: crate::vehicle_looks::LocalVehicleLooksTracker,
+    /// Seated in one of our cars' objects when last sent: (car object, seat).
+    seated: Option<(u32, i8)>,
 }
 
 impl Mine {
@@ -158,6 +234,12 @@ struct Npcs {
     next_tag: u32,
     /// Shares asked for, by tag: the ped and when.
     pending: HashMap<u32, (Guid, Instant, u64, [f32;3])>,
+    /// The seat link asked for with a pending share, by tag.
+    seated_pending: HashMap<u32, SeatLink>,
+    /// Driven cars seen while seat links are on, and since when: the car's
+    /// own object gets [`LEGACY_DRIVER_AFTER`] to take one before its driver
+    /// is shared the old way.
+    driven_since: HashMap<Guid, Instant>,
     /// Our shared NPCs, by object id.
     mine: BTreeMap<u32, Mine>,
     scanned: Option<Instant>,
@@ -1333,7 +1415,9 @@ fn delete_ambient(m: &Mod, g: Guid) -> bool {
     puppets::retired(g)
 }
 
-fn state_of(m: &Mod, g: Guid, seq: u32, time: u32) -> Option<PlayerState> {
+/// `link`: the shared object of the car `g` sits in, when it is seated there
+/// (any seat); `None` keeps the old rule that only a driver is sent in a car.
+fn state_of(m: &Mod, g: Guid, seq: u32, time: u32, link: Option<u32>) -> Option<PlayerState> {
     let c = game::coords(m, g)?;
     let v = world::velocity(m, g);
     let mut f = world::move_flags(m, g);
@@ -1361,6 +1445,21 @@ fn state_of(m: &Mod, g: Guid, seq: u32, time: u32) -> Option<PlayerState> {
         // A transient vehicle/seat lookup must not publish an on-foot sample
         // or turn a passenger into another network driver.
         let car = crate::low_fps::span("npc_vehicle", || world::vehicle_of(m, g))?;
+        if let Some(parent) = link {
+            // Seated in the car's object (SP01): the car carries the motion.
+            let seat = crate::low_fps::span("npc_seat", || world::seat_of(m, g, car))?;
+            let at = game::coords(m, car)?;
+            s.pos = [at.x, at.y, at.z];
+            s.heading = world::heading(m, car)?;
+            s.speed = world::speed(m, car);
+            s.velocity = [0.0; 3];
+            s.vehicle = world::model_of(m, car)?;
+            let driver = if seat == -1 { flags::DRIVER } else { 0 };
+            s.flags = flags::IN_VEHICLE | driver | (s.flags & flags::DEAD);
+            s.seat = seat;
+            s.seat_parent = parent;
+            return Some(s);
+        }
         if crate::low_fps::span("npc_seat", || world::seat_occupant(m, car, -1)) != Some(Some(g)) { return None; }
         let at = game::coords(m, car)?;
         let v = world::velocity(m, car);
@@ -1538,6 +1637,8 @@ fn leader_coverage(m: &Mod, view: &View, replicas: &RealizedPopulation, leader: 
                 let Some((s, received)) = state else { continue; };
                 if now.saturating_duration_since(*received) > REPLICA_MAX_AGE || s.flags & flags::DEAD != 0 { continue; }
                 if s.flags & flags::IN_VEHICLE == 0 { FOOT }
+                // Seated in a shared car: the car's object counts for it.
+                else if s.seat_parent != 0 || o.seat.is_some() { continue; }
                 else if s.flags & flags::DRIVER != 0 && s.vehicle != 0 { MOVING }
                 else { continue; }
             }
@@ -1655,6 +1756,22 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let object=&view.objects[id];
         let known=puppets::known_npc(*id);
         let pending=with(|s|s.pending.get(tag).copied());
+        if let Some(asked) = with(|s| s.seated_pending.get(tag).copied())
+            && let Some((guid, _, model, _)) = pending
+            && !known && *tag != 0 && model == object.model
+        {
+            // A seated share comes back where the car is, not where we asked.
+            with(|s| { s.pending.remove(tag); s.seated_pending.remove(tag); });
+            if !crate::traffic_vehicles::server_keeps_seats(asked, object.seat) {
+                crate::traffic_vehicles::note_server_without_seats(m);
+                client.remove_object(*id);
+                continue;
+            }
+            if world::model_of(m, guid) != Some(object.model) { client.remove_object(*id); continue; }
+            crate::traffic_vehicles::note_seated_shared();
+            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default(), seated: Some((asked.vehicle, asked.seat)) }));
+            continue;
+        }
         let candidate=pending.filter(|(_,_,model,pos)|puppets::ped_identity::original_share(*tag,known,*model,*pos,object.model,object.pos));
         if let Some((guid,_,_,_))=candidate {
             // Object id + source appearance, not a reused tag or recycled local handle.
@@ -1662,7 +1779,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             if actual==0 {continue}
             if actual!=object.model { client.remove_object(*id); continue; }
             with(|s|s.pending.remove(tag));
-            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
+            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default(), seated: None }));
             continue;
         }
         // Handed to us (its owner left): our clone is the real one now.
@@ -1687,7 +1804,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 }
                 world::release(m, guid);
                 with(|s| {
-                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
+                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default(), seated: None });
                     s.taken += 1;
                 });
                 m.log(&format!("npcs: object {id} handed to us; its clone runs on its own now"));
@@ -1702,16 +1819,21 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     }
     // Ours no more (the server took it away): forget it.
     with(|s| s.refresh_owned(&ours));
-    with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
+    with(|s| {
+        s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT);
+        let Npcs { pending, seated_pending, .. } = s;
+        seated_pending.retain(|tag, _| pending.contains_key(tag));
+    });
+    let links = crate::traffic_vehicles::seat_links(view) && traffic();
 
     let start = with(|s| *s.start.get_or_insert(now));
-    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested)).collect());
+    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested, x.seated)).collect());
     let request_remove = |id| {
         if with(|s| s.mine.get_mut(&id).is_some_and(|mine| mine.ask_remove(now))) {
             client.remove_object(id);
         }
     };
-    for (id, g, last_sent, dead_since, removing) in mine {
+    for (id, g, last_sent, dead_since, removing, was_seated) in mine {
         if removing.is_some() {
             request_remove(id);
             continue;
@@ -1741,24 +1863,41 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let dead = world::is_dead(m, g);
         let stale = dead && dead_since.is_some_and(|t| t.elapsed() > DEAD_KEEP);
         let car = crate::low_fps::span("npc_vehicle", || world::vehicle_of(m, g));
-        // In a car it is shared only as its driver, with traffic on.
-        let riding = car.is_some_and(|c| !traffic() || crate::low_fps::span("npc_seat", || world::ped_in_seat(m, c, -1)).is_some_and(|d| d != g));
+        // Seated in our own traffic car's object (any seat), with seat links.
+        let link = car.and_then(|c| seat_parent_of(links, me, crate::objects::object_id_for_vehicle(c)
+            .and_then(|vid| view.objects.get(&vid)).map(|o| (o.id, o.owner, o.is_traffic_vehicle()))));
+        let seat = link.and(car).and_then(|c| crate::low_fps::span("npc_seat", || world::seat_of(m, g, c)));
+        // In a car it is shared only as its driver, with traffic on, unless
+        // it is seated in the car's object.
+        let riding = link.is_none() && car.is_some_and(|c| !traffic() || crate::low_fps::span("npc_seat", || world::ped_in_seat(m, c, -1)).is_some_and(|d| d != g));
+        // Seated once, still in a car, but that car's object went (or seat
+        // links went off): it goes too, never on as a driver who carries a
+        // car (a second car under a new id in every other game).
+        let unseated = was_seated.is_some() && link.is_none() && car.is_some();
         // Distance-based migration belongs to the server. Removing an NPC
         // earlier here would also remove it for an observer right beside it.
-        if unwanted || stale || riding || quiet {
+        if unwanted || stale || riding || unseated || quiet {
             request_remove(id);
             continue;
         }
         if dead && dead_since.is_none() {
             with(|s| s.mine.get_mut(&id).map(|x| x.dead_since = Some(now)));
         }
-        let every = match car {
-            _ if !watched(view, at) => SEND_UNWATCHED_EVERY,
-            Some(_) => SEND_CAR_EVERY,
-            None => SEND_EVERY,
-        };
-        with(|s| s.mine.get_mut(&id).map(|x| x.driving = car.is_some()));
-        if view.vehicle_looks
+        let seated_now = link.zip(seat);
+        if link.is_some() && seated_now.is_none() {
+            // Its seat did not read: wait rather than send it on foot.
+            continue;
+        }
+        let every = send_every(seated_now.is_some(), watched(view, at), car.is_some());
+        // A change of seat, car or life is sent at once (and nothing else is:
+        // the server limits seat changes).
+        let changed = seated_now != was_seated || (dead && dead_since.is_none());
+        with(|s| s.mine.get_mut(&id).map(|x| {
+            x.driving = car.is_some() && seated_now.is_none();
+            if seated_now.is_some() || car.is_none() { x.seated = seated_now; }
+        }));
+        // Seated, its car's looks go under the car's own object.
+        if seated_now.is_none() && view.vehicle_looks
             && let Some(car) = car
             && let Some(car_model) = world::model_of(m, car)
             && let Some(mut sender) = with(|s| s.mine.get_mut(&id).map(|x| std::mem::take(&mut x.looks_sender)))
@@ -1767,12 +1906,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             crate::low_fps::span("npc_looks", || crate::vehicle_looks::drive_local(m, client, &mut sender, id, car, car_model, baseline, false));
             with(|s| s.mine.get_mut(&id).map(|x| x.looks_sender = sender));
         }
-        if last_sent.is_none_or(|t| t.elapsed() >= every) {
+        if changed || last_sent.is_none_or(|t| t.elapsed() >= every) {
             let seq = with(|s| {
                 s.seq = s.seq.wrapping_add(1);
                 s.seq
             });
-            if let Some(state) = crate::low_fps::span("npc_state", || state_of(m, g, seq, crate::net::sample_clock())) {
+            if let Some(state) = crate::low_fps::span("npc_state", || state_of(m, g, seq, crate::net::sample_clock(), link)) {
                 crate::low_fps::span("npc_send", || client.send_object_state(id, state));
             }
             with(|s| s.mine.get_mut(&id).map(|x| x.last_sent = Some(now)));
@@ -1827,9 +1966,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         && vehicle_leader_at.is_some_and(|p| in_authoritative_vehicle_scope(here, p, at));
     crate::parked::scan(m, client, view, together, quiet, &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot);
-    crate::traffic_vehicles::maintain_owned(m, client, view, player, quiet, traffic(), &seen_by_others);
+    let kept = crate::traffic_vehicles::maintain_owned(m, client, view, player, quiet, traffic(), &seen_by_others);
     if !together {
         return;
+    }
+    if links {
+        share_seated(m, client, player, &kept, &seen_by_others, now);
     }
     // People on foot.
     let mut walkers = street::Scan::default();
@@ -1865,7 +2007,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             continue;
         }
         let most = if traffic() { MAX_ALL - MAX_TRAFFIC } else { MAX_SHARED };
-        let full = with(|s| s.mine.values().filter(|x| !x.driving).count() + s.pending.len()) >= most;
+        let full = with(|s| s.mine.values().filter(|x| !x.driving && x.seated.is_none()).count() + s.pending.len()) >= most;
         if !seen_by_others(c) || c.distance(here) > share_radius() || world::is_dead(m, g) {
             continue;
         }
@@ -1918,6 +2060,16 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             }
             continue;
         }
+        // With seat links the car itself is shared (traffic_vehicles) and
+        // its driver is seated in it, never the driver carrying the car. A
+        // car that path does not take in time is shared the old way rather
+        // than not at all.
+        if links {
+            let as_object = crate::traffic_vehicles::pending_car(car) || crate::objects::object_id_for_vehicle(car).is_some();
+            if !with(|s| legacy_driver_due(&mut s.driven_since, car, as_object, now)) {
+                continue;
+            }
+        }
         let (driving, all) = with(|s| (s.mine.values().filter(|x| x.driving).count(), s.mine.len() + s.pending.len()));
         if !seen_by_others(c) || world::is_dead(m, driver) {
             continue;
@@ -1928,11 +2080,66 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
         new_moving += 1;
     }
+    with(|s| s.driven_since.retain(|car, _| cars.iter().any(|(_, g, _)| g == car)));
     crate::traffic_vehicles::scan_candidates(
         m, client, view, player, &cars, MAX_NEW_MOVING_PER_SCAN.saturating_sub(new_moving),
         &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot,
     );
+}
+
+/// Shares the people in our kept traffic cars (`kept`: object id, car) who
+/// are not shared yet, each seated in its car's object. Someone already shared
+/// (on foot, then got in) keeps its id: its next state carries the seat.
+fn share_seated(m: &Mod, client: &Client, player: Guid, kept: &[(u32, Guid)], seen: &dyn Fn(Vector3) -> bool, now: Instant) {
+    let mut added = 0;
+    for &(vehicle, car) in kept {
+        if added >= MAX_NEW_SEATED_PER_SCAN { break; }
+        if world::existence(m, car) != Some(true) { continue; }
+        let Some(at) = game::coords(m, car) else { continue };
+        if !seen(at) { continue; }
+        // Every slot when the car has no seat layout (a count of -1).
+        let Ok((count, _)) = world::seat_upper_of(m, car) else { continue };
+        let heading = world::heading(m, car).unwrap_or(0.0);
+        for seat in -1..count {
+            if added >= MAX_NEW_SEATED_PER_SCAN { break; }
+            let Some(Some(ped)) = world::seat_occupant(m, car, seat) else { continue };
+            if is_shared(ped) || world::is_dead(m, ped) { continue; }
+            if crate::traffic_vehicles::free_occupant(m, ped, Some(player)) != Some(true) { continue; }
+            if with(|s| s.mine.len() + s.pending.len()) >= MAX_ALL { return; }
+            let Some(model) = world::model_of(m, ped).filter(|&md| md != 0) else { continue };
+            let link = SeatLink { vehicle, seat: seat as i8 };
+            let tag = with(|s| {
+                s.next_tag = s.next_tag.wrapping_add(1).max(1);
+                s.pending.insert(s.next_tag, (ped, now, model, [at.x, at.y, at.z]));
+                s.seated_pending.insert(s.next_tag, link);
+                s.shared += 1;
+                s.next_tag
+            });
+            // Which of the model's people this is, as for people on foot.
+            let preset = person_preset(ped);
+            client.share_person_seated(ObjectKind::Ped, model, [at.x, at.y, at.z], heading, tag, preset, Some(link));
+            added += 1;
+        }
+    }
+}
+
+/// The preset key a shared person carries, on foot or seated: which of the
+/// model's people it is. None when it can't be read or the game has none.
+fn person_preset(ped: Guid) -> Option<u32> {
+    share_preset(crate::outfit::preset_of(ped))
+}
+
+fn share_preset(read: Option<Option<u32>>) -> Option<u32> {
+    read.flatten().filter(|&k| k != 0)
+}
+
+#[test]
+fn seated_and_on_foot_people_carry_the_same_preset() {
+    assert_eq!(share_preset(Some(Some(0xdc7e_739b))), Some(0xdc7e_739b));
+    assert_eq!(share_preset(Some(Some(0))), None);
+    assert_eq!(share_preset(Some(None)), None);
+    assert_eq!(share_preset(None), None);
 }
 
 fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
@@ -1943,7 +2150,7 @@ fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: In
         s.next_tag
     });
     // Which of the model's people this is, so the others see the same person.
-    let preset = crate::outfit::preset_of(g).flatten().filter(|&k| k != 0);
+    let preset = person_preset(g);
     client.share_person(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag, preset);
 }
 
@@ -2304,7 +2511,7 @@ mod tests {
         let mut npcs = Npcs::default();
         npcs.mine.insert(7, Mine {
             driving: false, guid, last_sent: None, dead_since: None, remove_requested: None,
-            looks_sender: Default::default(),
+            looks_sender: Default::default(), seated: None,
         });
         assert!(npcs.mine.get_mut(&7).unwrap().ask_remove(now));
         assert!(!npcs.mine.get_mut(&7).unwrap().ask_remove(now + Duration::from_secs(1)));
@@ -2416,4 +2623,18 @@ mod tests {
         assert_eq!(authority(&two, [900.0, 0.0, 0.0]), Some(2));
         assert_eq!(authority(&two, [-900.0, 0.0, 0.0]), Some(1));
     }
+}
+
+#[test]
+fn a_driven_car_the_object_path_does_not_take_is_shared_the_old_way_after_a_while() {
+    let mut first = HashMap::new();
+    let car = Guid { low: 7, high: 0 };
+    let t0 = Instant::now();
+    // The object path gets four scans first.
+    assert!(!legacy_driver_due(&mut first, car, false, t0));
+    assert!(!legacy_driver_due(&mut first, car, false, t0 + LEGACY_DRIVER_AFTER - Duration::from_millis(1)));
+    assert!(legacy_driver_due(&mut first, car, false, t0 + LEGACY_DRIVER_AFTER));
+    // Taken as an object: never the old way, and the clock starts over.
+    assert!(!legacy_driver_due(&mut first, car, true, t0 + LEGACY_DRIVER_AFTER));
+    assert!(!legacy_driver_due(&mut first, car, false, t0 + LEGACY_DRIVER_AFTER * 2));
 }

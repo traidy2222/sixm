@@ -1,4 +1,4 @@
-//! Driverless moving traffic shared as first-class vehicle objects (`TRAFFIC_TAG`).
+//! Moving traffic shared as first-class vehicle objects (`TRAFFIC_TAG`).
 //!
 //! Distant ambient traffic moves without a driver ped until it comes within
 //! roughly 70-100 m of a player. When both client and server negotiate
@@ -12,6 +12,14 @@
 //! representations never exist at once). Followers steer the driverless copies
 //! through `objects::steer_copy` and retire matching local ambient driverless
 //! duplicates under narrow, fail-closed checks.
+//!
+//! With seat links (the same switch and capability; the server checks every
+//! link, see `larp_net::SeatLink`), cars an NPC drives are shared the same way
+//! and their driver and passengers are shared by [`crate::npcs`] as separate
+//! people seated in the car's object. The car then keeps its one object id
+//! for life: when a driver appears in a driverless car, when the driver gets
+//! out or dies, when the car stops or parks, and when it drives off again.
+//! Nothing is removed and shared anew in those cases.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -26,9 +34,11 @@ use larp_net::{
 
 use crate::{objects, parked, puppets, world};
 
-/// Most driverless moving traffic vehicles this client shares at once
-/// (bounded below the server's `MAX_TRAFFIC_EACH = 64`).
-pub(crate) const MAX_SHARED_TRAFFIC: usize = 32;
+/// Most moving traffic vehicles this client shares at once, driverless and
+/// NPC-driven together (they were 32 driverless plus up to 40 legacy NPC
+/// drivers' cars before seat links). Kept below the server's
+/// `MAX_TRAFFIC_EACH = 64` with room for grants still in flight.
+pub(crate) const MAX_SHARED_TRAFFIC: usize = 56;
 /// Most local duplicate driverless moving cars removed in one scan.
 const CLEAR_MOST: usize = 10;
 /// Minimum speed (m/s) across two consecutive scans before a driverless car
@@ -66,6 +76,38 @@ pub fn active(view: &View) -> bool {
 
 pub(crate) fn active_with(switch_on: bool, mod_bits: u32) -> bool {
     switch_on && mod_bits & larp_net::world::SHARED_TRAFFIC_VEHICLES != 0
+}
+
+/// Whether NPC-driven cars are shared as vehicle objects with their people
+/// seated in them (seat links). The same switch and capability as [`active`],
+/// unless this connection's server showed it does not keep seat links.
+pub fn seat_links(view: &View) -> bool {
+    seat_links_with(active(view), with(|s| s.seats_refused))
+}
+
+pub(crate) fn seat_links_with(active: bool, seats_refused: bool) -> bool {
+    active && !seats_refused
+}
+
+/// What a granted share of a seated person says about the server: a server
+/// that keeps seat links answers with the link it admitted (it refuses a link
+/// it cannot admit and sends no object at all). A build of the first
+/// shared-traffic change alone advertises the same capability but drops the
+/// link, and it would relay the person as a driver who carries a car: a
+/// second car on top of the shared one in every other game.
+pub(crate) fn server_keeps_seats(asked: larp_net::SeatLink, granted: Option<larp_net::SeatLink>) -> bool {
+    granted == Some(asked)
+}
+
+/// This connection's server dropped a seat link: stop sharing seated people
+/// and NPC-driven cars as objects until the next connection (the old
+/// driver-carries-car path takes them again).
+pub(crate) fn note_server_without_seats(m: &Mod) {
+    let first = with(|s| !std::mem::replace(&mut s.seats_refused, true));
+    if first {
+        m.log("ev=traffic_vehicles seat_links=off why=server_dropped_link");
+        crate::stats::event("ev=traffic_vehicles seat_links=off why=server_dropped_link".to_owned());
+    }
 }
 
 pub fn set_enabled(on: bool) -> String {
@@ -115,6 +157,118 @@ pub(crate) enum UnreadableKind {
     Attachment,
     Seats,
     CoordsOrHeading,
+}
+
+/// Which seat read left a car's people unknown (an `Unreadable(Seats)`
+/// refusal), so the log tells the cases apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeatsUnread {
+    /// `IS_VEHICLE_SEAT_FREE(car, -1)` failed.
+    Driver,
+    /// The passenger count failed or was below `-1` ([`world::SeatBoundMiss::Count`]).
+    Count,
+    /// The passenger count was `-1` and the model was not loaded yet.
+    ModelNotReady,
+    /// The passenger count was `-1` and the model's seat count was unreadable.
+    ModelSeats,
+    /// One `GET_PED_IN_VEHICLE_SEAT` failed.
+    Seat,
+    /// A rider's checks (player, mission, population type) failed.
+    Rider,
+}
+
+impl From<world::SeatBoundMiss> for SeatsUnread {
+    fn from(miss: world::SeatBoundMiss) -> Self {
+        match miss {
+            world::SeatBoundMiss::Count => Self::Count,
+            world::SeatBoundMiss::ModelNotReady => Self::ModelNotReady,
+            world::SeatBoundMiss::ModelSeats => Self::ModelSeats,
+        }
+    }
+}
+
+/// Why someone aboard is not one of the game's own free people, so the car
+/// is not shared (an `Occupied` refusal; the car stays the old path's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RiderRefusal {
+    /// Our player, a puppet, one of ours, or a person already shared.
+    Ours,
+    /// `IS_PED_A_PLAYER`.
+    Player,
+    /// `IS_ENTITY_A_MISSION_ENTITY`.
+    Mission,
+    /// Population type 7 (a player's) or 8 and up (a script's).
+    Script,
+}
+
+/// Owner side: how the seats of the cars a scan looked at were read. A car
+/// is counted at most once per [`SEAT_NOTE_EVERY`] (it is asked again on
+/// every scan; the counters say how many cars, not how many scans).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeatCounters {
+    /// Cars whose passenger count was `-1`, read through all 16 seat slots.
+    pub layout_fallback: u64,
+    pub unread_driver: u64,
+    pub unread_count: u64,
+    pub unread_model_wait: u64,
+    pub unread_model_seats: u64,
+    pub unread_seat: u64,
+    pub unread_rider: u64,
+    pub rider_ours: u64,
+    pub rider_player: u64,
+    pub rider_mission: u64,
+    pub rider_script: u64,
+}
+
+impl SeatCounters {
+    pub(crate) fn bump_unread(&mut self, why: SeatsUnread) {
+        match why {
+            SeatsUnread::Driver => self.unread_driver += 1,
+            SeatsUnread::Count => self.unread_count += 1,
+            SeatsUnread::ModelNotReady => self.unread_model_wait += 1,
+            SeatsUnread::ModelSeats => self.unread_model_seats += 1,
+            SeatsUnread::Seat => self.unread_seat += 1,
+            SeatsUnread::Rider => self.unread_rider += 1,
+        }
+    }
+
+    pub(crate) fn bump_rider(&mut self, why: RiderRefusal) {
+        match why {
+            RiderRefusal::Ours => self.rider_ours += 1,
+            RiderRefusal::Player => self.rider_player += 1,
+            RiderRefusal::Mission => self.rider_mission += 1,
+            RiderRefusal::Script => self.rider_script += 1,
+        }
+    }
+
+    /// One short line (well under the stats' 400 characters).
+    pub(crate) fn summary(&self) -> String {
+        [
+            ("layout_fallback", self.layout_fallback),
+            ("unread_driver", self.unread_driver),
+            ("unread_count", self.unread_count),
+            ("unread_model_wait", self.unread_model_wait),
+            ("unread_model_seats", self.unread_model_seats),
+            ("unread_seat", self.unread_seat),
+            ("unread_rider", self.unread_rider),
+            ("rider_ours", self.rider_ours),
+            ("rider_player", self.rider_player),
+            ("rider_mission", self.rider_mission),
+            ("rider_script", self.rider_script),
+        ]
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+}
+
+/// A car's seat refusal (or seat fallback) is counted at most this often.
+pub(crate) const SEAT_NOTE_EVERY: Duration = Duration::from_secs(60);
+
+/// Pure: whether a seat note for a car last noted at `last` counts at `now`.
+pub(crate) fn seat_note_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= SEAT_NOTE_EVERY)
 }
 
 /// Which native read failed on the receiving side (`objects.rs`).
@@ -328,6 +482,10 @@ impl Receiving {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counters {
     driverless_shared: u64,
+    /// Seat links: cars shared with someone at the wheel.
+    driven_shared: u64,
+    /// Seat links: people shared seated in our cars.
+    seated_shared: u64,
     copies_created: u64,
     duplicates_removed: u64,
     /// Owner side: candidates refused for sharing.
@@ -335,6 +493,8 @@ struct Counters {
     /// Follower side: local duplicates of a remote copy left in place.
     dup_refusals: Refusals,
     receiving: Receiving,
+    /// Owner side: how candidates' seats were read (`ev=traffic_seats`).
+    seats: SeatCounters,
 }
 
 impl Counters {
@@ -347,6 +507,12 @@ impl Counters {
                 "shared={} copies={} dups_removed={}",
                 self.driverless_shared, self.copies_created, self.duplicates_removed
             ),
+            [("driven", self.driven_shared), ("seated", self.seated_shared)]
+                .into_iter()
+                .filter(|(_, n)| !nonzero || *n != 0)
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect::<Vec<_>>()
+                .join(" "),
             self.refusals.summary_with("", nonzero),
             self.dup_refusals.summary_with("dup_", nonzero),
             self.receiving.summary(nonzero),
@@ -426,7 +592,11 @@ struct State {
     pending: HashMap<u32, (Guid, Instant, u64, [f32; 3])>,
     remove_requested: HashMap<u32, Instant>,
     handoff_cooldown: HashMap<Guid, Instant>,
+    /// This connection's server dropped a seat link ([`server_keeps_seats`]).
+    seats_refused: bool,
     moving: MovingTracker,
+    /// When each car's seat refusal or seat fallback was last counted.
+    seat_noted: HashMap<Guid, Instant>,
     counters: Counters,
     last_logged: Counters,
     last_log_at: Option<Instant>,
@@ -510,12 +680,18 @@ pub fn clear() {
         s.pending.clear();
         s.remove_requested.clear();
         s.handoff_cooldown.clear();
+        s.seats_refused = false;
         s.moving.clear();
+        s.seat_noted.clear();
     });
 }
 
 pub fn pending_car(g: Guid) -> bool {
     with(|s| s.pending.values().any(|(car, ..)| *car == g))
+}
+
+pub(crate) fn note_seated_shared() {
+    with(|s| s.counters.seated_shared += 1);
 }
 
 pub(crate) fn note_copy_created() {
@@ -551,7 +727,9 @@ fn matches_request(model: u64, pos: [f32; 3], grant_model: u64, grant_pos: [f32;
 }
 
 /// Redeems an owner's local vehicle handle for a `TRAFFIC_TAG` grant.
-pub fn claim(m: &Mod, tag: u32, model: u64, pos: [f32; 3]) -> parked::Claim {
+/// With `seat_links` an NPC already at the wheel is no reason to refuse: the
+/// car is bound first and its people are shared seated in it afterwards.
+pub fn claim(m: &Mod, tag: u32, model: u64, pos: [f32; 3], seat_links: bool) -> parked::Claim {
     let Some((g, _, asked, at)) = with(|s| s.pending.get(&tag).copied()) else {
         return parked::Claim::Reject;
     };
@@ -573,7 +751,8 @@ pub fn claim(m: &Mod, tag: u32, model: u64, pos: [f32; 3]) -> parked::Claim {
             // reject the driverless vehicle grant so legacy `npcs.rs` shares the
             // driver without two simultaneous shared representations.
             let player = game::player_ped(m);
-            if let Some(Some(driver)) = world::seat_occupant(m, g, -1)
+            if !seat_links
+                && let Some(Some(driver)) = world::seat_occupant(m, g, -1)
                 && !is_player_or_puppet(m, driver, player)
             {
                 with(|s| s.pending.remove(&tag));
@@ -625,6 +804,20 @@ pub(crate) struct CandidateReads {
     pub driver_free: Option<bool>,
     /// Each seat (`-1..count`): `Some(true)` empty, `Some(false)` occupied, `None` unread.
     pub seats: Option<Vec<Option<bool>>>,
+    /// Seat links are on: a car NPCs sit in may be shared too, still or moving.
+    pub seated_mode: bool,
+    /// Seated mode only: `Some(true)` when every occupied seat holds one of the
+    /// game's own people nothing of ours claims (no player, puppet, mission
+    /// ped or person already shared on the old driver path), `Some(false)`
+    /// when one does not, `None` when a read failed. `Some(true)` for an
+    /// empty car.
+    pub npc_aboard: Option<bool>,
+    /// Which seat read failed, when one did (for the counters only).
+    pub seats_unread: Option<SeatsUnread>,
+    /// Why someone aboard is not a free NPC, when `npc_aboard == Some(false)`.
+    pub rider_refused: Option<RiderRefusal>,
+    /// The passenger count was `-1`: all 16 seat slots were read instead.
+    pub layout_fallback: bool,
 }
 
 impl CandidateReads {
@@ -636,7 +829,9 @@ impl CandidateReads {
 
 /// Pure fail-closed check: only a confirmed non-mission, ambient (pop 4/6),
 /// unattached, non-towing, non-player, unentered, unbound, moving road car
-/// with every seat empty qualifies.
+/// with every seat empty qualifies. In seated mode a car the game's own
+/// people sit in qualifies as well (see [`CandidateReads::npc_aboard`]),
+/// moving or not: its occupants are shared seated in it.
 pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), RefusalReason> {
     if r.claimed_or_tracked || r.binding_copy {
         return Err(RefusalReason::Binding);
@@ -658,8 +853,12 @@ pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), Refu
     // Speed first: a still car belongs to parked.rs and is not a refusal, so
     // the counters below only ever count moving cars (a parked bike or a
     // parked mission car is not counted again every scan).
+    // In seated mode a still car with a driver is traffic waiting (at a
+    // light, in a jam); a still car with a free driver seat is parked.rs'.
+    let driven = r.seated_mode && r.driver_free == Some(false);
     match r.speed {
         Some(v) if v.is_finite() && v > MOVING_MIN_SPEED => {}
+        Some(v) if v.is_finite() && driven => {}
         Some(v) if v.is_finite() => return Err(RefusalReason::NotMoving),
         _ => return Err(RefusalReason::Unreadable(UnreadableKind::Speed)),
     }
@@ -694,11 +893,16 @@ pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), Refu
     // and every empty moving one with type 6 (3990 of 3990).
     match r.driver_free {
         Some(true) => {}
+        Some(false) if r.seated_mode => {}
         Some(false) => return Err(RefusalReason::Occupied),
         None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
     }
     match r.population_type {
         Some(4 | 6) => {}
+        // A driven car (the census saw type 5 on them) is shared as the old
+        // driver path shared its driver: anything but a player's (7) or a
+        // script's (8 and up); the mission check above already ran.
+        Some(t) if driven && (0..7).contains(&t) => {}
         Some(_) => return Err(RefusalReason::Excluded(ExcludedKind::Population)),
         None => return Err(RefusalReason::Unreadable(UnreadableKind::PopulationType)),
     }
@@ -715,6 +919,14 @@ pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), Refu
     };
     for &empty in seats {
         match empty {
+            Some(true) => {}
+            Some(false) if r.seated_mode => {}
+            Some(false) => return Err(RefusalReason::Occupied),
+            None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
+        }
+    }
+    if r.seated_mode {
+        match r.npc_aboard {
             Some(true) => {}
             Some(false) => return Err(RefusalReason::Occupied),
             None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
@@ -774,6 +986,9 @@ pub(crate) struct OwnedDriverReads {
     /// `Some(true)` if any seat holds a player or puppet, `Some(false)` if none,
     /// `None` if any seat or passenger count could not be read.
     pub any_player_aboard: Option<bool>,
+    /// Seat links are on: an NPC driver is shared seated in this car, so the
+    /// car keeps its object (and id) instead of handing off to `npcs.rs`.
+    pub seat_links: bool,
 }
 
 /// Pure decision for what happens when an owned driverless traffic vehicle gains
@@ -790,6 +1005,9 @@ pub(crate) fn driver_appeared_action(r: &OwnedDriverReads) -> DriverTransition {
         return DriverTransition::Keep;
     }
     match r.driver_seat {
+        // The same rule as an empty car's: kept while watched, whoever drives.
+        SeatRead::Npc if r.seat_links && (!r.active || r.quiet || !r.seen) => DriverTransition::DropUnwatched,
+        SeatRead::Npc if r.seat_links => DriverTransition::Keep,
         SeatRead::Npc => DriverTransition::HandOffToNpcDriver,
         SeatRead::Empty if !r.active || r.quiet || !r.seen => DriverTransition::DropUnwatched,
         SeatRead::Empty => DriverTransition::Keep,
@@ -879,6 +1097,32 @@ fn is_in_memory_claimed(car: Guid) -> bool {
         || pending_car(car)
 }
 
+/// Whether `ped`, sitting in a car we may share, is one of the game's own
+/// people nothing of ours claims; `None` when a read failed.
+pub(crate) fn free_occupant(m: &Mod, ped: Guid, player: Option<Guid>) -> Option<bool> {
+    rider_check(m, ped, player).map(|r| r.is_ok())
+}
+
+/// [`free_occupant`] with the reason a rider is not free; `None` when a
+/// read failed.
+pub(crate) fn rider_check(m: &Mod, ped: Guid, player: Option<Guid>) -> Option<Result<(), RiderRefusal>> {
+    if player == Some(ped) || puppets::is_puppet(ped) || crate::is_ours(ped) || objects::is_object(ped)
+        || crate::npcs::is_shared(ped)
+    {
+        return Some(Err(RiderRefusal::Ours));
+    }
+    if m.call(n::IS_PED_A_PLAYER, &Args::new().guid(ped)).map(|r| r.bool())? {
+        return Some(Err(RiderRefusal::Player));
+    }
+    if m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(ped)).map(|r| r.bool())? {
+        return Some(Err(RiderRefusal::Mission));
+    }
+    // The player reads 7 and a script's ped 8 (`npcs::made_by_a_script`).
+    let population = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(ped)).map(|r| r.int())?;
+    Some(if population < 7 { Ok(()) } else { Err(RiderRefusal::Script) })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_candidate(
     m: &Mod,
     car: Guid,
@@ -886,6 +1130,8 @@ fn read_candidate(
     player_car: Option<Option<Guid>>,
     entering_car: Option<Option<Guid>>,
     known_model: Option<u64>,
+    seated_mode: bool,
+    player: Option<Guid>,
 ) -> CandidateReads {
     // Pure in-memory guards first: skip all native calls whenever possible.
     let claimed_or_tracked = is_in_memory_claimed(car);
@@ -915,6 +1161,11 @@ fn read_candidate(
         has_trailer: None,
         driver_free: None,
         seats: None,
+        seated_mode,
+        npc_aboard: None,
+        seats_unread: None,
+        rider_refused: None,
+        layout_fallback: false,
     };
     if claimed_or_tracked || protected_or_used || player_vehicle || entering != Some(false) {
         return r;
@@ -937,7 +1188,17 @@ fn read_candidate(
     // car costs one read and is never counted as a refusal.
     r.speed = m.call(n::GET_ENTITY_SPEED, &Args::new().guid(car)).map(|v| v.float());
     if !r.speed.is_some_and(|v| v.is_finite() && v > MOVING_MIN_SPEED) {
-        return r;
+        // In seated mode a still car may still be traffic, if someone drives it.
+        if !seated_mode || !r.speed.is_some_and(f32::is_finite) {
+            return r;
+        }
+        r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
+        if r.driver_free.is_none() {
+            r.seats_unread = Some(SeatsUnread::Driver);
+        }
+        if r.driver_free != Some(false) {
+            return r;
+        }
     }
 
     // Cached model-class checks (fail-closed; only confirmed results are cached).
@@ -963,12 +1224,18 @@ fn read_candidate(
         return r;
     }
     // Driver seat before population type (see `qualifies_driverless_moving`).
-    r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
-    if r.driver_free != Some(true) {
+    if r.driver_free.is_none() {
+        r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
+        if r.driver_free.is_none() {
+            r.seats_unread = Some(SeatsUnread::Driver);
+        }
+    }
+    let driven = seated_mode && r.driver_free == Some(false);
+    if r.driver_free != Some(true) && !driven {
         return r;
     }
     r.population_type = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(car)).map(|v| v.int());
-    if !matches!(r.population_type, Some(4 | 6)) {
+    if !(matches!(r.population_type, Some(4 | 6)) || driven && r.population_type.is_some_and(|t| (0..7).contains(&t))) {
         return r;
     }
     r.attached = is_attached(m, car);
@@ -982,21 +1249,76 @@ fn read_candidate(
         return r;
     }
 
-    r.seats = m
-        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
-        .and_then(|v| world::capped_passengers(v.int()))
-        .map(|count| {
-            let mut out = Vec::with_capacity((count + 1) as usize);
-            for seat in -1..count {
-                let empty = world::seat_occupant(m, car, seat).map(|who| who.is_none());
-                out.push(empty);
-                if empty != Some(true) {
-                    break;
-                }
-            }
-            out
-        });
+    // A passenger count of -1 (no seat layout on this car) used to leave
+    // the whole car unreadable on every scan: read all 16 slots instead.
+    let upper = match world::seat_upper_of(m, car) {
+        Ok((upper, fallback)) => {
+            r.layout_fallback = fallback;
+            upper
+        }
+        Err(miss) => {
+            r.seats_unread = Some(miss.into());
+            return r;
+        }
+    };
+    let (seats, aboard) = read_seats(upper, seated_mode, |seat| world::seat_occupant(m, car, seat), |ped| {
+        rider_check(m, ped, player)
+    });
+    r.seats = Some(seats);
+    match aboard {
+        Aboard::Free => r.npc_aboard = seated_mode.then_some(true),
+        Aboard::Refused(why) => {
+            r.npc_aboard = seated_mode.then_some(false);
+            r.rider_refused = seated_mode.then_some(why);
+        }
+        Aboard::Unread(why) => {
+            r.npc_aboard = None;
+            r.seats_unread = Some(why);
+        }
+        Aboard::Stopped => {}
+    }
     r
+}
+
+/// What [`read_seats`] found about the people aboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Aboard {
+    /// Every seat read; everyone aboard (if anyone) is a free NPC.
+    Free,
+    /// Someone aboard is not a free NPC.
+    Refused(RiderRefusal),
+    /// A seat or a rider could not be read.
+    Unread(SeatsUnread),
+    /// Not seated mode: stopped at the first seat not confirmed empty.
+    Stopped,
+}
+
+/// Pure seat loop over `-1..upper`: each seat `Some(true)` empty,
+/// `Some(false)` taken, `None` unread. Outside seated mode it stops at the
+/// first seat not confirmed empty; in seated mode it checks each rider and
+/// stops at the first one that is not free or not readable.
+pub(crate) fn read_seats(
+    upper: i32,
+    seated_mode: bool,
+    mut seat: impl FnMut(i32) -> Option<Option<Guid>>,
+    mut rider: impl FnMut(Guid) -> Option<Result<(), RiderRefusal>>,
+) -> (Vec<Option<bool>>, Aboard) {
+    let mut out = Vec::with_capacity((upper + 1).max(0) as usize);
+    for index in -1..upper {
+        let who = seat(index);
+        out.push(who.map(|who| who.is_none()));
+        match who {
+            Some(None) => {}
+            _ if !seated_mode => return (out, Aboard::Stopped),
+            None => return (out, Aboard::Unread(SeatsUnread::Seat)),
+            Some(Some(ped)) => match rider(ped) {
+                Some(Ok(())) => {}
+                Some(Err(why)) => return (out, Aboard::Refused(why)),
+                None => return (out, Aboard::Unread(SeatsUnread::Rider)),
+            },
+        }
+    }
+    (out, Aboard::Free)
 }
 
 fn read_owned_driver(
@@ -1007,6 +1329,7 @@ fn read_owned_driver(
     active: bool,
     quiet: bool,
     seen: bool,
+    seat_links: bool,
 ) -> OwnedDriverReads {
     let protected_or_used = parked::protected_car(car);
     if protected_or_used || entering != Some(false) {
@@ -1018,12 +1341,10 @@ fn read_owned_driver(
             entering,
             driver_seat: SeatRead::Empty,
             any_player_aboard: Some(false),
+            seat_links,
         };
     }
-    let Some(count) = m
-        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
-        .and_then(|r| world::capped_passengers(r.int()))
-    else {
+    let Ok((count, _)) = world::seat_upper_of(m, car) else {
         return OwnedDriverReads {
             active,
             quiet,
@@ -1032,6 +1353,7 @@ fn read_owned_driver(
             entering,
             driver_seat: SeatRead::Unreadable,
             any_player_aboard: None,
+            seat_links,
         };
     };
     let mut driver_seat = SeatRead::Empty;
@@ -1047,6 +1369,7 @@ fn read_owned_driver(
                     entering,
                     driver_seat: if seat == -1 { SeatRead::Unreadable } else { driver_seat },
                     any_player_aboard: None,
+                    seat_links,
                 };
             }
             Some(None) => {}
@@ -1069,6 +1392,7 @@ fn read_owned_driver(
         entering,
         driver_seat,
         any_player_aboard: Some(any_player),
+        seat_links,
     }
 }
 
@@ -1086,17 +1410,22 @@ fn maybe_log(m: &Mod, now: Instant) {
         Some((
             format!("ev=traffic_vehicles {}", c.summary(false)),
             fit(format!("ev=traffic_vehicles {}", c.summary(true)), STATS_LINE_MAX),
+            fit(format!("ev=traffic_seats {}", c.seats.summary()), STATS_LINE_MAX),
         ))
     });
-    if let Some((full, short)) = line {
+    if let Some((full, short, seats)) = line {
         m.log(&full);
         crate::stats::event(short);
+        m.log(&seats);
+        crate::stats::event(seats);
     }
 }
 
 /// Maintains owned `TRAFFIC_TAG` vehicles on every population scan (even when
 /// alone, quiet, or switched off): hands off to legacy `npcs.rs` if an ambient
-/// NPC driver appears, and drops confirmed-empty unwatched/disabled cars.
+/// NPC driver appears (without seat links), and drops unwatched/disabled
+/// cars. Returns the owned cars kept, by object id, whose people
+/// `npcs.rs` may share seated in them (empty without seat links).
 pub fn maintain_owned(
     m: &Mod,
     client: &Client,
@@ -1105,7 +1434,7 @@ pub fn maintain_owned(
     quiet: bool,
     traffic_on: bool,
     seen: &dyn Fn(Vector3) -> bool,
-) {
+) -> Vec<(u32, Guid)> {
     let now = Instant::now();
     with(|s| {
         s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT);
@@ -1114,6 +1443,8 @@ pub fn maintain_owned(
     });
 
     let is_active = active(view) && traffic_on;
+    let links = seat_links(view) && traffic_on;
+    let mut kept = Vec::new();
     let mine: Vec<_> = view
         .objects
         .values()
@@ -1123,7 +1454,7 @@ pub fn maintain_owned(
         if !is_active || quiet {
             maybe_log(m, now);
         }
-        return;
+        return kept;
     }
 
     let entering_car = player_entering_vehicle(m, player);
@@ -1137,9 +1468,13 @@ pub fn maintain_owned(
             continue;
         };
         let entering = entering_car.map(|v| v == Some(g));
-        let reads = read_owned_driver(m, g, Some(player), entering, is_active, quiet, seen(pos));
+        let reads = read_owned_driver(m, g, Some(player), entering, is_active, quiet, seen(pos), links);
         match driver_appeared_action(&reads) {
-            DriverTransition::Keep => {}
+            DriverTransition::Keep => {
+                if links && !quiet {
+                    kept.push((o.id, g));
+                }
+            }
             transition @ (DriverTransition::HandOffToNpcDriver | DriverTransition::DropUnwatched) => {
                 let ask = with(|s| {
                     if transition == DriverTransition::HandOffToNpcDriver {
@@ -1162,6 +1497,7 @@ pub fn maintain_owned(
     if !is_active || quiet {
         maybe_log(m, now);
     }
+    kept
 }
 
 /// Scans nearby vehicles once per population tick (after driven traffic),
@@ -1191,6 +1527,7 @@ pub fn scan_candidates(
     }
 
     with(|s| s.moving.begin_scan(now));
+    let links = seat_links(view);
     let in_vehicle = game::in_any_vehicle(m, player);
     let player_car = match in_vehicle {
         Some(false) => Some(None),
@@ -1234,7 +1571,7 @@ pub fn scan_candidates(
                 // Only inspect and count refusals when a matching remote replica exists at this spot.
                 continue;
             }
-            let candidate = read_candidate(m, g, c, player_car, entering_car, model);
+            let candidate = read_candidate(m, g, c, player_car, entering_car, model, false, Some(player));
             if candidate.trailer_unread() {
                 with(|s| s.counters.dup_refusals.trailer_unread += 1);
             }
@@ -1276,16 +1613,20 @@ pub fn scan_candidates(
             continue;
         }
 
-        let candidate = read_candidate(m, g, c, player_car, entering_car, None);
+        let candidate = read_candidate(m, g, c, player_car, entering_car, None, links, Some(player));
         if candidate.trailer_unread() {
             with(|s| s.counters.refusals.trailer_unread += 1);
         }
-        match qualifies_driverless_moving(&candidate) {
+        let verdict = qualifies_driverless_moving(&candidate);
+        with(|s| note_seats(s, g, &candidate, verdict, now));
+        match verdict {
             Ok(()) => {}
             Err(RefusalReason::NotMoving) | Err(RefusalReason::Binding) | Err(RefusalReason::Occupied) => {
                 // Ordinary parked, already-tracked, or driver-occupied cars belong to other paths.
                 continue;
             }
+            // Counted by `note_seats`, once a minute per car: asked again next scan.
+            Err(RefusalReason::Unreadable(UnreadableKind::Seats)) => continue,
             Err(reason) => {
                 with(|s| s.counters.refusals.bump(reason));
                 continue;
@@ -1301,11 +1642,16 @@ pub fn scan_candidates(
             with(|s| s.counters.refusals.bump(RefusalReason::Unreadable(UnreadableKind::CoordsOrHeading)));
             continue;
         };
+        let driven = candidate.driver_free == Some(false);
         let tag = with(|s| {
             let (next, tag) = next_traffic_tag(s.next_tag);
             s.next_tag = next;
             s.pending.insert(tag, (g, now, model, [c.x, c.y, c.z]));
-            s.counters.driverless_shared += 1;
+            if driven {
+                s.counters.driven_shared += 1;
+            } else {
+                s.counters.driverless_shared += 1;
+            }
             tag
         });
         client.share(
@@ -1319,9 +1665,40 @@ pub fn scan_candidates(
         added += 1;
     }
 
-    with(|s| s.moving.end_scan(now));
+    with(|s| {
+        s.moving.end_scan(now);
+        s.seat_noted.retain(|_, at| !seat_note_due(Some(*at), now));
+    });
     maybe_log(m, now);
     added
+}
+
+/// Counts what a candidate's seat reads found, at most once per car per
+/// [`SEAT_NOTE_EVERY`]: an `Unreadable(Seats)` refusal split by the read
+/// that failed, a rider who is not a free NPC, or a `-1` passenger count
+/// read through every seat slot.
+fn note_seats(s: &mut State, car: Guid, r: &CandidateReads, verdict: Result<(), RefusalReason>, now: Instant) {
+    let unread = verdict == Err(RefusalReason::Unreadable(UnreadableKind::Seats));
+    let rider = r.rider_refused.filter(|_| verdict == Err(RefusalReason::Occupied));
+    if !unread && rider.is_none() && !r.layout_fallback {
+        return;
+    }
+    if !seat_note_due(s.seat_noted.get(&car).copied(), now) {
+        return;
+    }
+    s.seat_noted.insert(car, now);
+    let c = &mut s.counters;
+    if r.layout_fallback {
+        c.seats.layout_fallback += 1;
+    }
+    if unread {
+        c.refusals.bump(RefusalReason::Unreadable(UnreadableKind::Seats));
+        // `Seats` with no recorded read is the seat list itself (`Seat`).
+        c.seats.bump_unread(r.seats_unread.unwrap_or(SeatsUnread::Seat));
+    }
+    if let Some(why) = rider {
+        c.seats.bump_rider(why);
+    }
 }
 
 #[cfg(test)]
@@ -1348,7 +1725,199 @@ mod tests {
             has_trailer: Some(false),
             driver_free: Some(true),
             seats: Some(vec![Some(true); 4]),
+            seated_mode: false,
+            npc_aboard: None,
+            seats_unread: None,
+            rider_refused: None,
+            layout_fallback: false,
         }
+    }
+
+    fn g(n: u64) -> Guid {
+        Guid { low: n, high: 0 }
+    }
+
+    #[test]
+    fn a_driven_car_without_a_seat_layout_is_read_through_every_slot() {
+        // The owner's census: GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS gave -1
+        // (loaded model, 0 model seats) and every such car was "unreadable".
+        assert_eq!(world::seat_upper(Some(-1), || (true, Some(0))), Ok((world::MAX_PASSENGERS, true)));
+        assert_eq!(world::seat_upper(Some(3), || unreachable!()), Ok((3, false)));
+        assert_eq!(world::seat_upper(Some(40), || unreachable!()), Ok((world::MAX_PASSENGERS, false)));
+        // Not ready yet: asked again on a later scan, never guessed.
+        assert_eq!(world::seat_upper(Some(-1), || (false, None)), Err(world::SeatBoundMiss::ModelNotReady));
+        assert_eq!(world::seat_upper(Some(-1), || (true, None)), Err(world::SeatBoundMiss::ModelSeats));
+        assert_eq!(world::seat_upper(Some(-1), || (true, Some(17))), Err(world::SeatBoundMiss::ModelSeats));
+        assert_eq!(world::seat_upper(None, || unreachable!()), Err(world::SeatBoundMiss::Count));
+        assert_eq!(world::seat_upper(Some(-2), || unreachable!()), Err(world::SeatBoundMiss::Count));
+        // Through the fallback the driver is found and the car qualifies.
+        let (upper, _) = world::seat_upper(Some(-1), || (true, Some(0))).unwrap();
+        let mut asked = Vec::new();
+        let (seats, aboard) = read_seats(upper, true, |i| { asked.push(i); Some((i == -1).then(|| g(7))) }, |_| Some(Ok(())));
+        assert_eq!(aboard, Aboard::Free);
+        assert_eq!(asked, (-1..world::MAX_PASSENGERS).collect::<Vec<_>>());
+        assert_eq!(seats.len(), 16);
+        let r = CandidateReads { seats: Some(seats), layout_fallback: true, ..driven_candidate() };
+        assert_eq!(qualifies_driverless_moving(&r), Ok(()));
+    }
+
+    #[test]
+    fn the_seat_loop_names_what_stopped_it() {
+        let taken = |i: i32| Some((i <= 0).then(|| g((i + 11) as u64)));
+        // Two free NPCs aboard.
+        assert_eq!(read_seats(3, true, taken, |_| Some(Ok(()))).1, Aboard::Free);
+        // A rider of ours, a player, a mission or script ped: refused, never shared.
+        for why in [RiderRefusal::Ours, RiderRefusal::Player, RiderRefusal::Mission, RiderRefusal::Script] {
+            let (seats, aboard) = read_seats(3, true, taken, |p| Some(if p == g(11) { Err(why) } else { Ok(()) }));
+            assert_eq!(aboard, Aboard::Refused(why));
+            assert_eq!(seats, vec![Some(false), Some(false)]);
+        }
+        // An unreadable seat is not an empty one.
+        let (seats, aboard) = read_seats(3, true, |i| if i == 1 { None } else { Some(None) }, |_| unreachable!());
+        assert_eq!(aboard, Aboard::Unread(SeatsUnread::Seat));
+        assert_eq!(seats.last(), Some(&None));
+        let r = CandidateReads { seats: Some(seats), npc_aboard: None, ..driven_candidate() };
+        assert_eq!(qualifies_driverless_moving(&r), Err(RefusalReason::Unreadable(UnreadableKind::Seats)));
+        // A rider whose checks fail is not a free NPC.
+        assert_eq!(read_seats(3, true, taken, |_| None).1, Aboard::Unread(SeatsUnread::Rider));
+        // Outside seated mode the loop stops at the first seat not empty.
+        let (seats, aboard) = read_seats(3, false, taken, |_| unreachable!());
+        assert_eq!((seats, aboard), (vec![Some(false)], Aboard::Stopped));
+        let (seats, aboard) = read_seats(3, false, |_| Some(None), |_| unreachable!());
+        assert_eq!((seats.len(), aboard), (4, Aboard::Free));
+    }
+
+    #[test]
+    fn a_car_s_seat_refusal_counts_once_a_minute_not_every_scan() {
+        let t0 = Instant::now();
+        assert!(seat_note_due(None, t0));
+        assert!(!seat_note_due(Some(t0), t0 + Duration::from_secs(59)));
+        assert!(seat_note_due(Some(t0), t0 + SEAT_NOTE_EVERY));
+        let mut s = State::default();
+        let unread = CandidateReads { npc_aboard: None, seats_unread: Some(SeatsUnread::ModelNotReady), ..driven_candidate() };
+        let verdict = qualifies_driverless_moving(&unread);
+        for scan in 0..120 {
+            note_seats(&mut s, g(1), &unread, verdict, t0 + Duration::from_millis(500 * scan));
+        }
+        assert_eq!(s.counters.refusals.unread_seats, 1);
+        assert_eq!(s.counters.refusals.unreadable, 1);
+        assert_eq!(s.counters.seats.unread_model_wait, 1);
+        note_seats(&mut s, g(1), &unread, verdict, t0 + SEAT_NOTE_EVERY);
+        assert_eq!(s.counters.seats.unread_model_wait, 2);
+        // Each case has its own counter; a car that qualifies is not counted.
+        let rider = CandidateReads { npc_aboard: Some(false), rider_refused: Some(RiderRefusal::Mission), ..driven_candidate() };
+        note_seats(&mut s, g(2), &rider, qualifies_driverless_moving(&rider), t0);
+        assert_eq!(s.counters.seats.rider_mission, 1);
+        assert_eq!(s.counters.refusals.unread_seats, 2);
+        note_seats(&mut s, g(3), &driven_candidate(), Ok(()), t0);
+        let fallback = CandidateReads { layout_fallback: true, ..driven_candidate() };
+        note_seats(&mut s, g(4), &fallback, Ok(()), t0);
+        assert_eq!(s.counters.seats.layout_fallback, 1);
+        assert_eq!(s.seat_noted.len(), 3);
+        let line = format!("ev=traffic_seats {}", s.counters.seats.summary());
+        assert!(line.len() < STATS_LINE_MAX, "{line}");
+        assert!(line.contains("unread_model_wait=2") && line.contains("rider_mission=1") && line.contains("layout_fallback=1"));
+    }
+
+    /// A car an NPC drives, read with seat links on.
+    fn driven_candidate() -> CandidateReads {
+        CandidateReads {
+            seated_mode: true,
+            driver_free: Some(false),
+            population_type: Some(5),
+            seats: Some(vec![Some(false), Some(true), Some(true), Some(true)]),
+            npc_aboard: Some(true),
+            ..eligible_candidate()
+        }
+    }
+
+    #[test]
+    fn seat_links_share_npc_driven_cars_moving_or_waiting() {
+        // Driven, moving or stopped at a light: shared as the car's object.
+        assert_eq!(qualifies_driverless_moving(&driven_candidate()), Ok(()));
+        assert_eq!(qualifies_driverless_moving(&CandidateReads { speed: Some(0.0), ..driven_candidate() }), Ok(()));
+        // A passenger of the game's own as well.
+        let two = CandidateReads { seats: Some(vec![Some(false), Some(false), Some(true)]), ..driven_candidate() };
+        assert_eq!(qualifies_driverless_moving(&two), Ok(()));
+        // Driverless and still is parked.rs', seat links or not.
+        let still_empty = CandidateReads { seated_mode: true, npc_aboard: Some(true), speed: Some(0.2), ..eligible_candidate() };
+        assert_eq!(qualifies_driverless_moving(&still_empty), Err(RefusalReason::NotMoving));
+        // Driverless and moving still qualifies in seated mode.
+        let moving_empty = CandidateReads { seated_mode: true, npc_aboard: Some(true), ..eligible_candidate() };
+        assert_eq!(qualifies_driverless_moving(&moving_empty), Ok(()));
+        // Anyone but the game's own aboard (a player, a puppet, a person on the
+        // old driver path), or an unread occupant: not ours to share.
+        assert_eq!(qualifies_driverless_moving(&CandidateReads { npc_aboard: Some(false), ..driven_candidate() }), Err(RefusalReason::Occupied));
+        assert_eq!(qualifies_driverless_moving(&CandidateReads { npc_aboard: None, ..driven_candidate() }),
+            Err(RefusalReason::Unreadable(UnreadableKind::Seats)));
+        // A player's or a script's car stays out; a mission car too.
+        assert_eq!(qualifies_driverless_moving(&CandidateReads { population_type: Some(7), ..driven_candidate() }),
+            Err(RefusalReason::Excluded(ExcludedKind::Population)));
+        assert_eq!(qualifies_driverless_moving(&CandidateReads { mission: Some(true), ..driven_candidate() }), Err(RefusalReason::Mission));
+        // Type 5 only for a driven car: an empty one keeps the 4 / 6 rule.
+        let empty_5 = CandidateReads { seated_mode: true, npc_aboard: Some(true), population_type: Some(5), ..eligible_candidate() };
+        assert_eq!(qualifies_driverless_moving(&empty_5), Err(RefusalReason::Excluded(ExcludedKind::Population)));
+    }
+
+    #[test]
+    fn without_seat_links_a_driven_car_is_left_to_the_driver_path() {
+        // Switch off or a server without seat links: exactly the old rule.
+        let old = CandidateReads { seated_mode: false, ..driven_candidate() };
+        assert_eq!(qualifies_driverless_moving(&old), Err(RefusalReason::Occupied));
+        let old_still = CandidateReads { seated_mode: false, speed: Some(0.0), ..driven_candidate() };
+        assert_eq!(qualifies_driverless_moving(&old_still), Err(RefusalReason::NotMoving));
+    }
+
+    #[test]
+    fn a_car_keeps_its_object_through_every_driver_change_with_seat_links() {
+        let kept = OwnedDriverReads {
+            active: true,
+            quiet: false,
+            seen: true,
+            protected_or_used: false,
+            entering: Some(false),
+            driver_seat: SeatRead::Empty,
+            any_player_aboard: Some(false),
+            seat_links: true,
+        };
+        // Driverless and moving; a driver appears; the driver gets out or dies
+        // (the seat reads empty again); the car stops and parks; an NPC gets
+        // in and drives off. The car's reads never say its speed: every step
+        // keeps the one object and its id.
+        for seat in [SeatRead::Empty, SeatRead::Npc, SeatRead::Empty, SeatRead::Empty, SeatRead::Npc] {
+            assert_eq!(driver_appeared_action(&OwnedDriverReads { driver_seat: seat, ..kept }), DriverTransition::Keep);
+        }
+        // Unwatched, quiet or switched off it goes, driven or not, as before.
+        for seat in [SeatRead::Empty, SeatRead::Npc] {
+            assert_eq!(driver_appeared_action(&OwnedDriverReads { driver_seat: seat, seen: false, ..kept }), DriverTransition::DropUnwatched);
+            assert_eq!(driver_appeared_action(&OwnedDriverReads { driver_seat: seat, quiet: true, ..kept }), DriverTransition::DropUnwatched);
+            assert_eq!(driver_appeared_action(&OwnedDriverReads { driver_seat: seat, active: false, ..kept }), DriverTransition::DropUnwatched);
+        }
+        // A player at the wheel or aboard, or an unread seat, keeps it as before.
+        assert_eq!(driver_appeared_action(&OwnedDriverReads { driver_seat: SeatRead::PlayerOrPuppet, ..kept }), DriverTransition::Keep);
+        assert_eq!(driver_appeared_action(&OwnedDriverReads { driver_seat: SeatRead::Unreadable, seen: false, ..kept }), DriverTransition::Keep);
+        // Without seat links the old hand-off to the driver path is unchanged.
+        let old = OwnedDriverReads { seat_links: false, driver_seat: SeatRead::Npc, ..kept };
+        assert_eq!(driver_appeared_action(&old), DriverTransition::HandOffToNpcDriver);
+    }
+
+    #[test]
+    fn a_server_that_drops_seat_links_turns_them_off_for_the_connection() {
+        let asked = larp_net::SeatLink { vehicle: 40, seat: -1 };
+        // A seat-link server answers with what it admitted.
+        assert!(server_keeps_seats(asked, Some(asked)));
+        // A build of the first shared-traffic change alone advertises the same
+        // capability, ignores the link and answers without one.
+        assert!(!server_keeps_seats(asked, None));
+        assert!(!server_keeps_seats(asked, Some(larp_net::SeatLink { vehicle: 41, seat: -1 })));
+        // Once seen, seat links stay off for this connection; never on without
+        // the switch and the capability.
+        assert!(seat_links_with(true, false));
+        assert!(!seat_links_with(true, true));
+        assert!(!seat_links_with(false, false));
+        let bit = larp_net::world::SHARED_TRAFFIC_VEHICLES;
+        assert!(!seat_links_with(active_with(false, bit), false), "switch off: no seat links");
+        assert!(!seat_links_with(active_with(true, 0), false), "no capability: no seat links");
     }
 
     #[test]
@@ -1519,12 +2088,13 @@ mod tests {
 
     #[test]
     fn cap_accounting_and_tag_sequence_wrapping() {
-        assert_eq!(MAX_SHARED_TRAFFIC, 32);
+        assert_eq!(MAX_SHARED_TRAFFIC, 56);
+        const { assert!(MAX_SHARED_TRAFFIC < larp_net::server::MAX_TRAFFIC_EACH) };
         assert_eq!(SHARE_RADIUS, 250.0);
         assert_eq!(owner_cap_allows(0, 0, 0, 10), Ok(()));
-        assert_eq!(owner_cap_allows(31, 0, 9, 10), Ok(()));
-        assert_eq!(owner_cap_allows(31, 1, 0, 10), Err(RefusalReason::Cap));
-        assert_eq!(owner_cap_allows(32, 0, 0, 10), Err(RefusalReason::Cap));
+        assert_eq!(owner_cap_allows(55, 0, 9, 10), Ok(()));
+        assert_eq!(owner_cap_allows(55, 1, 0, 10), Err(RefusalReason::Cap));
+        assert_eq!(owner_cap_allows(56, 0, 0, 10), Err(RefusalReason::Cap));
         assert_eq!(owner_cap_allows(10, 0, 10, 10), Err(RefusalReason::ScanLimit));
         assert_eq!(owner_cap_allows(10, 0, 0, 0), Err(RefusalReason::ScanLimit));
 
@@ -1546,6 +2116,7 @@ mod tests {
             entering: Some(false),
             driver_seat: SeatRead::Empty,
             any_player_aboard: Some(false),
+            seat_links: false,
         };
         assert_eq!(driver_appeared_action(&base), DriverTransition::Keep);
 

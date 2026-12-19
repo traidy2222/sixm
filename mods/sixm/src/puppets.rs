@@ -1487,6 +1487,8 @@ struct Puppet {
     /// A passenger's copy out of its seat (or with no car) since when, and when this last said so.
     seat_miss: Option<Instant>,
     seat_said: Option<Instant>,
+    /// An NPC copy seated by link (SP01) whose car copy is not here, since when.
+    host_lost: Option<Instant>,
     /// On foot: the target's last height, and since when the ped has sat below it.
     prev_target_z: Option<f32>,
     sunk_since: Option<Instant>,
@@ -1611,7 +1613,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), carried_want: None, carried_done: None, carried_tries: 0, carried_at: None }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, host_lost: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), carried_want: None, carried_done: None, carried_tries: 0, carried_at: None }
     }
 }
 
@@ -3777,7 +3779,87 @@ fn preloads_models_only_for_nearby_fresh_living_drivers() {
 /// Clones of other games' NPCs: made, steered and removed to match `view`'s
 /// [`ObjectKind::Ped`] objects not ours. Gives back the impacts the player
 /// gave them, for their owners.
-pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
+/// How long an NPC copy seated by link may sit with its car copy gone before
+/// it goes too (the car comes back, made anew, and it is seated again).
+const SEATED_HOST_LOST: Duration = Duration::from_secs(1);
+
+/// NPC copies that went with their car copy, by object id, until seated in
+/// it again (counted as `riders_back` in `ev=background_room`).
+static RIDERS_LOST: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
+
+fn note_rider_lost(id: u32) {
+    let mut g = RIDERS_LOST.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(Default::default);
+    // Objects that never come back are not kept for ever.
+    if set.len() >= 512 {
+        set.clear();
+    }
+    set.insert(id);
+}
+
+/// Whether NPC copy `id` had gone with its car and is now seated again.
+fn rider_back(id: u32) -> bool {
+    RIDERS_LOST.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|set| set.remove(&id))
+}
+
+#[test]
+fn a_rider_that_went_with_its_car_counts_once_when_seated_again() {
+    let id = u32::MAX - 17;
+    assert!(!rider_back(id));
+    note_rider_lost(id);
+    assert!(rider_back(id));
+    assert!(!rider_back(id));
+}
+
+/// What an NPC copy does about the car its owner says it sits in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NpcSeat {
+    /// On foot, or an owner without seat links (the old path: a driver
+    /// carries a private car of its own).
+    Legacy,
+    /// Seated by link and its car copy is here: ride in it.
+    Bind,
+    /// Seated by link, its car copy not here yet, and no body made: make
+    /// none (no one standing in the road while the car streams in).
+    Wait,
+    /// Seated by link and its car copy went while its body is here.
+    Lost,
+}
+
+pub(crate) fn npc_seat(seat_parent: u32, in_vehicle: bool, host_here: bool, body: bool) -> NpcSeat {
+    match (in_vehicle && seat_parent != 0, host_here, body) {
+        (false, _, _) => NpcSeat::Legacy,
+        (true, true, _) => NpcSeat::Bind,
+        (true, false, false) => NpcSeat::Wait,
+        (true, false, true) => NpcSeat::Lost,
+    }
+}
+
+#[test]
+fn a_seated_npc_binds_to_its_exact_car_in_either_order() {
+    let car = 40;
+    // Car first: the copy is here when the person arrives: ride in it.
+    assert_eq!(npc_seat(car, true, true, false), NpcSeat::Bind);
+    // Person first: no body is made while the car streams in ...
+    assert_eq!(npc_seat(car, true, false, false), NpcSeat::Wait);
+    // ... then the car copy appears and the same person is seated in it.
+    assert_eq!(npc_seat(car, true, true, false), NpcSeat::Bind);
+    assert_eq!(npc_seat(car, true, true, true), NpcSeat::Bind);
+    // The car copy went while the person was in it: it goes too.
+    assert_eq!(npc_seat(car, true, false, true), NpcSeat::Lost);
+    // A link the server refused reads as unresolved: never a private car.
+    assert_eq!(npc_seat(larp_net::UNRESOLVED_SEAT_PARENT, true, false, false), NpcSeat::Wait);
+    // An owner without seat links (older build): the old path, a driver with
+    // its own private car, whatever cars are near.
+    assert_eq!(npc_seat(0, true, false, true), NpcSeat::Legacy);
+    assert_eq!(npc_seat(0, true, true, true), NpcSeat::Legacy);
+    // Out of the car: on foot as before (the car is left alone).
+    assert_eq!(npc_seat(car, false, true, true), NpcSeat::Legacy);
+}
+
+/// `shared`: the shared vehicle objects' cars here (owner, car, model), so
+/// an NPC seated by link rides in its exact car.
+pub fn tick_npcs(m: &Mod, view: &View, shared: &[(u32, Guid, u64)]) -> Vec<Impact> {
     let mut hits = Vec::new();
     if !puppets().on || !world::screen_faded_in(m) {
         return hits;
@@ -3896,7 +3978,31 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
+        // Only a link names a car: an NPC without one keeps the old path
+        // (no hosts, its own private car).
+        let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
+        let linked = in_vehicle && s.seat_parent != 0;
+        let host = if linked { crate::objects::seat_vehicle(s.seat_parent) } else { None };
+        let hosts: Vec<Host> = host.into_iter().filter_map(|car| shared.iter().find(|h| h.1 == car))
+            .map(|&(player, vehicle, model)| Host { player, vehicle, model, shared: true }).collect();
+        step(m, &mut p, &s, model, &hosts, o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
+        let seat_now = npc_seat(s.seat_parent, in_vehicle, host.is_some(), p.ped.guid().is_some());
+        if seat_now == NpcSeat::Lost {
+            if p.host_lost.get_or_insert(now).elapsed() >= SEATED_HOST_LOST {
+                // Its car copy went (taken for room, or gone from the server
+                // first): the person goes with it rather than stay in the
+                // road. Its object stays, so it waits (no body) and is seated
+                // again when the car copy is made again.
+                remove_object(m, &mut p);
+                note_rider_lost(*id);
+                continue;
+            }
+        } else {
+            p.host_lost = None;
+        }
+        if seat_now == NpcSeat::Bind && p.ped.guid().is_some() && rider_back(*id) {
+            crate::background_room::note_rider_back();
+        }
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -4834,6 +4940,12 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         }
     } else {
         p.ped_missing_since = None;
+        if !player_replica && matches!(p.ped, Slot::None)
+            && npc_seat(s.seat_parent, in_vehicle, s.seat_parent != 0 && crate::objects::seat_vehicle(s.seat_parent).is_some(), false) == NpcSeat::Wait
+        {
+            p.doing = "waiting for registered seat vehicle";
+            return;
+        }
         if player_replica {
             if !model_swap::drive_pending_without_old(m, p, model, target, s, player, relation) {
                 let proof = Some((&mut p.player_spawn,p.look_preset));
@@ -4975,7 +5087,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     let passenger = in_vehicle && s.seat >= 0;
     // If the sender supplied an exact network object, do not search by
     // proximity or create a private driver copy while that object streams in.
-    let exact = if player_replica && in_vehicle && s.seat_parent != 0 {
+    // NPCs too: an NPC seated by link rides in that car's copy only.
+    let exact = if in_vehicle && s.seat_parent != 0 {
         let Some(host)=crate::objects::seat_vehicle(s.seat_parent) else {
             p.doing="waiting for registered seat vehicle"; return;
         };
@@ -6856,8 +6969,59 @@ fn replica_seats_match(m: &Mod, car: Guid, driver: Option<Guid>) -> bool {
     use larp_mod_api::{Args, natives as n};
     let args = Args::new().guid(car);
     let count = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &args).map(|r| r.int());
-    count.and_then(world::capped_passengers).is_some_and(|n| world::seat_occupant(m, car, -1) == Some(driver)
-        && (0..n).all(|i| world::seat_occupant(m, car, i) == Some(None)))
+    let Some(n) = count.and_then(world::capped_passengers) else { return false };
+    let copies = npc_copy_peds();
+    let read = |seat| world::seat_occupant(m, car, seat);
+    seats_match(driver, read(-1), &copies) && (0..n).all(|i| seats_match(None, read(i), &copies))
+}
+
+/// One seat of a car we steer: `expected` (the driver's copy) or empty, or,
+/// where nothing is expected, an NPC copy seated there by link. Anyone else
+/// (a player, a local ped) or an unread seat is no match.
+fn seats_match(expected: Option<Guid>, observed: Option<Option<Guid>>, npc_copies: &[Guid]) -> bool {
+    match (expected, observed) {
+        (_, None) => false,
+        (Some(d), Some(at)) => at == Some(d),
+        (None, Some(None)) => true,
+        (None, Some(Some(ped))) => npc_copies.contains(&ped),
+    }
+}
+
+#[test]
+fn a_steered_car_may_carry_npc_copies_but_nobody_else() {
+    let g = |n: u64| Guid { low: n, high: 0 };
+    let copies = [g(7), g(8)];
+    // A shared car's copy (no expected driver): empty or an NPC copy.
+    assert!(seats_match(None, Some(None), &copies));
+    assert!(seats_match(None, Some(Some(g(7))), &copies));
+    assert!(!seats_match(None, Some(Some(g(9))), &copies));
+    assert!(!seats_match(None, None, &copies));
+    // A private copy's driver seat still holds exactly its driver.
+    assert!(seats_match(Some(g(5)), Some(Some(g(5))), &copies));
+    assert!(!seats_match(Some(g(5)), Some(Some(g(7))), &copies));
+    assert!(!seats_match(Some(g(5)), Some(None), &copies));
+}
+
+/// The bodies of other games' NPCs here (not their private cars).
+fn npc_copy_peds() -> Vec<Guid> {
+    puppets().by_object.values().filter_map(|p| p.ped.guid()).collect()
+}
+
+/// `Some(true)` when every taken seat of `car` holds an NPC copy (or none is
+/// taken), `Some(false)` when someone else sits in it, `None` unread. A car
+/// copy whose people are only other games' NPCs may be taken for room: they
+/// go with it (`tick_npcs`, [`SEATED_HOST_LOST`]).
+pub(crate) fn only_npc_copies_aboard(m: &Mod, car: Guid) -> Option<bool> {
+    use larp_mod_api::{Args, natives as n};
+    let count = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
+        .and_then(|r| world::capped_passengers(r.int()))?;
+    let copies = npc_copy_peds();
+    for seat in -1..count {
+        if !seats_match(None, Some(world::seat_occupant(m, car, seat)?), &copies) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 #[test]
