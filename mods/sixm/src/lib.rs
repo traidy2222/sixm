@@ -455,6 +455,7 @@ fn main(m: Mod, provider: *const ()) {
             ticker.log(&note);
         }
         story::tick(&ticker);
+        free_save::tick(&ticker);
         protect_story(&ticker);
         #[cfg(windows)]
         own_models::tick(&ticker);
