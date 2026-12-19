@@ -2558,6 +2558,20 @@ if game.DeleteEntity then
         function GetRelationshipBetweenGroups(g1, g2)
             local r = rels[hash_of(g1)]
             return if r and r[hash_of(g2)] ~= nil then r[hash_of(g2)] else 255
+    local ped_groups, noted = {}, false
+    if not game.SetPedRelationshipGroupHash and not game.GetPedRelationshipGroupHash then
+        function SetPedRelationshipGroupHash(ped, group_hash)
+            if not noted then
+                noted = true
+                sixm_print("SetPedRelationshipGroupHash: sixm remembers this per resource only; nothing changes in the game")
+            end
+            if ped ~= nil and ped ~= 0 then
+                local h = if raw_type(group_hash) == "string" then GetHashKey(group_hash) else tonumber(group_hash)
+                ped_groups[ped] = if h and h == h then math.floor(h) else 0
+            end
+        end
+        function GetPedRelationshipGroupHash(ped)
+            return ped_groups[ped] or 0
         end
     end
 end

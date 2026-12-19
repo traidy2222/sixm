@@ -912,6 +912,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `RemoveRelationshipGroup` | `groupHash` | Client. Removes a per-resource relationship group. | `RemoveRelationshipGroup(h)` |
 | `SetRelationshipBetweenGroups` | `relationship, group1, group2` | Client. Stores per-resource relationship (`0..5`); does not change AI behaviour. | `SetRelationshipBetweenGroups(5, g1, g2)` |
 | `GetRelationshipBetweenGroups` | `group1, group2` | Client. Returns relationship stored by this resource (`255` if unset). | `GetRelationshipBetweenGroups(g1, g2)` |
+| `SetPedRelationshipGroupHash` | `ped, groupHash` | Client. Does nothing in the game (said once in the console); only remembers `groupHash` for this resource's own `GetPedRelationshipGroupHash`. | `SetPedRelationshipGroupHash(ped, GetHashKey("PLAYER"))` |
+| `GetPedRelationshipGroupHash` | `ped` | Client. Returns relationship group hash remembered by this resource (`0` if unset), not the game's AI group. | `GetPedRelationshipGroupHash(ped)` |
 | `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
