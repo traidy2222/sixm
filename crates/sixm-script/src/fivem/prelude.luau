@@ -2644,6 +2644,10 @@ do
     end
     if not game.SetVehicleNumberPlateText then
         function SetVehicleNumberPlateText() end
+    if not game.GetVehicleDashboardSpeed then
+        function GetVehicleDashboardSpeed(veh)
+            return if host.env.GetEntitySpeed then host.env.GetEntitySpeed(veh) else 0.0
+        end
     end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
