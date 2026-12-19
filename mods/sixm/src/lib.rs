@@ -68,6 +68,7 @@ mod money_hud;
 mod world_systems;
 mod player_limits;
 mod damage;
+mod location;
 mod discord;
 mod paint_factory;
 mod car_handling_read;

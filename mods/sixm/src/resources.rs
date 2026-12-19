@@ -4103,6 +4103,22 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
+        {
+            let m = m.clone();
+            vm.function("map", "location", move |lua, (x, y, z): (Option<f64>, Option<f64>, Option<f64>)| {
+                let at = match crate::location::place(x, y, z).map_err(mlua::Error::runtime)? {
+                    Some(at) => Some(at),
+                    None => crate::game::player_ped(&m).and_then(|p| crate::game::coords(&m, p)),
+                };
+                let Some(place) = at.and_then(|at| crate::location::at(&m, at)) else {
+                    return Ok(mlua::Value::Boolean(false));
+                };
+                let t = lua.create_table()?;
+                t.set("street", place.street)?;
+                t.set("cross", place.cross)?;
+                Ok(mlua::Value::Table(t))
+            })?;
+        }
         map_numbers(vm, &self.shared, crate::map_numbers::supported(m))?;
         // Only the PNGs: a bundle can also carry megabytes of models.
         let pngs = b.files.iter().filter(|(p, _)| p.to_ascii_lowercase().ends_with(".png")).map(|(p, d)| (p.clone(), d.clone())).collect();
