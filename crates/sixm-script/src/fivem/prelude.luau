@@ -2627,6 +2627,18 @@ do
         if not game.GetVehicleWindowTint then
             function GetVehicleWindowTint(veh)
                 return tints[veh] or 0
+    do
+        local wheel_types = {}
+        if not game.SetVehicleWheelType then
+            function SetVehicleWheelType(veh, wheel_type)
+                if veh ~= nil and veh ~= 0 then
+                    wheel_types[veh] = math.clamp(math.floor(tonumber(wheel_type) or 0), 0, 12)
+                end
+            end
+        end
+        if not game.GetVehicleWheelType then
+            function GetVehicleWheelType(veh)
+                return wheel_types[veh] or 0
             end
         end
     end
