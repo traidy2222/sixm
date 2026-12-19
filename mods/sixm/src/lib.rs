@@ -625,6 +625,7 @@ fn protect_story(m: &Mod) {
 
 fn tick(m: &Mod) {
     limp_guard::flush(m);
+    crashfix::tick(m);
     live_pause::tick(m);
     crash_cam::tick(m);
     slow_time::tick(m);
