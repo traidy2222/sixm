@@ -1059,6 +1059,10 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `SetEntityHealth` | `p, n` | Void. `health.set(n)`, `n` kept within 0 to 100000. | `SetEntityHealth(PlayerPedId(), 200)` |
 | `SetEntityMaxHealth` | `e, n` | Client. Void. Does nothing: the game's maximum health is not changed. | `SetEntityMaxHealth(PlayerPedId(), 200)` |
 | `GetPlayerMaxHealth` | `player` | Client. Returns `GetEntityMaxHealth(PlayerPedId())` for the local player, or `200` if unavailable or for another player. | `GetPlayerMaxHealth(PlayerId())` |
+| `SetPlayerMaxArmour` | `player, amount` | Client. Does nothing in the game (said once in the console): only remembers `0..100000` for this resource's own `GetPlayerMaxArmour` and `SetPedArmour` cap. | `SetPlayerMaxArmour(PlayerId(), 100)` |
+| `GetPlayerMaxArmour` | `player` | Client. Returns max armour remembered by this resource (`100` if unset), not the game's player state. | `GetPlayerMaxArmour(PlayerId())` |
+| `SetPedArmour` | `ped, amount` | Client. Does nothing in the game (said once in the console): only remembers `0..maxArmour` for this resource's own `GetPedArmour`. | `SetPedArmour(PlayerPedId(), 50)` |
+| `GetPedArmour` | `ped` | Client. Returns armour remembered by this resource (`0` if unset), not the game's ped armour. | `GetPedArmour(PlayerPedId())` |
 | `SetPedIntoVehicle` | `p, v, seat` | Void. `seat.put(VehToNet(v), seat)`; seat `-2` (any) and below is the first free passenger seat. Only a car the server shares: another prints once and does nothing. | `SetPedIntoVehicle(PlayerPedId(), v, -1)` |
 | `TaskWarpPedIntoVehicle` | `p, v, seat` | As `SetPedIntoVehicle`. | `TaskWarpPedIntoVehicle(PlayerPedId(), v, -1)` |
 | `TaskEnterVehicle` | `p, v, timeout, seat, ...` | As `SetPedIntoVehicle`. | `TaskEnterVehicle(PlayerPedId(), v, 10000, -1, 1.0, 1, 0)` |
