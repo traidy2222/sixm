@@ -125,6 +125,10 @@ fn step(
     }
 }
 
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
+
 fn fades() -> std::sync::MutexGuard<'static, Fades> {
     FADES.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -194,7 +198,9 @@ fn finish(m: &Mod, state: &mut Fades, fade: Fade, hide: bool, local_car: Option<
         local_car,
     );
     for rider in fade.riders {
-        queue_restore(m, state, rider, false, local_car);
+        let retiring =
+            fade.direction == Direction::Out && !protected(rider.guid, game::player_ped(m));
+        queue_restore(m, state, rider, retiring, local_car);
     }
 }
 
@@ -230,9 +236,14 @@ fn start(m: &Mod, guid: Guid, car: bool, direction: Direction, riders: &[Guid]) 
         {
             return false;
         }
-        // The usual retirement detaches occupants immediately. Let that path
-        // handle a car with any occupants, or one whose seats cannot be read.
-        if car && seats(m, guid).is_none_or(|occupants| !occupants.is_empty()) {
+        // Only occupants retiring with this car may be left aboard for the ramp.
+        if car && seats(m, guid).is_none_or(|occupants| occupants != riders) {
+            return false;
+        }
+        if riders
+            .iter()
+            .any(|&ped| protected(ped, local) || Entity::read(m, ped).is_none())
+        {
             return false;
         }
     }
@@ -251,11 +262,31 @@ fn start(m: &Mod, guid: Guid, car: bool, direction: Direction, riders: &[Guid]) 
     {
         return false;
     }
+    if direction == Direction::Out
+        && riders.iter().any(|&ped| {
+            state
+                .pending
+                .iter()
+                .any(|pending| pending.entity.guid == ped)
+                || state.entries.iter().enumerate().any(|(index, other)| {
+                    Some(index) != prior
+                        && (other.riders.iter().any(|rider| rider.guid == ped)
+                            || (other.entity.guid == ped && other.direction == Direction::Out))
+                })
+        })
+    {
+        return false;
+    }
+    let mut carried = Vec::new();
     let from = if let Some(index) = prior {
         let old = state.entries.swap_remove(index);
         state.interrupted += 1;
         for rider in old.riders {
-            queue_restore(m, &mut state, rider, false, None);
+            if riders.contains(&rider.guid) {
+                carried.push(rider);
+            } else {
+                queue_restore(m, &mut state, rider, false, None);
+            }
         }
         old.alpha
     } else if direction == Direction::In {
@@ -270,7 +301,7 @@ fn start(m: &Mod, guid: Guid, car: bool, direction: Direction, riders: &[Guid]) 
         since: Instant::now(),
         from,
         alpha: from,
-        riders: Vec::new(),
+        riders: carried,
     };
     for &ped in riders.iter().take(MAX_RIDERS) {
         if protected(ped, local) {
@@ -362,6 +393,10 @@ pub(crate) fn fade_in_ped(m: &Mod, ped: Guid) {
 
 pub(crate) fn begin_fade_out(m: &Mod, guid: Guid, car: bool) -> bool {
     start(m, guid, car, Direction::Out, &[])
+}
+
+pub(crate) fn begin_pair_fade_out(m: &Mod, car: Guid, ped: Guid) -> bool {
+    start(m, car, true, Direction::Out, &[ped])
 }
 
 pub(crate) fn reset_now(m: &Mod, guid: Guid) {

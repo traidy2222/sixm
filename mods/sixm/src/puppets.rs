@@ -2214,10 +2214,18 @@ fn remove_object(m: &Mod, p: &mut Puppet) {
 }
 
 fn remove_object_inner(m: &Mod, p: &mut Puppet, fade: bool) {
-    if let Some(g) = p.ped.guid() {
+    let ped = p.ped.guid();
+    let car = p.vehicle.guid();
+    if fade && let (Some(ped), Some(car)) = (ped, car)
+        && try_retire_npc_pair(m, ped, car)
+    {
+        p.lights.stop_horn_and_reset(m, car);
+        return;
+    }
+    if let Some(g) = ped {
         retire_ped(m, g, true, if fade { PedExit::Fade } else { PedExit::Other });
     }
-    if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
+    if let Some(g) = car && (crate::story::free(m) || story_car(m,g)) {
         p.lights.stop_horn_and_reset(m, g);
         if fade { retire_car_fade(m, g); } else { retire_car(m, g); }
     }
@@ -2367,17 +2375,19 @@ pub(super) fn retire_for_swap(m: &Mod, ped: Guid) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PedExit { Other, Player, Swap, Fade }
+enum PedExit { Other, Player, Swap, Fade, WithCar }
 
 fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
     use larp_mod_api::{Args, natives as n};
     crate::outfit::retire_look(ped);
-    crate::copy_fade::reset_now(m, ped);
+    if exit != PedExit::WithCar { crate::copy_fade::reset_now(m, ped); }
     if retired(ped) { return; }
     let local = game::player_ped(m);
     if local == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) { return; }
     let combat = world::combat_read(m, ped).unwrap_or(exit == PedExit::Player);
-    let _ = world::detach_for_retirement(m, ped, false);
+    if exit != PedExit::WithCar {
+        let _ = world::detach_for_retirement(m, ped, false);
+    }
     // The native may leave a combat task alive while the removal is pending.
     // Never make that actor invisible. A busy deletion queue or failed delete
     // can extend the grace well beyond RETIRE_FOR. Retired handles remain
@@ -2432,11 +2442,35 @@ pub(crate) fn retire_car_fade(m: &Mod, car: Guid) {
     retire_car_inner(m, car, true);
 }
 
-fn retire_car_inner(m: &Mod, car: Guid, allow_fade: bool) {
-    if !crate::story::free(m) && !story_car(m,car) { return; }
+fn try_retire_npc_pair(m: &Mod, ped: Guid, car: Guid) -> bool {
+    if !crate::copy_fade::enabled()
+        || !crate::story::free(m)
+        || retired(car) || retired(ped)
+        || world::combat_read(m, ped) != Some(false)
+        || !car_is_clear(m, car)
+        || !crate::copy_fade::begin_pair_fade_out(m, car, ped)
+    {
+        return false;
+    }
+    // Both handles leave replica matching and simulation immediately. The
+    // collector detaches them during the usual deletion grace.
+    retire_ped(m, ped, true, PedExit::WithCar);
+    quiet_car(m, car);
+    hold_retiring_car(m, car);
+    retired_physics(m, car, true);
+    queue_car_retirement(m, car, Some(Instant::now()));
+    true
+}
+
+fn quiet_car(m: &Mod, car: Guid) {
     crate::far_cars::forget(m, car);
     crate::drive::release(m, car, false);
     crate::vehicle_lights::forget_vehicle(car);
+}
+
+fn retire_car_inner(m: &Mod, car: Guid, allow_fade: bool) {
+    if !crate::story::free(m) && !story_car(m,car) { return; }
+    quiet_car(m, car);
     if !allow_fade {
         crate::copy_fade::reset_now(m, car);
     }
@@ -2460,6 +2494,10 @@ fn retire_car_inner(m: &Mod, car: Guid, allow_fade: bool) {
         crate::copy_fade::reset_now(m, car);
         None
     };
+    queue_car_retirement(m, car, hidden);
+}
+
+fn queue_car_retirement(m: &Mod, car: Guid, hidden: Option<Instant>) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((car, hidden, true, crate::direct_car::receipt(car)));
     car_event(m, car, "retired");
     crate::direct_car::disposition(car,"retirement_queued",false);
@@ -2477,9 +2515,13 @@ fn retired_physics(m: &Mod, car: Guid, hidden: bool) {
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(hidden));
 }
 
-fn prepare_car_retirement(m: &Mod, car: Guid) {
+fn hold_retiring_car(m: &Mod, car: Guid) {
     use larp_mod_api::{Args, natives as n};
     m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(car).bool(true).bool(true));
+}
+
+fn prepare_car_retirement(m: &Mod, car: Guid) {
+    hold_retiring_car(m, car);
     let _ = world::detach_for_retirement(m, car, true);
 }
 
