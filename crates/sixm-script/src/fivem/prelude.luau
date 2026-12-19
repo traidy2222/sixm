@@ -2373,6 +2373,18 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
         end
     end
 end
+if game.GetVehicleMaxNumberOfPassengers and game.GetPedInVehicleSeat then
+    function GetVehicleNumberOfPassengers(veh)
+        if game.DoesEntityExist and game.DoesEntityExist(veh) ~= true then return 0 end
+        local max = tonumber(game.GetVehicleMaxNumberOfPassengers(veh)) or 0
+        local count = 0
+        for seat = 0, math.min(math.floor(max), 32) - 1 do
+            local p = game.GetPedInVehicleSeat(veh, seat)
+            if p and p ~= 0 then count += 1 end
+        end
+        return count
+    end
+end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.
     function IsPlayerPlaying(player)
