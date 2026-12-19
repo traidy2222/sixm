@@ -414,11 +414,12 @@ fn cancel(m: &Mod, guid: Guid, hide: bool) {
         return;
     }
     let mut state = fades();
-    if let Some(index) = state
-        .entries
-        .iter()
-        .position(|fade| fade.entity.guid == guid)
-    {
+    if let Some(index) = state.entries.iter().position(|fade| {
+        fade.entity.guid == guid
+            || (hide
+                && fade.direction == Direction::Out
+                && fade.riders.iter().any(|rider| rider.guid == guid))
+    }) {
         let fade = state.entries.swap_remove(index);
         state.interrupted += 1;
         let local_car = if hide && fade.car {
