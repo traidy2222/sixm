@@ -727,6 +727,7 @@ pub(crate) fn forget_session() {
     }
     drop(p);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| !r.2);
+    crate::copy_fade::forget_session();
     crate::direct_car::forget_session();
 }
 
@@ -2154,6 +2155,7 @@ pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
         crate::outfit::retire_look(g);
     }
     if let Some(g) = car {
+        crate::copy_fade::reset_now(m, g);
         crate::far_cars::forget(m, g);
         p.lights.stop_horn_and_reset(m, g);
         crate::drive::release(m, g, false);
@@ -2207,10 +2209,23 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
 }
 
 fn remove_object(m: &Mod, p: &mut Puppet) {
-    if let Some(g) = p.ped.guid() { retire(m, g); }
+    remove_object_inner(m, p, false);
+}
+
+fn remove_object_fade(m: &Mod, p: &mut Puppet) {
+    remove_object_inner(m, p, true);
+}
+
+fn remove_object_inner(m: &Mod, p: &mut Puppet, allow_fade: bool) {
+    let ped = p.ped.guid();
+    if let Some(g) = ped { retire(m, g); }
     if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
         p.lights.stop_horn_and_reset(m, g);
-        retire_car(m, g);
+        if allow_fade {
+            retire_car_fade(m, g, None);
+        } else {
+            retire_car(m, g);
+        }
     }
 }
 
@@ -2302,6 +2317,14 @@ fn restore_only_the_marked_player_body() {
 }
 
 fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
+    remove_player_inner(m, id, p, false);
+}
+
+fn remove_player_fade(m: &Mod, id: u32, p: &mut Puppet) {
+    remove_player_inner(m, id, p, true);
+}
+
+fn remove_player_inner(m: &Mod, id: u32, p: &mut Puppet, allow_fade: bool) {
     if let Some(old) = p.bullet_block.take() { restore_block(m, old.ped); }
     p.dressed.clear_hat(m);
     let _freeze = crate::Freeze(m, "remove_player", Instant::now());
@@ -2318,7 +2341,11 @@ fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
     }
     if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
         p.lights.stop_horn_and_reset(m, g);
-        retire_car(m, g);
+        if allow_fade {
+            retire_car_fade(m, g, None);
+        } else {
+            retire_car(m, g);
+        }
     }
 }
 
@@ -2400,20 +2427,37 @@ fn car_event(m: &Mod, car: Guid, phase: &str) {
 }
 
 pub(crate) fn retire_car(m: &Mod, car: Guid) {
+    retire_car_inner(m, car, false, None);
+}
+
+pub(crate) fn retire_car_fade(m: &Mod, car: Guid, extra_ped: Option<Guid>) {
+    retire_car_inner(m, car, true, extra_ped);
+}
+
+fn retire_car_inner(m: &Mod, car: Guid, allow_fade: bool, extra_ped: Option<Guid>) {
     if !crate::story::free(m) && !story_car(m,car) { return; }
     crate::far_cars::forget(m, car);
     crate::drive::release(m, car, false);
     crate::vehicle_lights::forget_vehicle(car);
+    if !allow_fade {
+        crate::copy_fade::reset_now(m, car);
+    }
     if retired(car) { return; }
     if !world::exists(m, car) {
         crate::direct_car::disposition(car,"retirement_missing",true);
         return;
     }
     let hidden = if car_is_clear(m, car) {
-        hide_car(m, car);
-        Some(Instant::now())
+        if allow_fade && crate::copy_fade::begin_fade_out(m, car, extra_ped) {
+            None
+        } else {
+            crate::copy_fade::reset_now(m, car);
+            hide_car(m, car);
+            Some(Instant::now())
+        }
     } else {
         // Keep tracking the exact handle, but do not touch the player's vehicle.
+        crate::copy_fade::reset_now(m, car);
         None
     };
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((car, hidden, true, crate::direct_car::receipt(car)));
@@ -2512,6 +2556,16 @@ fn bury(m: &Mod, unloading: bool) {
         if car && !crate::story::free(m) && !same_retirement(proof,crate::direct_car::receipt(g)) { continue; }
         let clear = if car { occupied.map(|v| v != Some(g)) } else { Some(true) };
         let action = disposal(clear, hidden.map(|at| at.elapsed()), deleted, unloading);
+        if unloading && car {
+            crate::copy_fade::reset_now(m, g);
+        } else if car && clear == Some(false) {
+            crate::copy_fade::reset_now(m, g);
+        }
+        let action = if !unloading && car && action == Disposal::Hide && crate::copy_fade::is_fading_out(g) {
+            Disposal::Wait
+        } else {
+            action
+        };
         if car && action != Disposal::Wait && !crate::story::free(m) && !story_car(m,g) {
             crate::direct_car::disposition(g,"proof_lost",true);
             continue;
@@ -2545,6 +2599,9 @@ fn bury(m: &Mod, unloading: bool) {
                 continue;
             }
             Disposal::Restore => {
+                if car {
+                    crate::copy_fade::reset_now(m, g);
+                }
                 if !car && !restore_block(m, g) {
                     m.log("puppet: bullet reset unconfirmed, withholding handback");
                     continue;
@@ -2557,7 +2614,7 @@ fn bury(m: &Mod, unloading: bool) {
                 }
                 hidden = None;
             }
-            Disposal::Hide => { hide_car(m, g); hidden = Some(Instant::now()); }
+            Disposal::Hide => { hide_car(m, g); crate::copy_fade::after_hidden(m, g); hidden = Some(Instant::now()); }
             Disposal::Wait => {}
         }
         if !unloading { wait.push((g, hidden, car, proof)); }
@@ -3176,7 +3233,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         ids.iter().filter_map(|id| p.by_player.remove(id).map(|p| (*id, p))).collect()
     };
     for (id, mut p) in gone {
-        remove_player(m, id, &mut p);
+        remove_player_fade(m, id, &mut p);
     }
     let local_frame = game::player_ped(m);
     let pair_frame = local_frame.filter(|_| !crate::combat::dead());
@@ -3223,7 +3280,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
                 let old = puppets().by_player.remove(id);
                 if let Some(mut p) = old {
                     m.log(&format!("puppet: #{id} {}, taken away until they are", if far { "far off" } else { "not heard from" }));
-                    remove_player(m, *id, &mut p);
+                    remove_player_fade(m, *id, &mut p);
                 }
                 continue;
             }
@@ -3788,6 +3845,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
         let ids: Vec<u32> = p.by_object.keys().copied().filter(|id| !theirs(id) && !handed(id)).collect();
         ids.iter().filter_map(|id| p.by_object.remove(id)).collect()
     };
+    let mut evicted: Vec<Puppet> = Vec::new();
     let now = Instant::now();
     let here = game::player_ped(m).and_then(|g| game::coords(m, g));
     if let Some(here) = here && crate::crashfix::people_short() {
@@ -3797,9 +3855,12 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             matches!(p.ped, Slot::Have { .. }) && matches!(p.vehicle, Slot::None)
                 && latest.is_some_and(|(s, _)| gives_way(here.distance(v3(s.pos)), s.vehicle != 0))
         }).map(|(id, _)| *id).collect();
-        gone.extend(far.iter().filter_map(|id| p.by_object.remove(id)));
+        evicted.extend(far.iter().filter_map(|id| p.by_object.remove(id)));
     }
     for p in &mut gone {
+        remove_object_fade(m, p);
+    }
+    for p in &mut evicted {
         remove_object(m, p);
     }
     let mut pop = puppets().pop.take().unwrap_or_default();
@@ -4619,6 +4680,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
                     world::set_coords(m, guid, at);
                     world::set_heading(m, guid, heading);
                     world::make_obedient(m, guid);
+                    crate::copy_fade::fade_in_ped(m, guid);
                     p.ped = Slot::Have { guid, model: asked };
                 }
                 Choice::Ambiguous => {
@@ -5001,7 +5063,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             crate::far_cars::forget(m, own);
             if own != host.vehicle {
                 p.lights.stop_horn_and_reset(m, own);
-                retire_car(m, own);
+                retire_car_fade(m, own, None);
             }
             p.vehicle = Slot::None;
         }
@@ -5063,10 +5125,12 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 match p.boarding {
                     Some((car, since)) if car == host.vehicle && since.elapsed() < if exact.is_some(){Duration::from_millis(650)}else{BOARD_FOR} && s.speed < 1.0 => {}
                     None if s.speed < 1.0 => {
+                        crate::copy_fade::reset_now(m, host.vehicle);
                         world::board(m, ped, host.vehicle, i32::from(s.seat));
                         p.boarding = Some((host.vehicle, Instant::now()));
                     }
                     _ => {
+                        crate::copy_fade::reset_now(m, host.vehicle);
                         if seat_or_keep_aboard(m, p, ped, host.vehicle, i32::from(s.seat), owner_falling(s)) {
                             p.boarding=Some((host.vehicle,Instant::now()));
                         }
@@ -5132,11 +5196,20 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.engine = None;
             p.lights.reset();
         }
+        let prev_vehicle = p.vehicle;
         drive_slot(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), matches!(entity, EntityRef::Object(_)));
         let Some(veh) = p.vehicle.guid() else {
             p.doing = "vehicle spawning";
             return;
         };
+        if !matches!(prev_vehicle, Slot::Have { .. } | Slot::VerifyVehicle { .. }) {
+            let occ: &[Guid] = if matches!(entity, EntityRef::Object(_)) {
+                std::slice::from_ref(&ped)
+            } else {
+                &[]
+            };
+            crate::copy_fade::fade_in_car(m, veh, occ);
+        }
         // Off its seat, it is looked at four times as often: a rider thrown
         // off here waited a second or more while the bike went on empty.
         let every = if p.seat_fails.0 == Some(veh) && p.seat_fails.1 > 0 { Duration::from_millis(250) } else { Duration::from_secs(1) };
@@ -5172,7 +5245,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         // Out of the vehicle: the puppet steps out where the player is.
         world::set_coords(m, ped, target);
         p.lights.stop_horn_and_reset(m, veh);
-        retire_car(m, veh);
+        retire_car_fade(m, veh, matches!(entity, EntityRef::Object(_)).then_some(ped));
         p.vehicle = Slot::None;
         p.walk.reset(m, Some(ped));
     }

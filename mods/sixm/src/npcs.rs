@@ -1697,7 +1697,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             }
             (what, _) => {
                 if let Some(car) = made {
-                    puppets::retire_car(m, car);
+                    puppets::retire_car_fade(m, car, ped);
                 }
                 if what == Handed::Decline { client.culled_object(*id) } else { client.remove_object(*id) }
             }
