@@ -2649,6 +2649,9 @@ fn delete_vehicle_and_delete_ped_forward_cleanly() {
     vm.load_fivem("del.lua", "DeleteVehicle(101); DeletePed(202)").unwrap();
     assert_eq!(vm.eval("return DEL").unwrap(), json!([101, 202]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
