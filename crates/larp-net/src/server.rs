@@ -955,6 +955,7 @@ struct Hub {
     /// past [`crate::proto::LEGACY_BUNDLE`], within it.
     legacy: BTreeMap<String, Bundle>,
     keyless: BTreeMap<String, Bundle>,
+    needs_large_model_packs: std::collections::BTreeSet<String>,
     streams: Arc<crate::streams::Store>,
     voice_policy: Option<VoicePolicy>,
     scripts: Option<Arc<dyn Scripts>>,
@@ -1269,7 +1270,7 @@ impl Hub {
         }
         let oid = self.next_object;
         self.next_object += 1;
-        let object = NetObject { auto_place: auto_place && kind == ObjectKind::Vehicle, id: oid, owner: id, kind, model, pos, heading, tag: 0, parked_source:None, street:None, paint_epoch: (kind == ObjectKind::Vehicle).then_some(1), paint: None, owner_epoch: 0, looks: None };
+        let object = NetObject { auto_place: auto_place && kind == ObjectKind::Vehicle, id: oid, owner: id, kind, model, pos, heading, tag: 0, parked_source:None, street:None, paint_epoch: (kind == ObjectKind::Vehicle).then_some(1), paint: None, owner_epoch: 0, preset: None, looks: None };
         self.objects.insert(oid, object.clone());
         bump(&mut self.object_window.spawn_ok, kind);
         (format!("#{id} made object {oid} ({kind:?} {model:x})"), Some(ServerMsg::Object { object }))
@@ -1810,6 +1811,29 @@ fn subscribed_passenger(vehicle: Option<u32>, parent: Option<u32>, reported_at: 
 fn owner_driving(h: &Hub, o: &NetObject) -> bool {
     o.kind == ObjectKind::Vehicle && h.peers.get(&o.owner).is_some_and(|p|
         p.driver_hold.is_some_and(|(id,at)| id == o.id && at.elapsed() < Duration::from_secs(2)))
+}
+
+/// A shared object as server resources see it.
+fn object_view(h: &Hub, o: &NetObject) -> ObjectView {
+    let relay = h.object_relays.get(&o.id);
+    let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+    let seated = h.peers.values().filter(|p| p.seat_parent == Some(o.id)
+        && (fresh(p.driver_at) || fresh(p.passenger_at))).count() as u32;
+    let at_wheel = owner_at_wheel(h, o)
+        && !h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(o.id));
+    ObjectView {
+        id: o.id,
+        owner: o.owner,
+        zone: h.zone_of(o.owner),
+        kind: o.kind,
+        model: o.model,
+        pos: o.pos,
+        ambient: ambient(o),
+        parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
+        driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
+        riders: seated + u32::from(at_wheel),
+        quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
+    }
 }
 
 /// Whether a car's owner sits at its wheel by their last state (2 s or
@@ -2742,28 +2766,22 @@ impl Handle {
     /// person) and whether players sit in it. For tidying, not identity.
     pub fn objects(&self) -> Vec<ObjectView> {
         let h = hub(&self.hub);
-        h.objects.values().map(|o| {
-            let relay = h.object_relays.get(&o.id);
-            let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            let seated = h.peers.values().filter(|p| p.seat_parent == Some(o.id)
-                && (fresh(p.driver_at) || fresh(p.passenger_at))).count() as u32;
-            let at_wheel = owner_at_wheel(&h, o)
-                && !h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(o.id));
-            ObjectView {
-                id: o.id,
-                owner: o.owner,
-                zone: h.zone_of(o.owner),
-                kind: o.kind,
-                model: o.model,
-                pos: o.pos,
-                ambient: ambient(o),
-                parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
-                driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
-                riders: seated + u32::from(at_wheel),
-                quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
-            }
-        }).collect()
+        h.objects.values().map(|o| object_view(&h, o)).collect()
     }
+
+    /// The id and kind of every shared object: cheap, for following which
+    /// come and go.
+    pub fn object_kinds(&self) -> Vec<(u32, ObjectKind)> {
+        let h = hub(&self.hub);
+        h.objects.values().map(|o| (o.id, o.kind)).collect()
+    }
+
+    /// One shared object as [`ServerHandle::objects`] gives it, or None.
+    pub fn object(&self, id: u32) -> Option<ObjectView> {
+        let h = hub(&self.hub);
+        h.objects.get(&id).map(|o| object_view(&h, o))
+    }
+
 
     /// Removes a shared object, whoever's it is.
     pub fn remove_object(&self, object: u32) -> bool {
@@ -2838,13 +2856,23 @@ impl Handle {
     /// Resources containing keyed models always supply an unkeyed variant.
     /// The legacy variant, when needed, is also safe without keyed support.
     pub fn start_resource_variants(&self, bundle: Bundle, legacy: Option<Bundle>, keyless: Option<Bundle>) {
+        self.start_resource_for_packs(bundle, legacy, keyless, false);
+    }
+
+    /// Oversized model declarations are atomic: incapable clients get a named
+    /// refusal, never an index whose rejection would also discard the maps.
+    pub fn start_resource_for_packs(&self, bundle: Bundle, legacy: Option<Bundle>, keyless: Option<Bundle>, large: bool) {
         let legacy = legacy.filter(|l| l.name == bundle.name && l.size() <= crate::proto::LEGACY_BUNDLE);
         let name = bundle.name.clone();
         let mut h = hub(&self.hub);
         const BIG: u32 = crate::world::BIG_BUNDLES;
         const KEYED: u32 = crate::world::KEYED_MODELS;
-        let groups = [0, BIG, KEYED, BIG | KEYED];
+        const PACK: u32 = crate::world::LARGE_MODEL_PACKS;
+        let groups = [0, BIG, KEYED, BIG | KEYED, PACK, BIG | PACK, KEYED | PACK, BIG | KEYED | PACK];
         let before = groups.map(|bits| bundle_for(&h, &name, bits).map(|b| b.hash.clone()));
+        let was_large = h.needs_large_model_packs.contains(&name);
+        if large { h.needs_large_model_packs.insert(name.clone()); }
+        else { h.needs_large_model_packs.remove(&name); }
         h.resources.insert(name.clone(), bundle);
         match legacy {
             Some(l) => h.legacy.insert(name.clone(), l),
@@ -2855,10 +2883,16 @@ impl Handle {
             None => h.keyless.remove(&name),
         };
         for p in h.peers.values() {
-            let Some(b) = bundle_for(&h, &name, p.mod_bits) else { continue };
-            let idx = usize::from(p.mod_bits & BIG != 0) + 2 * usize::from(p.mod_bits & KEYED != 0);
-            if before[idx].as_deref() != Some(b.hash.as_str()) {
-                let _ = p.tx.send(ServerMsg::Started { resource: b.reference() });
+            let idx = usize::from(p.mod_bits & BIG != 0) + 2 * usize::from(p.mod_bits & KEYED != 0)
+                + 4 * usize::from(p.mod_bits & PACK != 0);
+            let prior = before[idx].as_deref();
+            if let Some(b) = bundle_for(&h, &name, p.mod_bits) {
+                if prior != Some(b.hash.as_str()) {
+                    let _ = p.tx.send(ServerMsg::Started { resource: b.reference() });
+                }
+            } else if large && p.mod_bits & PACK == 0 {
+                if prior.is_some() { let _ = p.tx.send(ServerMsg::Stopped { name: name.clone() }); }
+                if !was_large { let _ = p.tx.send(ServerMsg::Notice { text: pack_notice(&name) }); }
             }
         }
     }
@@ -2868,6 +2902,7 @@ impl Handle {
         let mut h = hub(&self.hub);
         h.legacy.remove(name);
         h.keyless.remove(name);
+        h.needs_large_model_packs.remove(name);
         let gone = h.resources.remove(name).is_some();
         drop(h);
         if gone {
@@ -2885,8 +2920,15 @@ impl Handle {
     }
 }
 
+fn pack_notice(name: &str) -> String {
+    format!("resource `{name}` needs support for larger model packs; update your client to load it")
+}
+
 /// The files of resource `name` a game with feature bits `bits` runs.
 fn bundle_for<'a>(h: &'a Hub, name: &str, bits: u32) -> Option<&'a Bundle> {
+    if bits & crate::world::LARGE_MODEL_PACKS == 0 && h.needs_large_model_packs.contains(name) {
+        return None;
+    }
     if bits & crate::world::BIG_BUNDLES == 0
         && let Some(l) = h.legacy.get(name)
     {
@@ -2967,6 +3009,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         resources: BTreeMap::new(),
         legacy: BTreeMap::new(),
         keyless: BTreeMap::new(),
+        needs_large_model_packs: Default::default(),
         held: options.held,
         console: options.console,
         discord: options.discord,
@@ -3930,7 +3973,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
     let mut h = hub(shared);
     let result = match msg {
         ClientMsg::Spawn { kind, model, pos, heading, auto_place } => h.spawn_object(id, kind, model, pos, heading, auto_place),
-        ClientMsg::Share { kind, model, pos, heading, tag } => {
+        ClientMsg::Share { kind, model, pos, heading, tag, preset } => {
             // Reliable Share commands carry a client-generated serial, not a
             // model-based identity. A retry/replay must not allocate another
             // object, even after the first object was handed off or removed.
@@ -3958,7 +4001,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
             let oid = h.next_object;
             h.next_object += 1;
-            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, preset: preset.filter(|_| kind == ObjectKind::Ped) };
             h.objects.insert(oid, object.clone());
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
@@ -4780,6 +4823,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let bits = welcome_bits(mod_v1, zone_world.effective_wanted(), h.compact_voice);
         let resources = h.resources.keys().filter_map(|n| bundle_for(&h, n, bits.unwrap_or(0))).map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
+        let pack_notices = if bits.unwrap_or(0) & crate::world::LARGE_MODEL_PACKS == 0 {
+            h.needs_large_model_packs.iter().map(|name| pack_notice(name)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
@@ -4909,9 +4957,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         }
         h.sync_things();
         let greeting = if has_chat { h.rules.greeting(&name) } else { None };
-        Ok((id, name, key, count, has_chat, welcome, stale, greeting))
+        Ok((id, name, key, count, has_chat, welcome, stale, greeting, pack_notices))
     })();
-    let (id, name, key, count, has_chat, welcome, stale, greeting) = match admitted {
+    let (id, name, key, count, has_chat, welcome, stale, greeting, pack_notices) = match admitted {
         Ok(join) => join,
         Err(reason) => {
             refuse_with(&conn, &mut send, reason.clone()).await;
@@ -4970,7 +5018,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // bundle reach this connection first, so it hears server_notice too.
         // Cached chat never asks; keep other messages flowing while we wait.
         // The build warning.
-        let notices: Vec<String> = warning.into_iter().collect();
+        let notices: Vec<String> = warning.into_iter().chain(pack_notices).collect();
         if !notices.is_empty() || greeting.is_some() {
             if has_chat {
                 let until = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -5137,7 +5185,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 // The name comes back cut: in full, a long one would be queued
                                 // whole for every ask.
                                 let shown: String = name.chars().take(64).collect();
-                                send_to(&shared, id, ServerMsg::Notice { text: format!("no resource `{shown}` here") });
+                                let needs_update = bits & crate::world::LARGE_MODEL_PACKS == 0
+                                    && hub(&shared).needs_large_model_packs.contains(&name);
+                                let text = if needs_update { pack_notice(&shown) }
+                                    else { format!("no resource `{shown}` here") };
+                                send_to(&shared, id, ServerMsg::Notice { text });
                             }
                         }
                     }
@@ -5232,8 +5284,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         // Model changes can legitimately repeat identical items. Limit
                         // send frequency separately rather than deduplicating the payload.
                         if !looks.take() { continue; }
+                        // A cut list is no longer the whole look.
+                        let cut = items.len() > 64;
                         items.truncate(64);
-                        let variants = variants.and_then(|v| v.checked(&items));
+                        let variants = variants.and_then(|mut v| { v.whole &= !cut; v.checked(&items) });
                         let mut h = hub(&shared);
                         let Some(me) = h.peers.get_mut(&id) else { continue };
                         // A replaced connection must not re-publish its old outfit.
@@ -5287,7 +5341,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let oid=h.next_object;
                         h.next_object+=1;
                         let object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
-                            parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,looks:None};
+                            parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,preset: None, looks:None};
                         h.objects.insert(oid,object.clone());
                         // Nothing is visible to observers until the original handle has produced a real baseline.
                         let _=origin.send(ServerMsg::Object{object});
@@ -6037,6 +6091,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::VOICE_EFFECTS
                 | crate::world::BIG_BUNDLES
                 | crate::world::KEYED_MODELS
+                | crate::world::LARGE_MODEL_PACKS
                 | crate::world::CARRIED_WEAPONS
         )
     );
@@ -6108,7 +6163,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
         id: i + 1, owner: i / 208 + 1, kind: if i % 208 < 96 { ObjectKind::Ped } else { ObjectKind::Vehicle },
         model: 1234567890123456789, pos: [i as f32, 2.125, 3.375], heading: 179.625, tag: 0,
         parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0,
-        looks: (i % 208 >= 192).then(|| VehicleLooks {
+        preset: None, looks: (i % 208 >= 192).then(|| VehicleLooks {
             version: 1, model: 1234567890123456789, kit: 7,
             parts: (0..64).map(|j| (1234567890 + j, 2234567890 + j)).collect(),
             ..VehicleLooks::default()
