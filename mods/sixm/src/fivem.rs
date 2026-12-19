@@ -569,7 +569,7 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
 
     // The game's street labels at a place, and their words.
     give!("GetStreetNameAtCoord", |g, (x, y, z): (f32, f32, f32)| {
-        crate::location::labels(&g.m, larp_mod_api::Vector3::new(x, y, z)).map_or((0, 0), |(s, c)| (s, c))
+        crate::location::labels(&g.m, larp_mod_api::Vector3::new(x, y, z)).unwrap_or((0, 0))
     });
     give!("GetStreetNameFromHashKey", |_g, label: f64| {
         (label.is_finite() && label >= 0.0 && label <= f64::from(u32::MAX))
