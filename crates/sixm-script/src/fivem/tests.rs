@@ -2655,6 +2655,9 @@ fn ped_relationship_group_hash_round_trip() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([0, true]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
