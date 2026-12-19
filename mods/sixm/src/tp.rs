@@ -2,7 +2,6 @@
 //! stationary ground pose until a verified landing. A rider follows a single
 //! correction of the exact shared car, never another player's airborne pose.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -391,7 +390,7 @@ pub fn go(m: &Mod, who: &str) -> Result<String, String> {
 
 // Resource calls already hold NET. Only use their snapshot, not a name lookup.
 pub(crate) fn visit(m: &Mod, v: &View, id: u32, notice: String, admin: bool, group: Option<(u8, [f32; 3])>) -> Result<String, String> {
-    if moves_off() { return Err(MOVES_OFF.into()); }
+    if moves_off() { return Err(moves_refusal().into()); }
     let player = v.players.get(&id).ok_or("That player is no longer visible.")?;
     let (s, received) = v.states.get(&id).ok_or("Their position isn't known yet. Try again in a moment.")?;
     if busy() { return Err("still teleporting".into()); }
@@ -419,7 +418,7 @@ pub(crate) fn visit(m: &Mod, v: &View, id: u32, notice: String, admin: bool, gro
 
 
 fn start(m: &Mod, to: Vector3, what: &str, probe: bool, direct: bool, admin: Option<&View>) -> Result<(), String> {
-    if moves_off() { return Err(MOVES_OFF.into()); }
+    if moves_off() { return Err(moves_refusal().into()); }
     if busy() { return Err("still teleporting".into()); }
     let me = game::player_ped(m).ok_or("no player")?;
     if admin.is_none() {
@@ -464,32 +463,78 @@ fn stationary(mut s: PlayerState, time: u32) -> PlayerState {
 
 const WAIT_GROUND: &str = "wait for loaded ground";
 
-/// What a teleport answers once the move native is blocked for the run (#671),
-/// instead of "could not confirm teleport; returning".
+/// What a teleport answers once the move native has failed again after a wait
+/// (#671), instead of "could not confirm teleport; returning".
 const MOVES_OFF: &str = "Teleports are off until you restart the game";
-/// The move native answered with nothing: it faulted (the host blocks a native that
-/// faulted for the rest of the run), was blocked already, or this build has no stub for
-/// it. Never cleared: a new run starts a new process.
-static MOVE_BLOCKED: AtomicBool = AtomicBool::new(false);
+/// A first failed call may clear on its own (the host had no script thread for
+/// it, or treated the fault as recoverable); say to try again, not to restart.
+const MOVE_RETRY: &str = "Teleport failed; try again in a moment";
+/// A failed move call backs teleports off for this long before they try again;
+/// the wait doubles after each failed try, up to [`MOVE_RETRY_MAX`].
+const MOVE_RETRY_FIRST: Duration = Duration::from_secs(1);
+const MOVE_RETRY_MAX: Duration = Duration::from_secs(10);
 
-/// Checked before `busy()` everywhere, so this message shows also while a trip returns.
-fn moves_off() -> bool {
-    MOVE_BLOCKED.load(Ordering::Relaxed)
+#[derive(Default)]
+struct MoveBackoff {
+    /// Failed tries in a row, for the wait.
+    failures: u32,
+    /// No move native call is made before this instant.
+    retry_at: Option<Instant>,
+}
+/// The move native answered with nothing. The host returns false without saying
+/// why: the native faulted and is blocked for the run, it was blocked already,
+/// this build has no stub for it, the host had no script thread for that call, or
+/// the fault was one the host treats as recoverable. Some of these need a restart,
+/// others clear on their own, and the v4 mod API cannot tell them apart. So a
+/// failure backs teleports off for a bounded wait, and the next move that goes
+/// through clears it. One failure gets [`MOVE_RETRY`]; a try that fails after
+/// the wait gets [`MOVES_OFF`] (#671).
+static MOVE_BACKOFF: Mutex<MoveBackoff> = Mutex::new(MoveBackoff { failures: 0, retry_at: None });
+
+fn backoff() -> std::sync::MutexGuard<'static, MoveBackoff> {
+    MOVE_BACKOFF.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `SET_ENTITY_COORDS_NO_OFFSET`. None is final for the run: the call runs on the game
-/// thread in a tick where the natives before it answered, so the native itself gave
-/// nothing, and a teleport cannot place the body either way.
+/// Checked before `busy()` everywhere, so a refusal also shows while a trip returns.
+fn moves_off() -> bool {
+    backoff().retry_at.is_some_and(|at| Instant::now() < at)
+}
+
+/// The refusal while the wait is on: "try again" after one failed call, the
+/// restart message once a later try failed too.
+fn moves_refusal() -> &'static str {
+    if backoff().failures >= 2 { MOVES_OFF } else { MOVE_RETRY }
+}
+
+/// The wait after `failures` failed tries in a row: double, up to the cap.
+fn retry_wait(failures: u32) -> Duration {
+    MOVE_RETRY_FIRST.saturating_mul(1u32 << failures.saturating_sub(1).min(5)).min(MOVE_RETRY_MAX)
+}
+
+fn move_failed(now: Instant) {
+    let mut b = backoff();
+    // Calls made inside the wait (a release retrying) do not make it longer.
+    if b.retry_at.is_some_and(|at| now < at) { return; }
+    b.failures = b.failures.saturating_add(1);
+    b.retry_at = Some(now + retry_wait(b.failures));
+}
+
+/// `SET_ENTITY_COORDS_NO_OFFSET`. During the wait the native is not called.
+/// A failed call starts or lengthens the capped wait; a move that goes through
+/// clears it.
 fn move_no_offset(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
+    if moves_off() { return None; }
     let moved = world::set_coords_no_offset(m, entity, to);
-    if moved.is_none() {
-        MOVE_BLOCKED.store(true, Ordering::Relaxed);
+    if moved.is_some() {
+        *backoff() = MoveBackoff::default();
+    } else {
+        move_failed(Instant::now());
     }
     moved
 }
 
 fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool, direct: bool) -> Result<(), String> {
-    if moves_off() { return Err(MOVES_OFF.into()); }
+    if moves_off() { return Err(moves_refusal().into()); }
     let rider = route.grant().is_some_and(|s| s.seat >= 0);
     let g = route.car().unwrap_or(me);
     let from = game::coords(m, g).ok_or("no position")?;
@@ -552,7 +597,7 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool, direct: boo
     // readback failed may still need undoing at the verified origin.
     if !freeze(m, g, true) || !place(m, g, first) {
         if !finish(m, &mut h, true) { *held() = Some(h); }
-        let why = if moves_off() { MOVES_OFF } else { "could not confirm teleport; returning" };
+        let why = if moves_off() { moves_refusal() } else { "could not confirm teleport; returning" };
         return Err(why.into());
     }
     crate::ride::clear_pending();
@@ -628,7 +673,7 @@ pub fn watch(m: &Mod, view: &View) {
         }
         Err(e) => {
             m.log(&format!("tp: follow refused: {e}"));
-            help();
+            if !moves_off() { help(); }
         }
     }
 }
@@ -693,7 +738,7 @@ pub fn ask_exact(m: &Mod, x: f32, y: f32, z: f32, from: &str) {
 /// [`ask_exact`]: `Ok(false)` while still getting out of a car that can't
 /// come along (a passenger, or other players on board).
 fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
-    if moves_off() { return Err(MOVES_OFF.into()); }
+    if moves_off() { return Err(moves_refusal().into()); }
     // A trip under way holds the player and would put them back.
     if busy() { return Err("still teleporting".into()); }
     let me = game::player_ped(m).ok_or("no player")?;
@@ -710,7 +755,7 @@ fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
     }
     request(m, to);
     world::set_velocity(m, body, Vector3::default());
-    move_no_offset(m, body, to).ok_or(MOVES_OFF)?;
+    move_no_offset(m, body, to).ok_or_else(|| moves_refusal().to_owned())?;
     m.log(&format!("tp: straight to {to}"));
     Ok(true)
 }
@@ -719,7 +764,7 @@ fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
 /// player is in any seat (a passenger leaving first must not turn it into a
 /// move of the whole car), and moves only the player once they're on foot.
 fn on_foot_only(m: &Mod, to: Vector3) -> Result<bool, String> {
-    if moves_off() { return Err(MOVES_OFF.into()); }
+    if moves_off() { return Err(moves_refusal().into()); }
     // A trip under way holds the player and would put them back.
     if busy() { return Err("still teleporting".into()); }
     if !exit_done(game::in_any_vehicle(m, game::player_ped(m).ok_or("no player")?)) {
@@ -728,7 +773,7 @@ fn on_foot_only(m: &Mod, to: Vector3) -> Result<bool, String> {
     let me = game::player_ped(m).ok_or("no player")?;
     request(m, to);
     world::set_velocity(m, me, Vector3::default());
-    move_no_offset(m, me, to).ok_or(MOVES_OFF)?;
+    move_no_offset(m, me, to).ok_or_else(|| moves_refusal().to_owned())?;
     m.log(&format!("tp: straight to {to} (on foot)"));
     Ok(true)
 }
@@ -1667,12 +1712,18 @@ mod blocked_move_tests {
     use std::cell::RefCell;
     use std::ffi::{c_char, c_void};
 
-    #[derive(Default)]
     struct Host {
-        /// The move native faults: the host blocks it from then on.
+        /// The move native gives nothing: like the host refusing a dispatch (no
+        /// script thread, a recoverable fault) or blocking it for the run.
         move_faults: bool,
         frozen: bool,
+        coords: Vector3,
         calls: Vec<u64>,
+    }
+    impl Default for Host {
+        fn default() -> Self {
+            Self { move_faults: false, frozen: false, coords: Vector3::new(10., 20., 1.), calls: Vec::new() }
+        }
     }
     thread_local! { static HOST: RefCell<Host> = RefCell::new(Host::default()); }
 
@@ -1682,15 +1733,20 @@ mod blocked_move_tests {
             // SAFETY: the ABI gives `count` argument words and four result words.
             unsafe { std::ptr::write_bytes(out, 0, 4); }
             let arg = |i: usize| if i < count as usize { unsafe { *args.add(i) } } else { 0 };
+            let vector = |i: usize| Vector3::new(
+                f32::from_bits(arg(i) as u32),
+                f32::from_bits((arg(i) >> 32) as u32),
+                f32::from_bits(arg(i + 1) as u32),
+            );
             match hash {
                 n::PLAYER_PED_ID => unsafe { out.write(100); out.add(1).write(200); },
                 n::SET_ENTITY_COORDS_NO_OFFSET if h.move_faults => return false,
+                n::SET_ENTITY_COORDS_NO_OFFSET | n::SET_ENTITY_COORDS => h.coords = vector(2),
                 n::DOES_ENTITY_EXIST | n::HAS_COLLISION_LOADED_AROUND_ENTITY => unsafe { out.write(1); },
                 n::GET_ENTITY_MODEL => unsafe { out.write(0x1234_0000); },
                 n::GET_ENTITY_COORDS => unsafe {
-                    let (x, y, z) = (10.0f32, 20.0f32, 1.0f32);
-                    out.write(u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32));
-                    out.add(1).write(u64::from(z.to_bits()));
+                    out.write(u64::from(h.coords.x.to_bits()) | (u64::from(h.coords.y.to_bits()) << 32));
+                    out.add(1).write(u64::from(h.coords.z.to_bits()));
                 },
                 n::_IS_ENTITY_FROZEN => unsafe { out.write(u64::from(h.frozen)); },
                 n::FREEZE_ENTITY_POSITION => h.frozen = arg(2) != 0,
@@ -1728,67 +1784,108 @@ mod blocked_move_tests {
         seconds, on_script_start: script, bare_content: toggle, want_text: toggle, typed,
     };
 
-    /// The latch is the process's: these tests take turns, and put it back.
+    /// The backoff is the process's: these tests take turns, and put it back.
     static ONE: Mutex<()> = Mutex::new(());
+    fn reset() {
+        *backoff() = MoveBackoff::default();
+    }
     struct Run;
     impl Run {
         fn start(move_faults: bool) -> Self {
-            MOVE_BLOCKED.store(false, Ordering::Relaxed);
+            reset();
+            *held() = None;
             HOST.with_borrow_mut(|h| *h = Host { move_faults, ..Host::default() });
             Run
         }
     }
     impl Drop for Run {
         fn drop(&mut self) {
-            MOVE_BLOCKED.store(false, Ordering::Relaxed);
+            reset();
+            *held() = None;
         }
     }
     fn calls() -> usize {
         HOST.with_borrow(|h| h.calls.len())
+    }
+    fn frozen() -> bool {
+        HOST.with_borrow(|h| h.frozen)
+    }
+    fn faults(on: bool) {
+        HOST.with_borrow_mut(|h| h.move_faults = on);
+    }
+    /// Ends the wait, as if it had elapsed.
+    fn wait_over() {
+        let mut b = backoff();
+        b.retry_at = Some(Instant::now() - Duration::from_millis(1));
+    }
+    fn failures() -> u32 {
+        backoff().failures
     }
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[test]
-    fn a_failed_move_native_turns_teleports_off_for_the_run() {
+    fn a_failed_move_native_backs_teleports_off_and_repeats_after_a_wait() {
         let _one = lock();
         let _run = Run::start(true);
         assert_eq!(MOVES_OFF, "Teleports are off until you restart the game");
+        assert_eq!(MOVE_RETRY, "Teleport failed; try again in a moment");
         let m = Mod::new(&API, "tp-test").unwrap();
         let to = Vector3::new(10., 20., 5.);
-        // An exact move calls the move native straight away; it gives nothing.
-        assert_eq!(jump(&m, to).unwrap_err(), MOVES_OFF);
+        // One failed call may be the host refusing a dispatch for a moment:
+        // the player is told to try again, not to restart.
+        assert_eq!(jump(&m, to).unwrap_err(), MOVE_RETRY);
         assert!(moves_off());
-        // Every later teleport says so without trying a native again.
+        assert_eq!(failures(), 1);
+        // While the wait is on, every teleport says so without trying a native again.
         let before = calls();
-        assert_eq!(jump(&m, to).unwrap_err(), MOVES_OFF);
-        assert_eq!(on_foot_only(&m, to).unwrap_err(), MOVES_OFF);
-        assert_eq!(depart(&m, Guid::NONE, Route::Foot, to, false, false).unwrap_err(), MOVES_OFF);
-        assert_eq!(start(&m, to, "a place", false, false, None).unwrap_err(), MOVES_OFF);
-        assert_eq!(visit(&m, &View::default(), 1, String::new(), false, None).unwrap_err(), MOVES_OFF);
+        assert_eq!(jump(&m, to).unwrap_err(), MOVE_RETRY);
+        assert_eq!(on_foot_only(&m, to).unwrap_err(), MOVE_RETRY);
+        assert_eq!(depart(&m, Guid::NONE, Route::Foot, to, false, false).unwrap_err(), MOVE_RETRY);
+        assert_eq!(start(&m, to, "a place", false, false, None).unwrap_err(), MOVE_RETRY);
+        assert_eq!(visit(&m, &View::default(), 1, String::new(), false, None).unwrap_err(), MOVE_RETRY);
         assert_eq!(calls(), before);
         // The follow watch stays quiet instead of hinting at a car out of sync.
         watch(&m, &View::default());
         assert_eq!(calls(), before);
+        // A try after the wait also fails: now the restart message shows, with a longer wait.
+        wait_over();
+        assert!(!moves_off());
+        assert_eq!(jump(&m, to).unwrap_err(), MOVES_OFF);
+        assert_eq!(failures(), 2);
+        assert!(moves_off());
+        let before = calls();
+        assert_eq!(start(&m, to, "a place", false, false, None).unwrap_err(), MOVES_OFF);
+        assert_eq!(calls(), before);
     }
 
     #[test]
-    fn a_failed_place_turns_teleports_off() {
+    fn a_failed_place_backs_teleports_off_and_a_working_one_clears_it() {
         let _one = lock();
         let _run = Run::start(true);
         let m = Mod::new(&API, "tp-test").unwrap();
-        assert!(!place(&m, Guid { low: 1, high: 2 }, Vector3::new(0., 0., 0.)));
+        assert!(!place(&m, Guid { low: 1, high: 2 }, Vector3::new(10., 20., 1.)));
         assert!(moves_off());
+        faults(false);
+        wait_over();
+        assert!(place(&m, Guid { low: 1, high: 2 }, Vector3::new(10., 20., 1.)));
+        assert!(!moves_off());
+        assert_eq!(failures(), 0);
     }
 
     #[test]
-    fn a_failed_move_on_foot_turns_teleports_off() {
+    fn a_failed_move_on_foot_backs_teleports_off() {
         let _one = lock();
         let _run = Run::start(true);
         let m = Mod::new(&API, "tp-test").unwrap();
-        assert_eq!(on_foot_only(&m, Vector3::new(1., 2., 3.)).unwrap_err(), MOVES_OFF);
+        assert_eq!(on_foot_only(&m, Vector3::new(1., 2., 3.)).unwrap_err(), MOVE_RETRY);
         assert!(moves_off());
+        faults(false);
+        wait_over();
+        assert_eq!(on_foot_only(&m, Vector3::new(1., 2., 3.)), Ok(true));
+        assert!(!moves_off());
+        assert_eq!(failures(), 0);
     }
 
     #[test]
@@ -1799,17 +1896,141 @@ mod blocked_move_tests {
         assert_eq!(jump(&m, Vector3::new(10., 20., 5.)), Ok(true));
         assert!(place(&m, Guid { low: 1, high: 2 }, Vector3::new(10., 20., 1.)));
         assert!(!moves_off());
+        assert_eq!(failures(), 0);
     }
 
     #[test]
-    fn a_departure_whose_first_place_fails_says_teleports_are_off() {
+    fn a_failed_dispatch_that_works_later_turns_teleports_back_on() {
+        let _one = lock();
+        let _run = Run::start(true);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        let to = Vector3::new(10., 20., 5.);
+        // One failed call (the host had no script thread for it, say) backs
+        // teleports off. A call inside the wait is skipped, not latched forever.
+        assert_eq!(jump(&m, to).unwrap_err(), MOVE_RETRY);
+        assert!(moves_off());
+        faults(false);
+        let before = calls();
+        assert_eq!(jump(&m, to).unwrap_err(), MOVE_RETRY);
+        assert_eq!(calls(), before);
+        // After the wait the next teleport tries again and works; the state clears.
+        wait_over();
+        assert!(!moves_off());
+        assert_eq!(jump(&m, to), Ok(true));
+        assert!(!moves_off());
+        assert_eq!(failures(), 0);
+        assert!(backoff().retry_at.is_none());
+        // Teleports stay on for the rest of the session.
+        assert!(place(&m, Guid { low: 1, high: 2 }, Vector3::new(30., 40., 2.)));
+        assert!(!moves_off());
+    }
+
+    #[test]
+    fn the_wait_doubles_after_each_failed_try_and_is_capped() {
+        assert_eq!(retry_wait(1), MOVE_RETRY_FIRST);
+        assert_eq!(retry_wait(2), Duration::from_secs(2));
+        assert_eq!(retry_wait(3), Duration::from_secs(4));
+        assert_eq!(retry_wait(4), Duration::from_secs(8));
+        assert_eq!(retry_wait(5), MOVE_RETRY_MAX);
+        assert_eq!(retry_wait(u32::MAX), MOVE_RETRY_MAX);
+        let _one = lock();
+        let _run = Run::start(true);
+        let t = Instant::now() + Duration::from_secs(60);
+        move_failed(t);
+        assert_eq!(failures(), 1);
+        move_failed(t + Duration::from_millis(500));
+        assert_eq!(failures(), 1, "a call inside the wait does not add up");
+        move_failed(t + MOVE_RETRY_FIRST);
+        assert_eq!(failures(), 2);
+        for _ in 0..10 {
+            let at = backoff().retry_at.unwrap();
+            move_failed(at);
+        }
+        assert_eq!(failures(), 12);
+        let at = backoff().retry_at.unwrap();
+        move_failed(at);
+        assert_eq!(backoff().retry_at.unwrap(), at + MOVE_RETRY_MAX, "capped");
+    }
+
+    #[test]
+    fn a_failed_departure_releases_the_body_and_then_says_teleports_are_off() {
         let _one = lock();
         let _run = Run::start(true);
         let m = Mod::new(&API, "tp-test").unwrap();
         let me = Guid { low: 100, high: 200 };
         let to = Vector3::new(50., 60., 1.);
-        assert_eq!(depart(&m, me, Route::Foot, to, false, false).unwrap_err(), MOVES_OFF);
+        // The first failure gets the retry message; the interrupted trip lets the body go.
+        assert_eq!(depart(&m, me, Route::Foot, to, false, false).unwrap_err(), MOVE_RETRY);
         assert!(moves_off());
+        assert_eq!(failures(), 1);
         assert!(!busy(), "no trip is left held");
+        assert!(!frozen(), "the interrupted trip still lets the frozen body go");
+        // A try after the wait fails again: the restart message shows (#671).
+        wait_over();
+        assert_eq!(depart(&m, me, Route::Foot, to, false, false).unwrap_err(), MOVES_OFF);
+        assert_eq!(failures(), 2);
+        assert!(!busy());
+        assert!(!frozen());
+    }
+
+    #[test]
+    fn a_failed_departure_that_works_later_reaches_its_destination() {
+        let _one = lock();
+        let _run = Run::start(true);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        let me = Guid { low: 100, high: 200 };
+        let to = Vector3::new(50., 60., 1.);
+        assert_eq!(depart(&m, me, Route::Foot, to, false, false).unwrap_err(), MOVE_RETRY);
+        faults(false);
+        wait_over();
+        assert!(depart(&m, me, Route::Foot, to, false, false).is_ok());
+        assert!(!moves_off());
+        assert_eq!(failures(), 0);
+        cancel(&m, false);
+        assert!(!busy(), "the trip is over and the body let go");
+        assert!(!frozen());
+    }
+
+    #[test]
+    fn a_held_trip_in_return_finishes_release_while_moves_are_failing() {
+        let _one = lock();
+        let _run = Run::start(false);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        let me = Guid { low: 100, high: 200 };
+        let to = Vector3::new(50., 60., 1.);
+        assert!(depart(&m, me, Route::Foot, to, false, false).is_ok());
+        assert!(busy());
+        assert!(frozen());
+        // The trip is interrupted and the move native starts giving nothing.
+        // The return still finishes on a later tick with the ordinary move
+        // fallback, lets the body go, and records the failed no-offset call.
+        faults(true);
+        let mut h = (*held()).expect("trip held");
+        h.stage = Stage::Returning;
+        h.to = h.from;
+        h.since = Instant::now();
+        h.released = false;
+        let keep = advance(&m, &mut h);
+        *held() = keep.then_some(h);
+        assert!(!keep);
+        assert!(!busy());
+        assert!(!frozen());
+        assert!(moves_off());
+        assert_eq!(failures(), 1);
+    }
+
+    #[test]
+    fn a_failed_no_offset_move_still_lets_the_ordinary_move_release_the_body() {
+        let _one = lock();
+        let _run = Run::start(true);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        let body = Body { guid: Guid { low: 100, high: 200 }, model: 0x1234_0000 };
+        // Mid-trip: the body is held and the no-offset native gives nothing.
+        // The release falls back to the ordinary move, confirms the body there,
+        // and lets it go; the failed no-offset call starts the backoff.
+        HOST.with_borrow_mut(|h| h.frozen = true);
+        assert!(release(&m, body, Vector3::new(30., 40., 2.), true));
+        assert!(!frozen());
+        assert!(moves_off());
     }
 }
