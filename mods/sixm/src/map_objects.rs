@@ -48,6 +48,8 @@ const ASK_A_LOOK: usize = 4;
 const CANDIDATES_A_LOOK: usize = 32;
 /// How often the entries are looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(200);
+/// A search radius that takes in the whole map (m).
+const ANYWHERE: f32 = 100_000.0;
 /// An object goes this much beyond its distance (m).
 const KEEP_BEYOND: f32 = 25.0;
 /// How long the game may take to load a model, or to make an object, before
@@ -191,6 +193,8 @@ struct Entry {
 #[derive(Clone, Copy)]
 struct Deletion {
     guid: Guid,
+    /// Its model: in the world until the object is gone ([`models_in_play`]).
+    model: u64,
     retry_at: Instant,
 }
 
@@ -231,8 +235,8 @@ fn drain_deletes(
     done
 }
 
-fn begin_delete(queue: &mut VecDeque<Deletion>, guid: Guid, now: Instant) {
-    queue.push_back(Deletion { guid, retry_at: now });
+fn begin_delete(queue: &mut VecDeque<Deletion>, guid: Guid, model: u64, now: Instant) {
+    queue.push_back(Deletion { guid, model, retry_at: now });
 }
 
 fn remove_confirmed(e: &mut Entry, gone: &HashSet<Guid>) {
@@ -491,7 +495,7 @@ fn clear_map(m: &Mod, final_unload: bool) {
         let mut models = Vec::new();
         for e in &p.entries {
             match e.state {
-                State::Shown(g) if !final_unload => begin_delete(&mut p.deletions, g, now),
+                State::Shown(g) if !final_unload => begin_delete(&mut p.deletions, g, e.spec.model, now),
                 State::Asked(mut pending) => {
                     if pending.model_held { models.push(e.spec.model); }
                     pending.model_held = false;
@@ -618,9 +622,10 @@ enum Prepared {
     No,
 }
 
-fn prepare_model(m: &Mod, s: &Spec) -> Prepared {
+/// `placed`: another object of the model is in play ([`in_play_of`]).
+fn prepare_model(m: &Mod, s: &Spec, placed: bool) -> Prepared {
     use crate::own_models::ModelFit;
-    match crate::own_models::fit_model(m, s.model) {
+    match crate::own_models::fit_model(m, s.model, placed) {
         ModelFit::NotYet => Prepared::NotYet,
         ModelFit::Grown => Prepared::Go,
         ModelFit::Stock if crate::own_models::is_keyed(s.model) => {
@@ -787,6 +792,34 @@ fn settle(m: &Mod, g: Guid, s: &Spec, model_held: bool) {
     if model_held { unload(m, s.model); }
 }
 
+/// Whether an object of `model` is in play for the placer: asked for (it may be made), shown,
+/// leaving, late or being deleted.
+fn in_play_of(p: &Placer, model: u64) -> bool {
+    p.entries.iter().any(|e| e.spec.model == model && matches!(e.state, State::Asked(_) | State::Shown(_) | State::Leaving(_)))
+        || p.late.iter().any(|l| l.spec.model == model)
+        || p.deletions.iter().any(|d| d.model == model)
+}
+
+/// The models the placer has an object of in play ([`in_play_of`]); `None` when the placer is
+/// busy (never waited for: the caller holds the fits' lock, which placement takes under this one).
+pub(crate) fn models_in_play() -> Option<HashSet<u64>> {
+    let p = PLACER.try_lock().ok()?;
+    let p = p.as_ref()?;
+    Some({
+        p.entries.iter().filter(|e| matches!(e.state, State::Asked(_) | State::Shown(_) | State::Leaving(_)))
+            .map(|e| e.spec.model)
+            .chain(p.late.iter().map(|l| l.spec.model))
+            .chain(p.deletions.iter().map(|d| d.model))
+            .collect()
+    })
+}
+
+/// Whether the game has an object of `model` anywhere (`None`: it didn't say).
+pub(crate) fn object_anywhere(m: &Mod, model: u64) -> Option<bool> {
+    let me = game::player_ped(m).and_then(|ped| game::coords(m, ped))?;
+    Some(closest(m, model, me, ANYWHERE)? != Guid::NONE)
+}
+
 /// The models map files place, each once.
 pub(crate) fn models() -> std::sync::Arc<[u64]> {
     with(|p| {
@@ -925,7 +958,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             match e.state {
                 State::Shown(g) => {
-                    begin_delete(&mut p.deletions, g, now);
+                    begin_delete(&mut p.deletions, g, e.spec.model, now);
                     e.state = State::Leaving(g);
                     return true;
                 }
@@ -957,7 +990,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
     let expired = reconcile_late(&mut p.late, now, |late| {
         if let Some((g, used_height)) = made(m, &late.spec, &taken, &mut late.pending) {
             taken.push(g);
-            begin_delete(&mut p.deletions, g, now);
+            begin_delete(&mut p.deletions, g, late.spec.model, now);
             p.lifecycle.late_found = p.lifecycle.late_found.saturating_add(1);
             if used_height { p.lifecycle.height_found = p.lifecycle.height_found.saturating_add(1); }
             true
@@ -988,7 +1021,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         let e = &mut p.entries[i];
         let State::Shown(g) = e.state else { continue };
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
-            begin_delete(&mut p.deletions, g, now);
+            begin_delete(&mut p.deletions, g, e.spec.model, now);
             e.state = State::Leaving(g);
         } else if checked < CHECK_A_LOOK {
             checked += 1;
@@ -1024,7 +1057,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                             take_found(m, p, i, r, g, used_height);
                         } else {
                             if r.model_held { unload(m, e.spec.model); }
-                            begin_delete(&mut p.deletions, g, now);
+                            begin_delete(&mut p.deletions, g, e.spec.model, now);
                             e.state = State::Leaving(g);
                             p.lifecycle.late_found = p.lifecycle.late_found.saturating_add(1);
                             if used_height { p.lifecycle.height_found = p.lifecycle.height_found.saturating_add(1); }
@@ -1112,7 +1145,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             continue;
         }
-        match prepare_model(m, &spec) {
+        match prepare_model(m, &spec, in_play_of(p, spec.model)) {
             Prepared::Go => {}
             // Still loading as far as placement goes: its fit goes on next look.
             Prepared::NotYet if now.saturating_duration_since(since) <= LOAD_FOR => continue,
@@ -1265,7 +1298,7 @@ mod tests {
         let spec = Spec {model:1, pos:[0.0;3], rotation:[0.0;3], solid:true, frozen:true, distance:10.0};
         let mut e = Entry { owner: "map".into(), generation: 1, spec, state: State::Leaving(g) };
         let mut q = VecDeque::new();
-        begin_delete(&mut q, g, t);
+        begin_delete(&mut q, g, 0, t);
         let mut calls = 0;
         let gone = drain_deletes(&mut q, t, |_| Some(true), |_| calls += 1);
         remove_confirmed(&mut e, &gone);
@@ -1294,7 +1327,7 @@ mod tests {
         let mut entries: Vec<_> = (1..=21).map(|i| entry(State::Shown(g(i)))).collect();
         entries.extend([entry(State::Leaving(g(22))), entry(State::Asked(Pending { since: now, model_held: true, height: 2.0, offset: 0 }))]);
         let mut pending = VecDeque::new();
-        for guid in [g(22), g(23), g(1), Guid::NONE] { begin_delete(&mut pending, guid, now); }
+        for guid in [g(22), g(23), g(1), Guid::NONE] { begin_delete(&mut pending, guid, 0, now); }
         let mut requested = Vec::new();
         let out = dispatch_final_deletes(&entries, pending, |g| {
             requested.push(g.low);
@@ -1314,7 +1347,7 @@ mod tests {
         let t = Instant::now();
         let mut q = VecDeque::new();
         for low in 1..=64 {
-            begin_delete(&mut q, Guid { low, high: 1 }, t);
+            begin_delete(&mut q, Guid { low, high: 1 }, 0, t);
         }
         let mut checked = Vec::new();
         let mut calls = Vec::new();

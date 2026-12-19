@@ -594,7 +594,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}{}{}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}{}{}{}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
@@ -609,6 +609,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
                 served(&s),
                 s.registration.status(),
                 pictures::status(),
+                left_status(),
                 map_status.as_deref().unwrap_or_default()
             ));
         }
@@ -818,8 +819,14 @@ impl<T: PartialEq> Memo<T> {
     /// Whether it may stand for a fresh fit for this use.
     fn reusable(&self, use_: FitUse, now: Instant) -> bool {
         self.paused.is_none()
-            && (self.result.complete || (use_ == FitUse::Sweep && self.retry_at.is_some_and(|at| now < at)))
+            && (settled(&self.result) || (use_ == FitUse::Sweep && self.retry_at.is_some_and(|at| now < at)))
     }
+}
+
+/// A fit that stands for later ones: complete, and every box it needed grown is grown (none left
+/// as it was because the model was in the world).
+fn settled(f: &bounds::Fitted) -> bool {
+    f.complete && f.unwritten == 0
 }
 
 /// Who asks for a fit.
@@ -860,7 +867,7 @@ fn memo_fit<T: Copy + PartialEq>(
     };
     let mut from = None;
     if let Some(e) = entries.get_mut(&key).filter(|e| e.same(&binding, &shapes)) {
-        if e.reusable(use_, now) && (!e.result.complete || holds(&e.result)) {
+        if e.reusable(use_, now) && (!settled(&e.result) || holds(&e.result)) {
             return Some((e.result.clone(), Got::Kept));
         }
         from = e.paused.take();
@@ -870,7 +877,7 @@ fn memo_fit<T: Copy + PartialEq>(
         bounds::Fit::Paused(p) => (p.found(), Some(p), Got::Paused),
     };
     let result = Arc::new(result);
-    let retry_at = (!result.complete && paused.is_none()).then_some(now + FIT_RECHECK);
+    let retry_at = (!settled(&result) && paused.is_none()).then_some(now + FIT_RECHECK);
     entries.insert(key, Memo { binding, shapes, result: result.clone(), retry_at, paused });
     Some((result, got))
 }
@@ -950,8 +957,12 @@ fn region_writable(regions: &mut key_budget::Regions, since: &mut Option<Instant
 
 static FITS: std::sync::LazyLock<Mutex<FitCache>> = std::sync::LazyLock::new(|| Mutex::new(FitCache::default()));
 
+/// `in_world`: whether the model has an object in the world, asked only when a fit is made (the
+/// boxes of one that has are looked at, never written: [`bounds::Touch`]).
+#[allow(clippy::too_many_arguments)]
 fn fit_cached(
     cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant, use_: FitUse, spent: &dyn Fn() -> bool,
+    in_world: &mut dyn FnMut() -> bool,
 ) -> Option<(Arc<bounds::Fitted>, Got)> {
     let wanted = a.shapes(is_keyed(key).then_some(key));
     // No shapes: no model reads either.
@@ -961,8 +972,54 @@ fn fit_cached(
     let FitCache { entries, regions, regions_since, .. } = cache;
     memo_fit(entries, key, binding, ids, now, use_, bounds::still_holds, |binding, from| {
         let mut writable = |at: usize, len: usize| region_writable(regions, regions_since, at, len, Instant::now(), hook::query_region);
-        bounds::fit(base, key, binding, &wanted, from, &mut writable, spent)
+        let touch = if in_world() { bounds::Touch::Look } else { bounds::Touch::Write(&mut writable) };
+        bounds::fit(base, key, binding, &wanted, from, touch, spent)
     })
+}
+
+/// Models something other than the map placer made an object of ([`object_made`]): in the world
+/// from then on, as far as fits go.
+static MADE_ELSEWHERE: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// An object of `model` is being made by code other than the map placer: its boxes are never
+/// written again (the title's jobs may be reading them whenever).
+pub(crate) fn object_made(model: u64) {
+    MADE_ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(model);
+}
+
+/// Whether model `key` may have an object in the world, as far as anyone can tell: a stock
+/// model always may (the game places its own, from its streaming threads); a model of its own key
+/// when one was made elsewhere, the map placer has one in play (`placed`), or the game finds one
+/// anywhere (or can't say).
+fn in_world(m: &larp_mod_api::Mod, key: u64, placed: impl FnOnce() -> bool) -> bool {
+    world_says(key, || MADE_ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&key)),
+        placed, || crate::map_objects::object_anywhere(m, key))
+}
+
+/// [`in_world`], from what each one says, asked in that order and only as far as needed.
+fn world_says(key: u64, elsewhere: impl FnOnce() -> bool, placed: impl FnOnce() -> bool,
+    anywhere: impl FnOnce() -> Option<bool>) -> bool {
+    !is_keyed(key) || elsewhere() || placed() || anywhere() != Some(false)
+}
+
+/// Fits that left boxes as they were because the model was in the world: how many, which models.
+static LEFT_FITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LEFT_MODELS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// Counts (and says, once a model) a fit whose model was in the world and needed a box grown.
+fn note_left(m: &larp_mod_api::Mod, key: u64, f: &bounds::Fitted) {
+    if f.unwritten == 0 { return; }
+    LEFT_FITS.fetch_add(1, Relaxed);
+    if LEFT_MODELS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(key) {
+        m.log(&format!("models: {key:016x} is in the world: {} box(es) left as they are until it has no object \
+            (a grown part came in after its first object)", f.unwritten));
+    }
+}
+
+/// For `models status`.
+fn left_status() -> String {
+    let models = LEFT_MODELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.len());
+    format!(" boxes-left-in-world={models} model(s), {} fit(s)", LEFT_FITS.load(Relaxed))
 }
 
 fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
@@ -970,14 +1027,20 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
     let Some(base) = (!keys.is_empty()).then(crate::pool::title_at_hand).flatten() else { return };
     let begin = Instant::now();
     let spent = || begin.elapsed() >= FIT_SLICE;
+    // The map placer's models in play, read once a tick and only when a fit is made.
+    let mut placed: Option<Option<std::collections::HashSet<u64>>> = None;
     let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
     cache.plan(a);
     cache.follow(keys);
     cache.slice(begin, spent, |cache, key| {
-        let (f, got) = fit_cached(cache, a.as_ref(), base, key, begin, FitUse::Sweep, &spent)?;
+        // A busy placer (it can't be asked now) counts as having one.
+        let mut live = || in_world(m, key, || placed.get_or_insert_with(crate::map_objects::models_in_play)
+            .as_ref().is_none_or(|s| s.contains(&key)));
+        let (f, got) = fit_cached(cache, a.as_ref(), base, key, begin, FitUse::Sweep, &spent, &mut live)?;
         if got == Got::Fitted && (f.info_grew || f.drawable_grew || f.buffer_grew) {
             m.log(&format!("models: {key:016x} loaded: {} grown part(s), its boxes grown to hold them", f.parts));
         }
+        if got == Got::Fitted { note_left(m, key, &f); }
         Some(got)
     });
 }
@@ -1183,6 +1246,43 @@ mod fit_cache_tests {
         }
     }
 
+    /// Who says a model is in the world: any stock model; a model of its own key once made
+    /// elsewhere, while the placer has one, or when the game finds one or can't say.
+    #[test]
+    fn a_model_is_in_the_world_unless_every_sign_says_not() {
+        let keyed = 0x5a5a_0000_0000_0001;
+        let ask = |e, p, a: Option<bool>| world_says(keyed, || e, || p, || a);
+        assert!(!ask(false, false, Some(false)));
+        assert!(ask(true, false, Some(false)) && ask(false, true, Some(false)) && ask(false, false, Some(true)));
+        assert!(ask(false, false, None), "the game couldn't say: in the world");
+        assert!(world_says(0x1234, || panic!(), || panic!(), || panic!()), "a stock model always is, nothing asked");
+    }
+
+    /// A model's boxes are grown before its first object; a grown part that comes in while it
+    /// is in the world is reported and left, and grown once it has no object again.
+    #[test]
+    fn boxes_grow_only_while_a_model_has_no_object() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        // What a fit does with the model in the world or not: written, or left (and counted).
+        let fit = |live: bool, parts: usize| move |_, _| bounds::Fit::Done(bounds::Fitted {
+            unwritten: if live { 1 } else { 0 }, ..fitted(parts, true) });
+        let mut place = |shapes: Vec<usize>, live: bool, parts: usize| {
+            let (f, got) = memo_fit(&mut entries, 7, Some(1u64), shapes, now, FitUse::Place, |_| true, fit(live, parts)).unwrap();
+            (settle_fit(Some(&f), |_| true, |_| {}), f.unwritten, got)
+        };
+        // Before its first object: grown, and that fit stands for the next objects.
+        assert_eq!(place(vec![9, 0], false, 1), (ModelFit::Grown, 0, Got::Fitted));
+        assert_eq!(place(vec![9, 0], true, 1), (ModelFit::Grown, 0, Got::Kept));
+        // A second grown part comes in while it has objects: looked at, left, said; the object is
+        // still made (it's a matter of culling), and the fit is not kept.
+        assert_eq!(place(vec![9, 10, 0], true, 2), (ModelFit::Grown, 1, Got::Fitted));
+        assert!(!entries[&7].reusable(FitUse::Place, now) && !entries[&7].reusable(FitUse::Sweep, now + FIT_RECHECK));
+        // The sweep tries again after its retry time; with no object by then, it grows them.
+        let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10, 0], now + FIT_RECHECK, FitUse::Sweep, |_| true, fit(false, 2)).unwrap();
+        assert!(got == Got::Fitted && settled(&f));
+    }
+
     /// Regions found writable are kept for a while and asked about again after it.
     #[test]
     fn writable_regions_are_asked_once_then_kept_a_while() {
@@ -1239,7 +1339,9 @@ pub(crate) enum ModelFit {
 
 /// The verdict on a fit for placement: only a complete fit, still the model's, lets an object be
 /// made with grown parts, and only then is its collision installed (`install`). A partial fit,
-/// however many parts it found, is [`ModelFit::NotYet`]: no collision, no object.
+/// however many parts it found, is [`ModelFit::NotYet`]: no collision, no object. A complete fit
+/// of a model already in the world whose boxes were left as they are still makes its object
+/// (they are a matter of culling, and grow once it has none: [`note_left`]).
 fn settle_fit(f: Option<&bounds::Fitted>, still_bound: impl FnOnce(&bounds::Fitted) -> bool,
     install: impl FnOnce(&bounds::Fitted)) -> ModelFit {
     let Some(f) = f else { return ModelFit::Stock };
@@ -1251,7 +1353,8 @@ fn settle_fit(f: Option<&bounds::Fitted>, still_bound: impl FnOnce(&bounds::Fitt
 
 /// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any, and says
 /// whether its object may be made, and as what ([`ModelFit`]).
-pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> ModelFit {
+/// `placed`: the map placer has another object of this model in play.
+pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64, placed: bool) -> ModelFit {
     let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return ModelFit::Stock };
     if is_keyed(key) && keys::known_slot(key).is_none() { return ModelFit::Stock; }
     let Some(base) = crate::pool::title_at_hand() else { return ModelFit::Stock };
@@ -1259,10 +1362,14 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> ModelFit {
     let f = {
         let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
         cache.plan(&a);
-        fit_cached(&mut cache, a.as_ref(), base, key, begin, FitUse::Place, &|| begin.elapsed() >= FIT_SLICE)
+        fit_cached(&mut cache, a.as_ref(), base, key, begin, FitUse::Place, &|| begin.elapsed() >= FIT_SLICE,
+            &mut || in_world(m, key, || placed))
     };
-    if let Some((f, Got::Fitted)) = &f && (f.info_grew || f.drawable_grew || f.buffer_grew) {
-        m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
+    if let Some((f, Got::Fitted)) = &f {
+        if f.info_grew || f.drawable_grew || f.buffer_grew {
+            m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
+        }
+        note_left(m, key, f);
     }
     settle_fit(f.as_ref().map(|(f, _)| f.as_ref()), |f| bounds::stock_drawable(base, key) == (f.info, f.drawable), |f| {
         if f.pieces.is_empty() { return; }

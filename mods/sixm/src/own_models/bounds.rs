@@ -9,6 +9,12 @@
 //! and the part's corner buffer's (+50/+60). An object keeps the boxes it was made with, so map
 //! objects fit their model right before they are made ([`super::fit_model`]).
 //!
+//! Boxes are written only where the title can't be reading them: a corner buffer's own box while
+//! the loading thread builds it ([`super::hook`]), and every other box only while the model has no
+//! object in the world (before its first object, or once its last is gone). The title's jobs read
+//! the boxes of models in the world on their own threads, beside the script thread: a write then
+//! raced them and froze the game. A model in the world is only looked at ([`Touch::Look`]).
+//!
 //! Every address is read only if readable, written only if writable, and the walk stops at the
 //! first hop that isn't as expected.
 use super::swaps::{bounds, layout};
@@ -76,17 +82,31 @@ fn drawable(base: usize, info: usize) -> Option<usize> {
 
 /// Grows the box (min at `at`, max at `at + 0x10`) to hold `low..high`. Whether it changed.
 pub(super) fn grow_box(at: usize, low: [f32; 3], high: [f32; 3]) -> Option<bool> {
-    grow_box_with(at, low, high, &mut super::hook::writable)
+    grow_box_with(at, low, high, &mut Touch::Write(&mut super::hook::writable))
 }
 
-/// [`grow_box`], with `writable` the proof that the box may be written.
-fn grow_box_with(at: usize, low: [f32; 3], high: [f32; 3], writable: &mut dyn FnMut(usize, usize) -> bool) -> Option<bool> {
+/// How a fit may touch a model's boxes. The title's jobs read the boxes of every model with an
+/// object in the world, on their own threads, while the script thread runs: a box is written
+/// only where they can't be reading it.
+pub(super) enum Touch<'a> {
+    /// No object of it in the world: boxes grown, each write proven by the check.
+    Write(&'a mut dyn FnMut(usize, usize) -> bool),
+    /// In the world: only looked at. Whether a box would grow is told, never done.
+    Look,
+}
+
+/// [`grow_box`], as `touch` allows: `Some(true)` when it grew, or (looking) would grow.
+fn grow_box_with(at: usize, low: [f32; 3], high: [f32; 3], touch: &mut Touch<'_>) -> Option<bool> {
     // Read first: the bytes are there now, whatever a kept region proof says.
     let old = get::<[f32; 7]>(at)?;
+    if (0..3).any(|a| !old[a].is_finite() || !old[a+4].is_finite() || old[a] > old[a+4]) { return None; }
+    let writable = match touch {
+        Touch::Write(writable) => writable,
+        Touch::Look => return Some((0..3).any(|a| low[a] < old[a] || high[a] > old[a + 4])),
+    };
     if !writable(at, 0x1C) {
         return None;
     }
-    if (0..3).any(|a| !old[a].is_finite() || !old[a+4].is_finite() || old[a] > old[a+4]) { return None; }
     let mut changed = false;
     for a in 0..3 {
         let (lo, hi) = (old[a], old[a+4]);
@@ -118,11 +138,12 @@ pub(super) fn holds_box(at: usize) -> bool {
 /// else it becomes the box's own.
 #[cfg(test)]
 fn fit_sphere(at: usize) -> Option<()> {
-    fit_sphere_with(at, &mut super::hook::writable)
+    fit_sphere_with(at, &mut Touch::Write(&mut super::hook::writable))
 }
 
-/// [`fit_sphere`], with `writable` the proof that the sphere may be written.
-fn fit_sphere_with(at: usize, writable: &mut dyn FnMut(usize, usize) -> bool) -> Option<()> {
+/// [`fit_sphere`], as `touch` allows: looking, nothing (its box tells).
+fn fit_sphere_with(at: usize, touch: &mut Touch<'_>) -> Option<()> {
+    let Touch::Write(writable) = touch else { return Some(()) };
     if !crate::pool::readable(at, 0x10) || !writable(at, 0x10) {
         return None;
     }
@@ -384,6 +405,9 @@ pub(super) struct Fitted {
     pub drawable_grew: bool,
     /// A grown part's corner buffer box grew (each time it loads).
     pub buffer_grew: bool,
+    /// Boxes that must grow to hold its parts but were left as they are: the model is in the
+    /// world ([`Touch::Look`]). A fit with any is no final fit, however complete.
+    pub unwritten: usize,
     /// The model info and drawable walked (0 if not found).
     pub info: usize,
     pub drawable: usize,
@@ -444,25 +468,26 @@ pub(super) enum Fit {
 
 /// What a fit may use: whether the model is still the one bound, whether a region may be
 /// written, and whether its time is up.
-pub(super) struct Ctx<'a> {
+pub(super) struct Ctx<'a, 't> {
     pub current: &'a dyn Fn() -> bool,
-    pub writable: &'a mut dyn FnMut(usize, usize) -> bool,
+    pub touch: Touch<'t>,
     pub spent: &'a dyn Fn() -> bool,
 }
 
 /// Grows the boxes of model `key` around the grown parts in its drawable, from `from` (a walk
 /// paused before) or from the start.
 pub(super) fn fit(base: usize, key: u64, expected: Binding, wanted: &Wanted<'_>, from: Option<Box<Progress>>,
-    writable: &mut dyn FnMut(usize, usize) -> bool, spent: &dyn Fn() -> bool) -> Fit {
+    touch: Touch<'_>, spent: &dyn Fn() -> bool) -> Fit {
     let current = || binding(base, key) == Some(expected);
-    fit_walk(expected, super::is_keyed(key), wanted, from, Ctx { current: &current, writable, spent })
+    fit_walk(expected, super::is_keyed(key), wanted, from, Ctx { current: &current, touch, spent })
 }
 
 /// [`fit`] on the drawable and model info of `expected`, as long as `current` says it is still
 /// the model's. Bounded: at most 64 models and [`MOST_PROBES`] part slots are looked at, and once
 /// `spent` says so it pauses before the next part (at least one part a call, so it always moves).
-fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted<'_>, from: Option<Box<Progress>>, cx: Ctx<'_>) -> Fit {
-    let Ctx { current, writable, spent } = cx;
+fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted<'_>, from: Option<Box<Progress>>, cx: Ctx<'_, '_>) -> Fit {
+    let Ctx { current, mut touch, spent } = cx;
+    let writing = matches!(touch, Touch::Write(_));
     if wanted.shapes.is_empty() || !current() { return Fit::Done(Fitted::default()); }
     let (info, d) = (expected.info, expected.drawable);
     let shapes = ShapeIndex::new(&wanted.shapes);
@@ -505,17 +530,23 @@ fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted<'_>, from: Option<Bo
                     && ptr(parts + 8 * j) == Some(part) && ptr(part + 8) == Some(v)
                     && ptr(v + 0x18) == Some(memory);
                 if !current_part() { return Fit::Done(Fitted::default()); }
-                let wrote = grow_box_with(v + 0x50, s.low, s.high, writable);
-                if wrote == Some(true) { p.out.buffer_grew = true; }
+                let wrote = grow_box_with(v + 0x50, s.low, s.high, &mut touch);
+                let mut grew = wrote == Some(true);
                 let mut part_ok = wrote.is_some();
                 if let Some(pairs) = ptr(model + 0x18) {
                     if !current_part() || ptr(model + 0x18) != Some(pairs) { return Fit::Done(Fitted::default()); }
-                    part_ok &= grow_box_with(pairs + 0x20 * (j + usize::from(n >= 2)), s.low, s.high, writable).is_some();
+                    let wrote = grow_box_with(pairs + 0x20 * (j + usize::from(n >= 2)), s.low, s.high, &mut touch);
+                    grew |= wrote == Some(true);
+                    part_ok &= wrote.is_some();
                     if n >= 2 {
                         if !current_part() || ptr(model + 0x18) != Some(pairs) { return Fit::Done(Fitted::default()); }
-                        part_ok &= grow_box_with(pairs, s.low, s.high, writable).is_some();
+                        let wrote = grow_box_with(pairs, s.low, s.high, &mut touch);
+                        grew |= wrote == Some(true);
+                        part_ok &= wrote.is_some();
                     }
                 }
+                if grew && writing { p.out.buffer_grew = true; }
+                if grew && !writing { p.out.unwritten += 1; }
                 if part_ok { p.seen.insert(shape); } else { p.whole = false; }
                 p.out.parts += 1;
                 if !s.pieces.is_empty() && p.solid.insert(std::sync::Arc::as_ptr(&s.pieces) as usize) {
@@ -545,16 +576,16 @@ fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted<'_>, from: Option<Bo
     if !current() { return Fit::Done(Fitted::default()); }
     (out.low, out.high) = (low, high);
     let mut envelope = false;
-    if let Some(grew) = grow_box_with(d + 0x30, low, high, writable) {
+    if let Some(grew) = grow_box_with(d + 0x30, low, high, &mut touch) {
         if !current() { return Fit::Done(Fitted::default()); }
-        envelope = fit_sphere_with(d + 0x20, writable).is_some();
-        out.drawable_grew = grew;
+        envelope = fit_sphere_with(d + 0x20, &mut touch).is_some();
+        if writing { out.drawable_grew = grew } else { out.unwritten += usize::from(grew) }
     }
     if !current() { return Fit::Done(Fitted::default()); }
-    if let Some(grew) = grow_box_with(info + 0x30, low, high, writable) {
+    if let Some(grew) = grow_box_with(info + 0x30, low, high, &mut touch) {
         if !current() { return Fit::Done(Fitted::default()); }
-        envelope &= fit_sphere_with(info + 0x20, writable).is_some();
-        out.info_grew = grew;
+        envelope &= fit_sphere_with(info + 0x20, &mut touch).is_some();
+        if writing { out.info_grew = grew } else { out.unwritten += usize::from(grew) }
     } else { envelope = false; }
     out.complete = whole && envelope && all_found;
     Fit::Done(out)
@@ -835,7 +866,7 @@ mod tests {
     fn walk(m: &Model, keyed: bool, current: bool, wanted: &Wanted<'_>) -> Fitted {
         let current = move || current;
         done(fit_walk(bound(m), keyed, wanted, None,
-            Ctx { current: &current, writable: &mut super::super::hook::writable, spent: &|| false }))
+            Ctx { current: &current, touch: Touch::Write(&mut super::super::hook::writable), spent: &|| false }))
     }
 
     #[test]
@@ -876,6 +907,35 @@ mod tests {
         assert!(walk(&m, false, true, &wanted).complete);
         // Not the model's any more: nothing, and nothing final.
         assert_eq!(walk(&m, false, false, &wanted), Fitted::default());
+    }
+
+    /// A model in the world: its boxes looked at, never written; what they'd need is told.
+    #[test]
+    fn a_model_in_the_world_is_never_written() {
+        let (a, b): (Vec<u8>, Vec<u8>) = ((0..200u8).collect(), (1..201u8).collect());
+        let shapes = [grown(&a, -2., 2.), grown(&b, -3., 5.)];
+        let wanted = Wanted { shapes: shapes.iter().collect(), pending: 0 };
+        let mut f = Fake(Vec::new());
+        // Its first part in, before any object: written.
+        let m = model(&mut f, &[a.as_ptr() as usize, 0]);
+        let first = walk(&m, true, true, &Wanted { shapes: vec![&shapes[0]], pending: 0 });
+        assert!(!first.complete && first.unwritten == 0 && first.drawable_grew && first.info_grew);
+        assert!(still_holds(&first));
+        // The second part comes in once the model has objects: every byte stays as it is.
+        Fake::put(m.buffers[1] + 0x18, b.as_ptr() as usize);
+        let bytes = |at: usize, n: usize| { let mut v = vec![0; n]; assert!(crate::pool::copy(at, &mut v)); v };
+        let before = [bytes(m.d, 0x50), bytes(m.info, 0x50), bytes(m.buffers[1] + 0x50, 0x20)];
+        let looked = done(fit_walk(bound(&m), true, &wanted, None, Ctx { current: &|| true, touch: Touch::Look, spent: &|| false }));
+        assert_eq!([bytes(m.d, 0x50), bytes(m.info, 0x50), bytes(m.buffers[1] + 0x50, 0x20)], before);
+        // Told: complete as a walk, but the second part's box, the drawable's and the info's left.
+        assert_eq!((looked.parts, looked.complete, looked.unwritten), (2, true, 3));
+        assert!(!looked.buffer_grew && !looked.drawable_grew && !looked.info_grew);
+        // With no object again: grown.
+        let then = walk(&m, true, true, &wanted);
+        assert!(then.complete && then.unwritten == 0 && then.drawable_grew);
+        // Looked at once all hold: nothing left.
+        let again = done(fit_walk(bound(&m), true, &wanted, None, Ctx { current: &|| true, touch: Touch::Look, spent: &|| false }));
+        assert_eq!((again.complete, again.unwritten), (true, 0));
     }
 
     #[test]
@@ -926,7 +986,7 @@ mod tests {
             let began = clock.get();
             let spent = || clock.get() - began >= DEADLINE;
             let step = fit_walk(bound(&m), true, &wanted, from.take(),
-                Ctx { current: &|| true, writable: &mut slow, spent: &spent });
+                Ctx { current: &|| true, touch: Touch::Write(&mut slow), spent: &spent });
             // The deadline and at most one unit past it: a part (one box here) or the model's
             // own boxes and spheres (four checks).
             let took = clock.get() - began;
