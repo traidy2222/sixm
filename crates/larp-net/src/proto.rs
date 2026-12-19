@@ -528,6 +528,32 @@ pub struct NetObject {
     /// the same person. None from older clients and servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<u32>,
+    /// Current admitted seat link for a seated NPC [`ObjectKind::Ped`].
+    /// Omitted when `None`; validated and updated by the server from
+    /// [`ClientMsg::Share`] and `Datagram::Object` `SP01`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatLink>,
+}
+
+/// Highest valid passenger seat index for a [`SeatLink`]. The title's fixed
+/// 16-slot seat array spans `-1` (driver) through `14` (passengers).
+pub const MAX_SEAT: i8 = 14;
+
+/// Links an NPC [`ObjectKind::Ped`] object to a seat in a shared
+/// [`ObjectKind::Vehicle`] object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatLink {
+    /// Shared [`ObjectKind::Vehicle`] [`NetObject::id`].
+    pub vehicle: u32,
+    /// Seat index: `-1` = driver, `0..=MAX_SEAT` = passenger.
+    pub seat: i8,
+}
+
+impl SeatLink {
+    /// Whether `vehicle` is non-zero and `seat` lies in `-1..=MAX_SEAT`.
+    pub fn is_valid_shape(self) -> bool {
+        self.vehicle != 0 && (-1..=MAX_SEAT).contains(&self.seat)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1078,6 +1104,10 @@ pub enum ClientMsg {
         /// game picks from the model. Older servers ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preset: Option<u32>,
+        /// Optional initial seat link for an NPC [`ObjectKind::Ped`] when
+        /// [`crate::world::SHARED_TRAFFIC_VEHICLES`] is negotiated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seat: Option<SeatLink>,
     },
     /// Hand object `object` to us (we are at it, say in its driver's seat).
     Take { object: u32 },
@@ -1854,10 +1884,11 @@ impl Datagram {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
                 b.push(s.doors);
-                // Old p11 readers consume the fixed prefix (plus SP01 at STATE_LEN);
-                // an old relay drops trailing extensions. Keep SP01 first so old
-                // builds continue reading seat_parent at STATE_LEN.
-                if matches!(self, Datagram::State { .. }) && s.seat_parent != 0
+                // Old p11 readers consume the fixed prefix (plus SP01 at STATE_LEN
+                // on State, and skip 8 bytes cleanly on Object); an old relay drops
+                // trailing extensions. Keep SP01 first so old builds continue
+                // reading seat_parent at STATE_LEN.
+                if s.seat_parent != 0
                     && s.vehicle != 0 && s.flags & flags::IN_VEHICLE != 0 && s.seat >= -1 {
                     b.extend_from_slice(b"SP01");
                     b.extend_from_slice(&s.seat_parent.to_le_bytes());
@@ -1914,7 +1945,7 @@ impl Datagram {
                 while tail.len() >= 4 {
                     match &tail[..4] {
                         b"SP01" => {
-                            if tag == STATE && vehicle != 0 && state_flags & flags::IN_VEHICLE != 0 && seat >= -1 {
+                            if vehicle != 0 && state_flags & flags::IN_VEHICLE != 0 && seat >= -1 {
                                 if tail.len() < 8 { return None; }
                                 seat_parent = u32::from_le_bytes(tail[4..8].try_into().ok()?);
                                 tail = &tail[8..];
@@ -3045,7 +3076,7 @@ mod vehicle_paint_tests {
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
         let mut o = NetObject { auto_place: true, id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
-            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, preset: None, looks: None };
+            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, preset: None, looks: None, seat: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 78, paint));
@@ -3198,11 +3229,11 @@ mod vehicle_paint_tests {
 
     #[test]
     fn a_shared_persons_preset_is_optional_both_ways() {
-        let plain = ClientMsg::Share { kind: ObjectKind::Ped, model: 7, pos: [1.0, 2.0, 3.0], heading: 4.0, tag: 5, preset: None };
+        let plain = ClientMsg::Share { kind: ObjectKind::Ped, model: 7, pos: [1.0, 2.0, 3.0], heading: 4.0, tag: 5, preset: None, seat: None };
         let wire = serde_json::to_string(&plain).unwrap();
         assert!(!wire.contains("preset"), "nothing new is sent without one: {wire}");
         assert_eq!(serde_json::from_str::<ClientMsg>(&wire).unwrap(), plain);
-        let with = ClientMsg::Share { kind: ObjectKind::Ped, model: 7, pos: [1.0, 2.0, 3.0], heading: 4.0, tag: 5, preset: Some(0xdc7e_739b) };
+        let with = ClientMsg::Share { kind: ObjectKind::Ped, model: 7, pos: [1.0, 2.0, 3.0], heading: 4.0, tag: 5, preset: Some(0xdc7e_739b), seat: None };
         let wire = serde_json::to_string(&with).unwrap();
         assert_eq!(serde_json::from_str::<ClientMsg>(&wire).unwrap(), with);
         // An older server's Share, without the field, still takes it.
@@ -3212,7 +3243,7 @@ mod vehicle_paint_tests {
         let OldMsg::Share { model, tag } = serde_json::from_str(&wire).unwrap();
         assert_eq!((model, tag), (7, 5));
         // And an object: an older client's copy of it ignores the preset.
-        let object = NetObject { auto_place: false, id: 1, owner: 2, kind: ObjectKind::Ped, model: 7, pos: [0.0; 3], heading: 0.0, tag: 5, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: Some(9), looks: None };
+        let object = NetObject { auto_place: false, id: 1, owner: 2, kind: ObjectKind::Ped, model: 7, pos: [0.0; 3], heading: 0.0, tag: 5, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: Some(9), looks: None, seat: None };
         let wire = serde_json::to_string(&object).unwrap();
         assert_eq!(serde_json::from_str::<NetObject>(&wire).unwrap(), object);
         let none = NetObject { preset: None, ..object };
@@ -3362,7 +3393,8 @@ mod vehicle_paint_tests {
     fn a_spawn_preset_stays_through_the_owners_looks_and_only_the_server_sets_it() {
         let mut car = NetObject { auto_place: false, id: 3, owner: 2, kind: ObjectKind::Vehicle, model: 77, pos: [0.0; 3],
             heading: 0.0, tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0,
-            preset: None, looks: VehicleLooks { version: 1, model: 77, preset: 0x99, spawn_preset: Some(0x99), ..Default::default() }.checked() };
+            preset: None, looks: VehicleLooks { version: 1, model: 77, preset: 0x99, spawn_preset: Some(0x99), ..Default::default() }.checked(),
+            seat: None };
         let full = VehicleLooks { version: 2, model: 77, kit: 0x900, preset: 0x99, parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xC1)], ..Default::default() };
         assert_eq!(car.cache_looks(2, full), LooksCacheResult::Updated);
         assert_eq!(car.looks.as_ref().and_then(|l| l.spawn_preset), Some(0x99));
@@ -3404,7 +3436,7 @@ mod vehicle_paint_tests {
             paint_epoch: None,
             paint: None,
             owner_epoch: 0,
-            preset: None, looks: None,
+            preset: None, looks: None, seat: None,
         };
         let v1 = VehicleLooks {
             version: 1,
@@ -3458,7 +3490,7 @@ mod vehicle_paint_tests {
             paint_epoch: None,
             paint: None,
             owner_epoch: 0,
-            preset: None, looks: None,
+            preset: None, looks: None, seat: None,
         };
         let cop_car_looks = VehicleLooks {
             version: 1,
@@ -3753,6 +3785,228 @@ mod wanted_compat {
         for msg in server_msgs {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn seat_link_round_trips_and_golden_bytes_omit_when_none() {
+        // Shape boundaries: valid vehicle != 0 and seat in -1..=MAX_SEAT (14).
+        assert!(!SeatLink { vehicle: 0, seat: -1 }.is_valid_shape());
+        assert!(!SeatLink { vehicle: 1, seat: -2 }.is_valid_shape());
+        assert!(!SeatLink { vehicle: 1, seat: NO_SEAT }.is_valid_shape());
+        assert!(!SeatLink { vehicle: 1, seat: MAX_SEAT + 1 }.is_valid_shape());
+        assert!(!SeatLink { vehicle: 1, seat: i8::MAX }.is_valid_shape());
+        assert!(!SeatLink { vehicle: 1, seat: i8::MIN }.is_valid_shape());
+        for seat in -1..=MAX_SEAT {
+            assert!(SeatLink { vehicle: 42, seat }.is_valid_shape());
+        }
+
+        // Golden JSON for ClientMsg::Share with seat: None (identical to pre-PR2 format).
+        let plain_share = ClientMsg::Share {
+            kind: ObjectKind::Ped,
+            model: 0x1234,
+            pos: [1.0, 2.0, 3.0],
+            heading: 90.0,
+            tag: 7,
+            preset: None,
+            seat: None,
+        };
+        let plain_share_json = serde_json::to_string(&plain_share).unwrap();
+        assert_eq!(
+            plain_share_json,
+            r#"{"t":"share","kind":"ped","model":4660,"pos":[1.0,2.0,3.0],"heading":90.0,"tag":7}"#
+        );
+        assert_eq!(serde_json::from_str::<ClientMsg>(&plain_share_json).unwrap(), plain_share);
+
+        // Seated Share round-trips cleanly and old servers without `seat` ignore unknown field.
+        let seated_share = ClientMsg::Share {
+            kind: ObjectKind::Ped,
+            model: 0x1234,
+            pos: [1.0, 2.0, 3.0],
+            heading: 90.0,
+            tag: 8,
+            preset: None,
+            seat: Some(SeatLink { vehicle: 99, seat: -1 }),
+        };
+        let seated_share_json = serde_json::to_string(&seated_share).unwrap();
+        assert!(seated_share_json.contains(r#""seat":{"vehicle":99,"seat":-1}"#));
+        assert_eq!(serde_json::from_str::<ClientMsg>(&seated_share_json).unwrap(), seated_share);
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum LegacyClientMsg {
+            Share { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32 },
+        }
+        assert_eq!(
+            serde_json::from_str::<LegacyClientMsg>(&seated_share_json).unwrap(),
+            LegacyClientMsg::Share { kind: ObjectKind::Ped, model: 0x1234, pos: [1.0, 2.0, 3.0], heading: 90.0, tag: 8 }
+        );
+
+        // Golden JSON for NetObject with seat: None (identical to pre-PR2 format).
+        let plain_obj = NetObject {
+            auto_place: false,
+            id: 5,
+            owner: 2,
+            kind: ObjectKind::Ped,
+            model: 77,
+            pos: [1.0, 2.0, 3.0],
+            heading: 45.0,
+            tag: 9,
+            parked_source: None,
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            preset: None,
+            looks: None,
+            seat: None,
+        };
+        let plain_obj_json = serde_json::to_string(&plain_obj).unwrap();
+        assert_eq!(
+            plain_obj_json,
+            r#"{"id":5,"owner":2,"kind":"ped","model":77,"pos":[1.0,2.0,3.0],"heading":45.0,"tag":9,"owner_epoch":0}"#
+        );
+        assert_eq!(serde_json::from_str::<NetObject>(&plain_obj_json).unwrap(), plain_obj);
+
+        let seated_obj = NetObject { seat: Some(SeatLink { vehicle: 12, seat: 0 }), ..plain_obj.clone() };
+        let seated_obj_json = serde_json::to_string(&seated_obj).unwrap();
+        assert!(seated_obj_json.contains(r#""seat":{"vehicle":12,"seat":0}"#));
+        assert_eq!(serde_json::from_str::<NetObject>(&seated_obj_json).unwrap(), seated_obj);
+        // Old client NetObject struct without `seat` ignores the unknown field.
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct LegacyNetObject { id: u32, owner: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32 }
+        assert_eq!(
+            serde_json::from_str::<LegacyNetObject>(&seated_obj_json).unwrap(),
+            LegacyNetObject { id: 5, owner: 2, kind: ObjectKind::Ped, model: 77, pos: [1.0, 2.0, 3.0], heading: 45.0, tag: 9 }
+        );
+    }
+
+    #[test]
+    fn datagram_object_sp01_round_trips_and_decodes_fuzz_table_without_panic() {
+        let base_state = PlayerState {
+            seq: 11,
+            time: 500,
+            pos: [10.0, 20.0, 30.0],
+            heading: 180.0,
+            model: 0xabcd,
+            vehicle: 0x5566,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            seat_parent: 0,
+            ..Default::default()
+        };
+        // Golden bytes without seat_parent: exact 95 bytes, byte-identical (no SP01).
+        let unseated = Datagram::Object { id: 7, state: base_state }.encode();
+        assert_eq!(unseated.len(), STATE_LEN);
+        assert_eq!(unseated[0], OBJECT);
+        assert_eq!(Datagram::decode(&unseated), Some(Datagram::Object { id: 7, state: base_state }));
+
+        // With SP01 + DI01 + VL01 + AR01 on Datagram::Object: exact layout and round-trip.
+        let full_state = PlayerState {
+            seat_parent: 0x1234_5678,
+            driver_inputs: Some(DriverInputs { steer: 0.25, throttle: 0.5, brake: 0.0, handbrake: false }),
+            lights: Some(VehicleLights { flags: 3, siren: 1 }),
+            armour: Some(50.0),
+            ..base_state
+        };
+        let encoded = Datagram::Object { id: 7, state: full_state }.encode();
+        assert_eq!(encoded.len(), STATE_LEN + 8 + 8 + 6 + 8);
+        assert_eq!(&encoded[STATE_LEN..STATE_LEN + 4], b"SP01");
+        assert_eq!(u32::from_le_bytes(encoded[STATE_LEN + 4..STATE_LEN + 8].try_into().unwrap()), 0x1234_5678);
+        assert_eq!(&encoded[STATE_LEN + 8..STATE_LEN + 16], b"DI01\x20\x40\x00\x00");
+        let decoded_state = PlayerState {
+            driver_inputs: Some(DriverInputs::from_bytes([32, 64, 0, 0])),
+            ..full_state
+        };
+        assert_eq!(Datagram::decode(&encoded), Some(Datagram::Object { id: 7, state: decoded_state }));
+        // Compact state preserves SP01 verbatim on Datagram::Object.
+        let compact = crate::compact_state::pack(&encoded).unwrap();
+        assert_eq!(crate::compact_state::unpack(&compact).unwrap(), encoded);
+
+        // Seated NPC low-rate heartbeat size check (matches step3-design.md §2.4):
+        // compact = 35 B fixed + 8 B vehicle + 8 B model + 1 B seat + 8 B SP01 = 60 B.
+        let hb = PlayerState {
+            seq: 1,
+            time: 500,
+            model: 0x1111,
+            vehicle: 0x2222,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            seat_parent: 42,
+            ..Default::default()
+        };
+        let hb_wire = Datagram::Object { id: 9, state: hb }.encode();
+        let hb_compact = crate::compact_state::pack(&hb_wire).unwrap();
+        assert_eq!(hb_wire.len(), 103);
+        assert_eq!(hb_compact.len(), 60);
+
+        // Legacy origin/main SP01 skip simulation: skips 8 bytes on OBJECT, keeps DI01/VL01/AR01.
+        let legacy_object_decode = |b: &[u8]| -> Option<(u32, Option<VehicleLights>, Option<DriverInputs>)> {
+            if b.first()? != &OBJECT || b.len() < STATE_LEN { return None; }
+            let mut tail = &b[STATE_LEN..];
+            let mut lights = None;
+            let mut di = None;
+            while tail.len() >= 4 {
+                match &tail[..4] {
+                    b"SP01" if tail.len() >= 8 => tail = &tail[8..],
+                    b"DI01" if tail.len() >= 8 => {
+                        di = Some(DriverInputs::from_bytes([tail[4], tail[5], tail[6], tail[7]]));
+                        tail = &tail[8..];
+                    }
+                    b"VL01" if tail.len() >= 6 => {
+                        lights = Some(VehicleLights { flags: tail[4], siren: tail[5] }.sanitized());
+                        tail = &tail[6..];
+                    }
+                    b"AR01" if tail.len() >= 8 => tail = &tail[8..],
+                    b"PH01" if tail.len() >= 5 => tail = &tail[5..],
+                    _ => break,
+                }
+            }
+            Some((0, lights, di))
+        };
+        assert_eq!(
+            legacy_object_decode(&encoded),
+            Some((0, decoded_state.lights, decoded_state.driver_inputs))
+        );
+
+        // Fuzz-style table of edge cases: none may panic.
+        let with_tail = |mut base: Vec<u8>, tail: &[u8]| {
+            base.extend_from_slice(tail);
+            base
+        };
+        let no_veh = Datagram::Object { id: 1, state: PlayerState { vehicle: 0, ..base_state } }.encode();
+        let on_foot = Datagram::Object { id: 1, state: PlayerState { flags: 0, ..base_state } }.encode();
+        let bad_seat = Datagram::Object { id: 1, state: PlayerState { seat: NO_SEAT, ..base_state } }.encode();
+
+        let sp01_ok = b"SP01\x2a\x00\x00\x00";
+        let vl01_ok = b"VL01\x03\x02";
+        let cases: Vec<(&str, Vec<u8>, Option<u32>, bool)> = vec![
+            ("truncated SP01 len 4", with_tail(unseated.clone(), b"SP01"), None, false),
+            ("truncated SP01 len 5", with_tail(unseated.clone(), b"SP01\x01"), None, false),
+            ("truncated SP01 len 6", with_tail(unseated.clone(), b"SP01\x01\x02"), None, false),
+            ("truncated SP01 len 7", with_tail(unseated.clone(), b"SP01\x01\x02\x03"), None, false),
+            ("SP01 vehicle==0 skipped", with_tail(no_veh, &[&sp01_ok[..], &vl01_ok[..]].concat()), Some(0), true),
+            ("SP01 !IN_VEHICLE skipped", with_tail(on_foot, &[&sp01_ok[..], &vl01_ok[..]].concat()), Some(0), true),
+            ("SP01 NO_SEAT skipped", with_tail(bad_seat, &[&sp01_ok[..], &vl01_ok[..]].concat()), Some(0), true),
+            ("SP01 + unknown trailing tag", with_tail(unseated.clone(), b"SP01\x2a\x00\x00\x00ZZ99\xaa\xbb"), Some(42), false),
+            ("duplicate SP01 last wins", with_tail(unseated.clone(), b"SP01\x05\x00\x00\x00SP01\x09\x00\x00\x00"), Some(9), false),
+            ("PH01 ignored on OBJECT", with_tail(unseated.clone(), b"SP01\x05\x00\x00\x00PH01\x01"), Some(5), false),
+            ("out of order VL01 then SP01", with_tail(unseated.clone(), b"VL01\x03\x02SP01\x0b\x00\x00\x00"), Some(11), true),
+            ("partial SP01 when inactive breaks", with_tail(Datagram::Object { id: 1, state: PlayerState { vehicle: 0, ..base_state } }.encode(), b"SP01\x01"), Some(0), false),
+            ("short garbage packet", vec![OBJECT, 1, 2, 3], None, false),
+            ("unknown leading tag", vec![0xfe; 120], None, false),
+        ];
+        for (label, bytes, expected_parent, expect_lights) in cases {
+            let got = Datagram::decode(&bytes);
+            match expected_parent {
+                None => assert_eq!(got, None, "{label}"),
+                Some(p) => {
+                    let Some(Datagram::Object { state, .. }) = got else {
+                        panic!("{label}: expected Some(Object), got {got:?}");
+                    };
+                    assert_eq!(state.seat_parent, p, "{label}");
+                    assert_eq!(state.lights.is_some(), expect_lights, "{label}");
+                }
+            }
         }
     }
 }

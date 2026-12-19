@@ -490,7 +490,7 @@ fn a_shared_car_is_the_drivers_only_while_it_is_theirs() {
         paint_epoch: None,
         paint: None,
         owner_epoch: 0,
-        preset: None, looks: None,
+        preset: None, looks: None, seat: None,
     };
     let own = |owner: u32| {
         let mut s = shared.borrow_mut();

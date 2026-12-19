@@ -29,7 +29,7 @@ use crate::feed::{Feed, Thing};
 use crate::identity;
 use crate::outbox::{GATHER, Kind, Lane, Outbox, Said, said};
 use crate::idle::{Go, Idle};
-use crate::proto::{AMBIENT_TAG_SEQ_MASK, AMBIENT_VEHICLE_BITS, Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, TRAFFIC_TAG, VERSION, VoiceKey, World, write_msg};
+use crate::proto::{AMBIENT_TAG_SEQ_MASK, AMBIENT_VEHICLE_BITS, Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, SeatLink, ServerMsg, TRAFFIC_TAG, UNRESOLVED_SEAT_PARENT, VERSION, VoiceKey, World, write_msg};
 use crate::{Error, tls};
 
 #[path = "character_names.rs"]
@@ -296,6 +296,8 @@ pub const FAR_EVERY: Duration = Duration::from_secs(1);
 /// Impacts a player may send at once, and how fast more come back (30 a second).
 pub const IMPACT_LIMIT: Limit = Limit { burst: 30.0, every: Duration::from_millis(33) };
 const WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
+// Seat changes publish reliable updates, unlike ordinary motion.
+const SEAT_CHANGE_LIMIT: Limit = Limit { burst: 32.0, every: Duration::from_millis(50) };
 const PED_KILLED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
 const SCRIPT_WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(100) };
 const BUSTED_COOLDOWN: Duration = Duration::from_secs(2);
@@ -335,12 +337,95 @@ fn ambient(o: &NetObject) -> bool {
     o.kind == ObjectKind::Ped || o.is_ambient_vehicle()
 }
 
+/// Maximum distance (m) allowed when initially linking an NPC ped to a vehicle seat.
+pub const SEAT_LINK_REACH: f32 = 35.0;
+
 fn peer_sees_traffic(bits: u32) -> bool {
     bits & crate::world::SHARED_TRAFFIC_VEHICLES != 0
 }
 
-fn peer_sees_object(o: &NetObject, bits: u32) -> bool {
-    !o.is_traffic_vehicle() || peer_sees_traffic(bits)
+fn project_object(o: &NetObject, bits: u32) -> std::borrow::Cow<'_, NetObject> {
+    if !peer_sees_traffic(bits) && o.seat.is_some() {
+        let mut copy = o.clone();
+        copy.seat = None;
+        std::borrow::Cow::Owned(copy)
+    } else {
+        std::borrow::Cow::Borrowed(o)
+    }
+}
+
+/// Reason a [`SeatLink`] or `Datagram::Object` `SP01` claim was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeatRefusal {
+    NotPed = 0,
+    NoCap = 1,
+    BadSeat = 2,
+    NoVehicle = 3,
+    NotVehicle = 4,
+    NotVisible = 5,
+    WrongOwner = 6,
+    ModelMismatch = 7,
+    TooFar = 8,
+    SeatTaken = 9,
+    Cycle = 10,
+}
+
+const SEAT_REFUSAL_NAMES: [&str; 11] = [
+    "not_ped",
+    "no_cap",
+    "bad_seat",
+    "no_veh",
+    "not_veh",
+    "not_vis",
+    "wrong_own",
+    "model",
+    "far",
+    "taken",
+    "cycle",
+];
+
+#[derive(Default, Debug, PartialEq)]
+struct SeatLinkWindow {
+    share_ok: u64,
+    link_ok: u64,
+    snapped: u64,
+    unlinked: u64,
+    cascade_rm: u64,
+    throttled: u64,
+    refused: [u64; 11],
+}
+
+impl SeatLinkWindow {
+    fn refuse(&mut self, reason: SeatRefusal) {
+        let slot = &mut self.refused[reason as usize];
+        *slot = slot.saturating_add(1);
+    }
+
+    fn summary_line(&self, seconds: u64) -> Option<String> {
+        if *self == Self::default() {
+            return None;
+        }
+        Some(format!(
+            "seat links: seconds={seconds} share_ok={} link_ok={} snapped={} unlinked={} cascade_rm={} throttled={}",
+            self.share_ok, self.link_ok, self.snapped, self.unlinked, self.cascade_rm, self.throttled
+        ))
+    }
+
+    fn refusals_line(&self, seconds: u64) -> Option<String> {
+        if self.refused.iter().all(|&n| n == 0) {
+            return None;
+        }
+        let mut line = format!("seat link refusals: seconds={seconds}");
+        for (name, count) in SEAT_REFUSAL_NAMES.iter().zip(self.refused.iter()) {
+            if *count != 0 {
+                line.push(' ');
+                line.push_str(name);
+                line.push('=');
+                line.push_str(&count.to_string());
+            }
+        }
+        Some(line)
+    }
 }
 
 /// A shared object for a server resource ([`Handle::objects`]).
@@ -562,6 +647,7 @@ struct Peer {
     pending_wanted_level: Option<u8>,
     wanted_limit: Allowance,
     ped_killed_limit: Allowance,
+    seat_change_limit: Allowance,
     script_wanted_allowance: Allowance,
     busted_at: Option<Instant>,
     /// Server-side god mode detector.
@@ -937,6 +1023,7 @@ struct Hub {
     bans: bans::Bans,
     whitelist: bans::Whitelist,
     object_window: ObjectWindow,
+    seat_window: SeatLinkWindow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
     /// Server-side god mode detection mode (shared atomic so hot paths
@@ -977,6 +1064,8 @@ struct Hub {
     stopping: bool,
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
+    /// Parent vehicle object ID -> admitted seated NPC ped object IDs (kept in sync with `NetObject::seat`).
+    seat_children: BTreeMap<u32, Vec<u32>>,
     /// Per NPC, the games that culled it lately, and until when they aren't
     /// handed it back ([`CULL_BLOCK`]).
     cull_blocks: HashMap<u32, Vec<(u32, Instant)>>,
@@ -1190,9 +1279,14 @@ impl Hub {
                 .map(|o| o.id)
                 .collect();
             for object in &gone {
-                if let Some(o) = self.remove_object(*object) {
+                let Some(o) = self.objects.get(object) else { continue };
+                let hidden = o.is_traffic_vehicle() || self.is_hidden_traffic_npc(o);
+                if let Some((o, children)) = self.remove_with_occupants(*object) {
                     bump(&mut self.object_window.removed, o.kind);
-                    self.tell_removed(zone, 0, *object, o.is_traffic_vehicle());
+                    self.tell_removed(zone, 0, *object, hidden);
+                    for (ped_id, hidden) in children {
+                        self.tell_removed(zone, 0, ped_id, hidden);
+                    }
                 }
             }
             gone
@@ -1280,10 +1374,167 @@ impl Hub {
         }
         let oid = self.next_object;
         self.next_object += 1;
-        let object = NetObject { auto_place: auto_place && kind == ObjectKind::Vehicle, id: oid, owner: id, kind, model, pos, heading, tag: 0, parked_source:None, street:None, paint_epoch: (kind == ObjectKind::Vehicle).then_some(1), paint: None, owner_epoch: 0, preset: None, looks: None };
+        let object = NetObject { auto_place: auto_place && kind == ObjectKind::Vehicle, id: oid, owner: id, kind, model, pos, heading, tag: 0, parked_source:None, street:None, paint_epoch: (kind == ObjectKind::Vehicle).then_some(1), paint: None, owner_epoch: 0, preset: None, looks: None, seat: None };
         self.objects.insert(oid, object.clone());
         bump(&mut self.object_window.spawn_ok, kind);
         (format!("#{id} made object {oid} ({kind:?} {model:x})"), Some(ServerMsg::Object { object }))
+    }
+
+    fn is_hidden_traffic_npc(&self, o: &NetObject) -> bool {
+        o.kind == ObjectKind::Ped
+            && o.seat.is_some_and(|s| self.objects.get(&s.vehicle).is_some_and(|v| v.is_traffic_vehicle()))
+    }
+
+    fn peer_sees_entry(&self, o: &NetObject, bits: u32) -> bool {
+        if peer_sees_traffic(bits) {
+            true
+        } else {
+            !o.is_traffic_vehicle() && !self.is_hidden_traffic_npc(o)
+        }
+    }
+
+    fn set_object_seat(&mut self, ped_id: u32, next: Option<SeatLink>) -> bool {
+        let Some(old) = self.objects.get(&ped_id).map(|o| o.seat) else {
+            return false;
+        };
+        if old == next {
+            return false;
+        }
+        if let Some(prev) = old
+            && let Some(children) = self.seat_children.get_mut(&prev.vehicle)
+        {
+            children.retain(|&c| c != ped_id);
+            if children.is_empty() {
+                self.seat_children.remove(&prev.vehicle);
+            }
+        }
+        if let Some(link) = next {
+            let children = self.seat_children.entry(link.vehicle).or_default();
+            if !children.contains(&ped_id) {
+                children.push(ped_id);
+            }
+        }
+        if let Some(o) = self.objects.get_mut(&ped_id) {
+            o.seat = next;
+        }
+        true
+    }
+
+    fn npc_in_seat(&self, link: SeatLink) -> Option<u32> {
+        self.seat_children.get(&link.vehicle)?.iter().copied()
+            .find(|cid| self.objects.get(cid).is_some_and(|o| o.seat == Some(link)))
+    }
+
+    fn seat_taken(&self, vehicle: u32, seat: i8, self_ped: Option<u32>) -> bool {
+        let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let player_holds = seat_holders(&self.peers).any(|(_, parent, theirs, driver_at, passenger_at)| {
+            parent == Some(vehicle)
+                && theirs == seat
+                && if seat == -1 { fresh(driver_at) } else { fresh(passenger_at) }
+        });
+        player_holds || self.npc_in_seat(SeatLink { vehicle, seat }).is_some_and(|id| Some(id) != self_ped)
+    }
+
+    /// Let a player board or take the wheel through the existing player path.
+    /// The NPC ceases to hold the seat as soon as the player's claim is admitted.
+    fn displace_npc_from_seat(&mut self, link: SeatLink) -> Option<(NetObject, bool)> {
+        let id = self.npc_in_seat(link)?;
+        let was_hidden = self.is_hidden_traffic_npc(&self.objects[&id]);
+        self.set_object_seat(id, None);
+        self.seat_window.unlinked = self.seat_window.unlinked.saturating_add(1);
+        Some((self.objects[&id].clone(), was_hidden))
+    }
+
+    /// A changed link queues reliable messages to the zone. Keep the old link
+    /// when throttled so the registry and the last relayed state still agree.
+    fn apply_published_seat(&mut self, sender: u32, ped: u32, next: Option<SeatLink>) -> Option<bool> {
+        if self.objects[&ped].seat == next {
+            return Some(false);
+        }
+        if !self.peers.get_mut(&sender)?.seat_change_limit.take() {
+            self.seat_window.throttled = self.seat_window.throttled.saturating_add(1);
+            return None;
+        }
+        self.set_object_seat(ped, next);
+        let count = if next.is_some() { &mut self.seat_window.link_ok } else { &mut self.seat_window.unlinked };
+        *count = count.saturating_add(1);
+        Some(true)
+    }
+
+    /// Validates a seat link claim from `sender` for an NPC ped (new on `Share`
+    /// if `self_ped` is `None`, or existing on `Datagram::Object` if `Some`).
+    /// When `expected_model` is `Some`, it must match the parent vehicle's `model`.
+    fn validate_seat_link(
+        &mut self,
+        sender: u32,
+        sender_bits: u32,
+        self_ped: Option<u32>,
+        link: SeatLink,
+        pos: [f32; 3],
+        expected_model: Option<u64>,
+    ) -> Result<([f32; 3], bool), SeatRefusal> {
+        if !peer_sees_traffic(sender_bits) {
+            self.seat_window.refuse(SeatRefusal::NoCap);
+            return Err(SeatRefusal::NoCap);
+        }
+        if !link.is_valid_shape() {
+            self.seat_window.refuse(SeatRefusal::BadSeat);
+            return Err(SeatRefusal::BadSeat);
+        }
+        if self_ped == Some(link.vehicle) {
+            self.seat_window.refuse(SeatRefusal::Cycle);
+            return Err(SeatRefusal::Cycle);
+        }
+        let Some(parent) = self.objects.get(&link.vehicle) else {
+            self.seat_window.refuse(SeatRefusal::NoVehicle);
+            return Err(SeatRefusal::NoVehicle);
+        };
+        if parent.kind != ObjectKind::Vehicle {
+            self.seat_window.refuse(SeatRefusal::NotVehicle);
+            return Err(SeatRefusal::NotVehicle);
+        }
+        let sender_zone = self.zone_of(sender);
+        if self.zone_of(parent.owner) != sender_zone
+            || parent.auto_place
+            || (parent.street.is_some() && !self.object_relays.contains_key(&parent.id))
+            || !self.peer_sees_entry(parent, sender_bits)
+        {
+            self.seat_window.refuse(SeatRefusal::NotVisible);
+            return Err(SeatRefusal::NotVisible);
+        }
+        if parent.owner != sender {
+            self.seat_window.refuse(SeatRefusal::WrongOwner);
+            return Err(SeatRefusal::WrongOwner);
+        }
+        if let Some(model) = expected_model && parent.model != model {
+            self.seat_window.refuse(SeatRefusal::ModelMismatch);
+            return Err(SeatRefusal::ModelMismatch);
+        }
+        if !pos.iter().all(|c| c.is_finite()) || !parent.pos.iter().all(|c| c.is_finite()) {
+            self.seat_window.refuse(SeatRefusal::TooFar);
+            return Err(SeatRefusal::TooFar);
+        }
+        let previous = self_ped.and_then(|pid| self.objects.get(&pid)).and_then(|o| o.seat);
+        let same_vehicle = previous.is_some_and(|s| s.vehicle == link.vehicle);
+        if !same_vehicle && dist(parent.pos, pos) > SEAT_LINK_REACH {
+            self.seat_window.refuse(SeatRefusal::TooFar);
+            return Err(SeatRefusal::TooFar);
+        }
+        // Players displace an NPC immediately on boarding, and new NPC
+        // claims check the index. An unchanged link already owns its seat.
+        if previous != Some(link) && self.seat_taken(link.vehicle, link.seat, self_ped) {
+            self.seat_window.refuse(SeatRefusal::SeatTaken);
+            return Err(SeatRefusal::SeatTaken);
+        }
+        let parent_pos = parent.pos;
+        let parent_fresh = match self.object_relays.get(&link.vehicle) {
+            None => true,
+            Some(r) => r.source.is_some_and(|(owner, socket, _)| {
+                owner == parent.owner
+                    && self.peers.get(&owner).is_some_and(|p| p.conn.stable_id() == socket)
+            }) && r.updated.is_some_and(|at| at.elapsed() < Duration::from_secs(2)),
+        };
+        Ok((parent_pos, parent_fresh))
     }
 
     fn remove_object(&mut self, id: u32) -> Option<NetObject> {
@@ -1292,7 +1543,67 @@ impl Hub {
         self.object_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
         self.cull_blocks.remove(&id);
-        self.objects.remove(&id)
+        let removed = self.objects.remove(&id)?;
+        if removed.kind == ObjectKind::Ped
+            && let Some(link) = removed.seat
+            && let Some(children) = self.seat_children.get_mut(&link.vehicle)
+        {
+            children.retain(|&c| c != id);
+            if children.is_empty() {
+                self.seat_children.remove(&link.vehicle);
+            }
+        }
+        Some(removed)
+    }
+
+    /// Removes `id`; if `id` is a vehicle, cascade-removes any NPC peds seated in it
+    /// (design §5.2) and returns `(removed_id, hidden_from_old_peers)` for each.
+    fn remove_with_occupants(&mut self, id: u32) -> Option<(NetObject, Vec<(u32, bool)>)> {
+        let removed = self.remove_object(id)?;
+        let mut children_out = Vec::new();
+        if let Some(children) = self.seat_children.remove(&id) {
+            let hidden = removed.is_traffic_vehicle();
+            for ped_id in children {
+                if let Some(ped) = self.remove_object(ped_id) {
+                    bump(&mut self.object_window.removed, ped.kind);
+                    self.seat_window.cascade_rm = self.seat_window.cascade_rm.saturating_add(1);
+                    children_out.push((ped_id, hidden));
+                }
+            }
+        }
+        Some((removed, children_out))
+    }
+
+    /// Drops seat links affected by `oid` changing owner from `prev_owner` to
+    /// `next_owner` so the invariant `ped.seat.is_some() => ped.owner == veh.owner`
+    /// always holds without leaving dangling references.
+    fn detach_for_owner_change(&mut self, oid: u32, prev_owner: u32, next_owner: u32, was_traffic: bool) -> Vec<(NetObject, bool)> {
+        if prev_owner == next_owner {
+            return Vec::new();
+        }
+        let kind = self.objects.get(&oid).map(|o| o.kind);
+        match kind {
+            Some(ObjectKind::Ped) => {
+                if self.set_object_seat(oid, None) {
+                    self.seat_window.unlinked = self.seat_window.unlinked.saturating_add(1);
+                }
+                Vec::new()
+            }
+            Some(ObjectKind::Vehicle) => {
+                let mut detached = Vec::new();
+                if let Some(children) = self.seat_children.remove(&oid) {
+                    for ped_id in children {
+                        if let Some(o) = self.objects.get_mut(&ped_id) && o.seat.is_some() {
+                            o.seat = None;
+                            self.seat_window.unlinked = self.seat_window.unlinked.saturating_add(1);
+                            detached.push((o.clone(), was_traffic));
+                        }
+                    }
+                }
+                detached
+            }
+            None => Vec::new(),
+        }
     }
     fn world_now(&self) -> World {
         self.world_then(Instant::now()).0
@@ -1376,21 +1687,73 @@ impl Hub {
     /// Tells everyone in `zone` but `except` (0: all of them).
     fn tell_zone(&self, zone: u32, except: u32, msg: &ServerMsg) {
         for (id, p) in &self.peers {
-            if p.zone == zone && *id != except
-                && (p.street_session.is_some() || !matches!(msg, ServerMsg::Object { object } if object.street.is_some()))
-                && (peer_sees_traffic(p.mod_bits) || !matches!(msg, ServerMsg::Object { object } if object.is_traffic_vehicle()))
-            {
+            if p.zone != zone || *id == except {
+                continue;
+            }
+            if let ServerMsg::Object { object } = msg {
+                if (object.street.is_some() && p.street_session.is_none())
+                    || !self.peer_sees_entry(object, p.mod_bits)
+                {
+                    continue;
+                }
+                let projected = project_object(object, p.mod_bits);
+                let _ = match projected {
+                    std::borrow::Cow::Borrowed(_) => p.tx.send(msg.clone()),
+                    std::borrow::Cow::Owned(obj) => p.tx.send(ServerMsg::Object { object: obj }),
+                };
+            } else {
                 let _ = p.tx.send(msg.clone());
             }
         }
     }
 
+    /// Tells peers in `zone` (except `except`) about a seat-link transition on `ped`.
+    /// Capable peers receive the updated `Object`; non-capable peers receive
+    /// `Removed` when a ped enters a hidden `TRAFFIC_TAG` vehicle and `Object`
+    /// (without `seat`) when it leaves one.
+    fn tell_seat_change(&self, zone: u32, except: u32, ped: &NetObject, was_hidden: bool) {
+        let now_hidden = self.is_hidden_traffic_npc(ped);
+        for (id, p) in &self.peers {
+            if p.zone != zone || *id == except {
+                continue;
+            }
+            if peer_sees_traffic(p.mod_bits) {
+                let _ = p.tx.send(ServerMsg::Object { object: ped.clone() });
+            } else if !was_hidden && now_hidden {
+                let _ = p.tx.send(ServerMsg::Removed { object: ped.id });
+            } else if was_hidden && !now_hidden {
+                let _ = p.tx.send(ServerMsg::Object {
+                    object: project_object(ped, 0).into_owned(),
+                });
+            }
+        }
+    }
+
+    /// Reveals NPC occupants seated in a `TRAFFIC_TAG` vehicle to non-capable
+    /// peers after the vehicle itself has been promoted and sent to the zone.
+    fn reveal_traffic_occupants(&self, zone: u32, vehicle: u32) {
+        let Some(children) = self.seat_children.get(&vehicle) else {
+            return;
+        };
+        for &ped_id in children {
+            let Some(ped) = self.objects.get(&ped_id) else {
+                continue;
+            };
+            let projected = project_object(ped, 0).into_owned();
+            for p in self.peers.values() {
+                if p.zone == zone && !peer_sees_traffic(p.mod_bits) {
+                    let _ = p.tx.send(ServerMsg::Object { object: projected.clone() });
+                }
+            }
+        }
+    }
+
     /// Tells peers in `zone` (except `except`) that `object` was removed,
-    /// omitting peers that never saw a hidden `TRAFFIC_TAG` vehicle.
-    fn tell_removed(&self, zone: u32, except: u32, object: u32, traffic: bool) {
+    /// omitting peers that never saw a hidden `TRAFFIC_TAG` vehicle or its seated NPCs.
+    fn tell_removed(&self, zone: u32, except: u32, object: u32, hidden: bool) {
         let msg = ServerMsg::Removed { object };
         for (id, p) in &self.peers {
-            if p.zone == zone && *id != except && (!traffic || peer_sees_traffic(p.mod_bits)) {
+            if p.zone == zone && *id != except && (!hidden || peer_sees_traffic(p.mod_bits)) {
                 let _ = p.tx.send(msg.clone());
             }
         }
@@ -1412,19 +1775,30 @@ impl Hub {
     /// over only when a player is seated in it, and only to a capable peer;
     /// otherwise it is removed.
     fn give_up(&mut self, id: u32, zone: u32) -> (Vec<NetObject>, Vec<(u32, bool)>) {
-        let mine: Vec<u32> = self.objects.values().filter(|o| o.owner == id).map(|o| o.id).collect();
+        let mut mine: Vec<u32> = self.objects.values().filter(|o| o.owner == id).map(|o| o.id).collect();
+        // A vehicle can be newer than a ped that entered it. Resolve the
+        // vehicle first so a removal can still cascade to that occupant.
+        mine.sort_by_key(|oid| self.objects[oid].seat.is_some());
         let (mut handed, mut removed) = (Vec::new(), Vec::new());
+        let mut previously_hidden = std::collections::BTreeSet::new();
         for oid in mine {
-            let traffic = self.objects[&oid].is_traffic_vehicle();
+            let Some(cur) = self.objects.get(&oid) else { continue };
+            let traffic = cur.is_traffic_vehicle();
+            let hidden = traffic || self.is_hidden_traffic_npc(cur) || previously_hidden.contains(&oid);
             // There is no safe position to hand over until the first owner reports one.
-            if self.objects[&oid].auto_place || (self.objects[&oid].street.is_some() && !self.object_relays.contains_key(&oid)) {
-                self.remove_object(oid);
-                removed.push((oid, traffic));
+            if cur.auto_place || (cur.street.is_some() && !self.object_relays.contains_key(&oid)) {
+                if let Some((_, children)) = self.remove_with_occupants(oid) {
+                    removed.push((oid, hidden));
+                    removed.extend(children);
+                }
                 continue;
             }
             if traffic && !self.traffic_occupied_in_zone(oid, id, zone) {
-                if let Some(o) = self.remove_object(oid) { bump(&mut self.object_window.removed, o.kind); }
-                removed.push((oid, true));
+                if let Some((o, children)) = self.remove_with_occupants(oid) {
+                    bump(&mut self.object_window.removed, o.kind);
+                    removed.push((oid, true));
+                    removed.extend(children);
+                }
                 continue;
             }
             let at = self.objects[&oid].pos;
@@ -1438,6 +1812,9 @@ impl Hub {
                 .filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach))
             {
                 Some(n) => {
+                    let prev_owner = self.objects[&oid].owner;
+                    previously_hidden.extend(self.detach_for_owner_change(oid, prev_owner, n, traffic)
+                        .into_iter().filter_map(|(ped, hidden)| hidden.then_some(ped.id)));
                     let o = self.objects.get_mut(&oid).expect("object");
                     o.assign_owner(n);
                     if traffic {
@@ -1450,8 +1827,11 @@ impl Hub {
                     bump(&mut self.object_window.transferred, kind);
                 }
                 None => {
-                    if let Some(o) = self.remove_object(oid) { bump(&mut self.object_window.removed, o.kind); }
-                    removed.push((oid, traffic));
+                    if let Some((o, children)) = self.remove_with_occupants(oid) {
+                        bump(&mut self.object_window.removed, o.kind);
+                        removed.push((oid, hidden));
+                        removed.extend(children);
+                    }
                 }
             }
         }
@@ -1478,7 +1858,7 @@ impl Hub {
         }
         // What was seen there goes from their game, and they from the others'.
         let seen: Vec<u32> = self.objects.values()
-            .filter(|o| self.zone_of(o.owner) == old && peer_sees_object(o, mod_bits))
+            .filter(|o| self.zone_of(o.owner) == old && self.peer_sees_entry(o, mod_bits))
             .map(|o| o.id)
             .collect();
         self.release_cars((id, self.peers[&id].conn.stable_id()), old);
@@ -1493,8 +1873,8 @@ impl Hub {
         for object in handed {
             self.tell_zone(old, id, &ServerMsg::Object { object });
         }
-        for (object, traffic) in removed {
-            self.tell_removed(old, id, object, traffic);
+        for (object, hidden) in removed {
+            self.tell_removed(old, id, object, hidden);
         }
         let base_world = self.world_now();
         let old_world = world_for_peer(self.world_for_zone(old, base_world), mod_bits);
@@ -1551,9 +1931,9 @@ impl Hub {
             }
         }
         for o in self.objects.values().filter(|o| o.owner != id && self.zone_of(o.owner) == zone
-            && peer_sees_object(o, mod_bits)
+            && self.peer_sees_entry(o, mod_bits)
             && (o.street.is_none() || (modern && self.object_relays.contains_key(&o.id)))) {
-            let _ = tx.send(ServerMsg::Object { object: o.clone() });
+            let _ = tx.send(ServerMsg::Object { object: project_object(o, mod_bits).into_owned() });
         }
         self.sync_things();
         true
@@ -1573,7 +1953,7 @@ impl Hub {
                 .collect();
             let mod_bits = self.peers.get(&id).map_or(0, |p| p.mod_bits);
             let objects = self.objects.values()
-                .filter(|o| o.owner != id && self.zone_of(o.owner) == zone && peer_sees_object(o, mod_bits))
+                .filter(|o| o.owner != id && self.zone_of(o.owner) == zone && self.peer_sees_entry(o, mod_bits))
                 .filter_map(|o| Some((o.id, near(o.pos)?, o.kind == ObjectKind::Ped, !ambient(o))))
                 .collect();
             if let Some(p) = self.peers.get_mut(&id) {
@@ -1588,9 +1968,13 @@ impl Hub {
     fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, beat: bool) -> Vec<(Outbox, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
+        let hidden = match thing {
+            Thing::Object(oid) => self.objects.get(&oid).is_some_and(|o| self.is_hidden_traffic_npc(o)),
+            Thing::Player(_) => false,
+        };
         self.peers
             .iter_mut()
-            .filter(|(id, p)| **id != but && p.zone == zone)
+            .filter(|(id, p)| **id != but && p.zone == zone && (!hidden || peer_sees_traffic(p.mod_bits)))
             .filter_map(|(_, p)| {
                 let d = p.pos.map(|q| dist(q, at));
                 p.feed.pose(thing, d, now, beat).then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_POSE != 0))
@@ -1603,24 +1987,36 @@ impl Hub {
     /// those whose place isn't known yet), each as often as their feed has it.
     /// `changed`: it says more than a new place. `everyone`: however far.
     fn state_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<(Outbox, bool)> {
+        self.state_audience_with_caps(thing, at, but, changed, everyone)
+            .into_iter()
+            .map(|(out, compact, _)| (out, compact))
+            .collect()
+    }
+
+    fn state_audience_with_caps(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<(Outbox, bool, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
-        let (street, traffic, vehicle) = match thing {
-            Thing::Object(id) => self.objects.get(&id).map_or((false, false, None), |o|
-                (o.street.is_some(), o.is_traffic_vehicle(), (o.kind == ObjectKind::Vehicle).then_some(id))),
+        let (street, hidden, vehicle) = match thing {
+            Thing::Object(id) => self.objects.get(&id).map_or((false, false, None), |o| {
+                (
+                    o.street.is_some(),
+                    o.is_traffic_vehicle() || self.is_hidden_traffic_npc(o),
+                    (o.kind == ObjectKind::Vehicle).then_some(id),
+                )
+            }),
             Thing::Player(_) => (false, false, None),
         };
         self.peers
             .iter_mut()
             .filter(|(id, p)| **id != but && p.zone == zone
                 && (!street || p.street_session.is_some())
-                && (!traffic || peer_sees_traffic(p.mod_bits)))
+                && (!hidden || peer_sees_traffic(p.mod_bits)))
             .filter_map(|(_, p)| {
                 // A car they ride in: all of it, always.
                 let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
                 let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
                 (riding || everyone || (near && p.feed.state(thing, changed, now)))
-                    .then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_STATE != 0))
+                    .then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_STATE != 0, peer_sees_traffic(p.mod_bits)))
             })
             .collect()
     }
@@ -2862,9 +3258,15 @@ impl Handle {
     /// Removes a shared object, whoever's it is.
     pub fn remove_object(&self, object: u32) -> bool {
         let mut h = hub(&self.hub);
-        let Some(o) = h.remove_object(object) else { return false };
+        let Some(o) = h.objects.get(&object) else { return false };
+        let hidden = o.is_traffic_vehicle() || h.is_hidden_traffic_npc(o);
+        let (o, children) = h.remove_with_occupants(object).expect("registered object");
+        let zone = h.zone_of(o.owner);
         bump(&mut h.object_window.removed, o.kind);
-        h.tell_removed(h.zone_of(o.owner), 0, object, o.is_traffic_vehicle());
+        h.tell_removed(zone, 0, object, hidden);
+        for (ped_id, hidden) in children {
+            h.tell_removed(zone, 0, ped_id, hidden);
+        }
         true
     }
 
@@ -3057,6 +3459,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
     let shared: Shared = Arc::new(Mutex::new(Hub {
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
+        seat_window: SeatLinkWindow::default(),
         own_peds: false,
         anticheat: Arc::new(AtomicU8::new(options.anticheat as u8)),
         next_id: 1,
@@ -3068,6 +3471,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         next_object: 1,
         grants: BTreeMap::new(),
         objects: BTreeMap::new(),
+        seat_children: BTreeMap::new(),
         cull_blocks: HashMap::new(),
         object_relays: BTreeMap::new(),
         script_looks: VecDeque::new(),
@@ -3266,12 +3670,24 @@ async fn keep(shared: Shared, log: Log) {
         let mut report = None;
         let mut gone_peds = Vec::new();
         let mut moved_cars = Vec::new();
+        let mut seat_report = None;
+        let mut seat_refusals = None;
         {
             let mut h = hub(&shared);
             let mut moved = Vec::new();
-            let ids: Vec<u32> = h.objects.keys().copied().collect();
+            let mut detached = Vec::new();
+            // Seated NPCs follow the parent lifecycle for this sweep. A ped
+            // detached by a handoff becomes eligible on the next sweep.
+            let ids: Vec<u32> = h.objects.values().filter(|o| {
+                if o.seat.is_some() {
+                    if due { registry[0] += 1; }
+                    false
+                } else {
+                    true
+                }
+            }).map(|o| o.id).collect();
             for id in ids {
-                let o = &h.objects[&id];
+                let Some(o) = h.objects.get(&id) else { continue };
                 let class = match o.kind {
                     ObjectKind::Ped => 0, ObjectKind::Vehicle if ambient(o) => 1, ObjectKind::Vehicle => 2,
                 };
@@ -3280,20 +3696,26 @@ async fn keep(shared: Shared, log: Log) {
                 if ambient(o) {
                     if owner_at.is_some_and(|p| dist(p, o.pos) > PED_FAR) && !occupied_parked(&h, o) {
                         let (owner, at, ped, traffic) = (o.owner, o.pos, o.kind == ObjectKind::Ped, o.is_traffic_vehicle());
+                        let hidden = traffic || h.is_hidden_traffic_npc(o);
                         // A person goes on in the game of whoever is still by them.
                         let near = h.nearest_unblocked(id, at, owner, h.zone_of(owner), false, 0).filter(|n| ped && h.peers[n].pos.is_some_and(|p| dist(p, at) <= PED_HANDOVER));
                         match near {
                             Some(n) => {
+                                detached.extend(h.detach_for_owner_change(id, owner, n, traffic));
                                 let o = h.objects.get_mut(&id).expect("object");
                                 o.assign_owner(n);
                                 moved.push(o.clone());
                             }
                             None => {
-                                let kind = o.kind;
-                                h.remove_object(id);
-                                bump(&mut h.object_window.removed, kind);
-                                if due { registry[class] -= 1; }
-                                gone_peds.push((owner, id, traffic));
+                                if let Some((removed, children)) = h.remove_with_occupants(id) {
+                                    bump(&mut h.object_window.removed, removed.kind);
+                                    if due { registry[class] -= 1; }
+                                    gone_peds.push((owner, id, hidden));
+                                    for (ped_id, child_hidden) in children {
+                                        if due { registry[0] = registry[0].saturating_sub(1); }
+                                        gone_peds.push((owner, ped_id, child_hidden));
+                                    }
+                                }
                             }
                         }
                     }
@@ -3309,6 +3731,8 @@ async fn keep(shared: Shared, log: Log) {
                 let at = o.pos;
                 let near = h.nearest_for(at, o.owner, h.zone_of(o.owner),o.street.is_some()).filter(|n| h.peers[n].pos.is_some_and(|p| dist(p, at) <= HANDOVER_NEAR));
                 if let Some(n) = near {
+                    let prev_owner = h.objects[&id].owner;
+                    detached.extend(h.detach_for_owner_change(id, prev_owner, n, false));
                     let o = h.objects.get_mut(&id).expect("object");
                     o.assign_owner(n);
                     moved.push(o.clone());
@@ -3320,18 +3744,32 @@ async fn keep(shared: Shared, log: Log) {
                 if o.kind != ObjectKind::Ped { moved_cars.push((o.id, o.owner)); }
                 h.tell_zone(h.zone_of(o.owner), 0, &ServerMsg::Object { object: o });
             }
-            for (owner, object, traffic) in gone_peds {
-                h.tell_removed(h.zone_of(owner), 0, object, traffic);
+            for (ped, was_hidden) in detached {
+                if h.objects.contains_key(&ped.id) {
+                    h.tell_seat_change(h.zone_of(ped.owner), 0, &ped, was_hidden);
+                }
+            }
+            for (owner, object, hidden) in gone_peds {
+                h.tell_removed(h.zone_of(owner), 0, object, hidden);
             }
             if due {
                 let events = std::mem::take(&mut h.object_window);
+                let seats = std::mem::take(&mut h.seat_window);
                 let elapsed = object_since.elapsed().as_secs();
                 object_since = Instant::now();
                 if events != ObjectWindow::default() { report = Some((elapsed, events)); }
+                seat_report = seats.summary_line(elapsed);
+                seat_refusals = seats.refusals_line(elapsed);
             }
         }
         if let Some((seconds, events)) = report {
             log(format!("object registry: seconds={seconds} peds={} parked_vehicles={} other_vehicles={} event_pairs=[ped,vehicle] {events:?}", registry[0], registry[1], registry[2]));
+        }
+        if let Some(line) = seat_report {
+            log(line);
+        }
+        if let Some(line) = seat_refusals {
+            log(line);
         }
         for (id, owner) in moved_cars {
             log(format!("object {id} handed to #{owner} (its owner went far)"));
@@ -3596,6 +4034,34 @@ fn relay_to<T>(audience: Vec<(T, bool)>, encode: impl FnOnce() -> Vec<u8>, send:
         .then(|| crate::compact_state::pack(&bytes)).flatten().map(bytes::Bytes::from);
     for (peer, wants) in audience {
         send(peer, if wants { compact.as_ref().unwrap_or(&bytes).clone() } else { bytes.clone() });
+    }
+}
+
+/// Like [`relay_to`], but strips `SP01` (`seat_parent = 0`) when encoding
+/// `Datagram::Object` for peers that did not negotiate `SHARED_TRAFFIC_VEHICLES`.
+fn relay_object_to<T>(
+    audience: Vec<(T, bool, bool)>,
+    oid: u32,
+    state: PlayerState,
+    mut send: impl FnMut(T, bytes::Bytes),
+) {
+    let mut wire = [None, None];
+    let mut compact = [None, None];
+    for (peer, wants_compact, sees) in audience {
+        let strip = state.seat_parent != 0 && !sees;
+        let variant = usize::from(strip);
+        let bytes = wire[variant].get_or_insert_with(|| {
+            let state = if strip { PlayerState { seat_parent: 0, ..state } } else { state };
+            bytes::Bytes::from(Datagram::Object { id: oid, state }.encode())
+        });
+        let payload = if wants_compact {
+            compact[variant].get_or_insert_with(|| {
+                crate::compact_state::pack(bytes).map_or_else(|| bytes.clone(), bytes::Bytes::from)
+            })
+        } else {
+            bytes
+        };
+        send(peer, payload.clone());
     }
 }
 
@@ -4047,15 +4513,18 @@ fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> 
 /// and what to tell everyone.
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
     let mut h = hub(shared);
-    let mut removed_traffic = false;
+    let mut removed_hidden = false;
+    let mut cascade_removed: Vec<(u32, bool)> = Vec::new();
+    let mut detached_after: Vec<(NetObject, bool)> = Vec::new();
     let result = match msg {
         ClientMsg::Spawn { kind, model, pos, heading, auto_place } => h.spawn_object(id, kind, model, pos, heading, auto_place),
-        ClientMsg::Share { kind, model, pos, heading, tag, preset } => {
+        ClientMsg::Share { kind, model, pos, heading, tag, preset, seat } => {
             // Reliable Share commands carry a client-generated serial, not a
             // model-based identity. A retry/replay must not allocate another
             // object, even after the first object was handed off or removed.
             let traffic = kind == ObjectKind::Vehicle && tag & TRAFFIC_TAG != 0;
-            if traffic && !h.peers.get(&id).is_some_and(|p| p.mod_bits & crate::world::SHARED_TRAFFIC_VEHICLES != 0) {
+            let peer_bits = h.peers.get(&id).map_or(0, |p| p.mod_bits);
+            if traffic && !peer_sees_traffic(peer_bits) {
                 return (String::new(), None);
             }
             let tag = if traffic { tag | PARKED_TAG } else { tag };
@@ -4088,10 +4557,30 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                 bump(&mut h.object_window.share_follower_overlap, kind);
                 return (String::new(), None);
             }
+            let mut share_pos = pos;
+            if let Some(link) = seat {
+                if kind != ObjectKind::Ped {
+                    h.seat_window.refuse(SeatRefusal::NotPed);
+                    return (String::new(), None);
+                }
+                match h.validate_seat_link(id, peer_bits, None, link, pos, None) {
+                    Ok((parent_pos, _)) => {
+                        share_pos = parent_pos;
+                        h.seat_window.share_ok = h.seat_window.share_ok.saturating_add(1);
+                    }
+                    Err(_) => {
+                        return (String::new(), None);
+                    }
+                }
+            }
             let oid = h.next_object;
             h.next_object += 1;
-            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:ambient_car.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, preset: preset.filter(|_| kind == ObjectKind::Ped), looks: None };
+            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos: share_pos, heading, tag, parked_source:ambient_car.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, preset: preset.filter(|_| kind == ObjectKind::Ped), looks: None, seat: None };
             h.objects.insert(oid, object.clone());
+            if let Some(link) = seat {
+                h.set_object_seat(oid, Some(link));
+            }
+            let object = h.objects[&oid].clone();
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
             // Shared NPCs come and go by the dozen: not logged.
@@ -4120,13 +4609,16 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                 && claimant.street_session.is_some()
                 && !(claimant.seat_parent==Some(object) && claimant.driver_at.is_some_and(|t|t.elapsed()<Duration::from_secs(2)))
             {return (String::new(),None)}
-            let Some(o) = h.objects.get_mut(&object) else { return (format!("#{id} asked for object {object}, gone"), None) };
-            if o.owner == id {
+            let Some((prev_owner, was_traffic, obj_pos)) = h.objects.get(&object).map(|o| (o.owner, o.is_traffic_vehicle(), o.pos))
+                else { return (format!("#{id} asked for object {object}, gone"), None) };
+            if prev_owner == id {
                 return (String::new(), None);
             }
-            if dist(near, o.pos) > TAKE_WITHIN {
+            if dist(near, obj_pos) > TAKE_WITHIN {
                 return (format!("#{id} asked for object {object} from too far"), None);
             }
+            detached_after = h.detach_for_owner_change(object, prev_owner, id, was_traffic);
+            let o = h.objects.get_mut(&object).expect("object");
             o.assign_owner(id);
             // A driver's now: kept like any car.
             o.tag &= !AMBIENT_VEHICLE_BITS;
@@ -4139,6 +4631,8 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                 // A game taking over an NPC promotes its existing copy.
                 if culled == Some(true) && let Some(heir) = h.heir_for_cull(object, id) {
                     h.cull_blocks.entry(object).or_default().push((id, Instant::now() + CULL_BLOCK));
+                    let was_traffic = h.objects[&object].is_traffic_vehicle();
+                    detached_after = h.detach_for_owner_change(object, id, heir, was_traffic);
                     let o = h.objects.get_mut(&object).expect("object");
                     o.assign_owner(heir);
                     let o = o.clone();
@@ -4146,8 +4640,10 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                     h.object_window.culls_handed += 1;
                     (format!("object {object} handed to #{heir} (#{id}'s game culled it)"), Some(ServerMsg::Object { object: o }))
                 } else {
-                    let o = h.remove_object(object).expect("object");
-                    removed_traffic = o.is_traffic_vehicle();
+                    let was_hidden = h.objects.get(&object).is_some_and(|o| o.is_traffic_vehicle() || h.is_hidden_traffic_npc(o));
+                    let (o, children) = h.remove_with_occupants(object).expect("object");
+                    removed_hidden = was_hidden;
+                    cascade_removed = children;
                     bump(&mut h.object_window.removed, o.kind);
                     let said = if o.kind == ObjectKind::Ped { String::new() } else { format!("#{id} removed object {object}") };
                     (said, Some(ServerMsg::Removed { object }))
@@ -4159,9 +4655,20 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
         _ => (String::new(), None),
     };
     // Join sees this change in the snapshot or in its FIFO, never both.
+    let zone = h.zone_of(id);
     match &result.1 {
-        Some(ServerMsg::Removed { object }) => h.tell_removed(h.zone_of(id), 0, *object, removed_traffic),
-        Some(tell) => h.tell_zone(h.zone_of(id), 0, tell),
+        Some(ServerMsg::Removed { object }) => {
+            h.tell_removed(zone, 0, *object, removed_hidden);
+            for (ped_id, hidden) in cascade_removed {
+                h.tell_removed(zone, 0, ped_id, hidden);
+            }
+        }
+        Some(tell) => {
+            h.tell_zone(zone, 0, tell);
+            for (ped, was_hidden) in detached_after {
+                h.tell_seat_change(zone, 0, &ped, was_hidden);
+            }
+        }
         None => {}
     }
     result
@@ -4252,7 +4759,7 @@ fn check_impact(h: &Hub, from: u32, impact: &Impact) -> (u32, Option<String>) {
 
 // The empty envelope includes both brackets. Measure each visible object
 // once, reusing scratch space. Only reorder a snapshot that needs to spill.
-fn fill_welcome<'a>(welcome: &mut ServerMsg, mut used: usize, visible: impl Iterator<Item = &'a NetObject>,
+fn fill_welcome<'a>(welcome: &mut ServerMsg, mut used: usize, visible: impl Iterator<Item = std::borrow::Cow<'a, NetObject>>,
                     at: Option<[f32; 3]>, tx: &mpsc::UnboundedSender<ServerMsg>) {
     let ServerMsg::Welcome { objects, .. } = welcome else { unreachable!() };
     let mut scratch = Vec::new();
@@ -4260,7 +4767,7 @@ fn fill_welcome<'a>(welcome: &mut ServerMsg, mut used: usize, visible: impl Iter
     let mut measured = Vec::new();
     for o in visible {
         scratch.clear();
-        serde_json::to_writer(&mut scratch, o).expect("NetObject has only JSON fields and writes to memory");
+        serde_json::to_writer(&mut scratch, o.as_ref()).expect("NetObject has only JSON fields and writes to memory");
         total += scratch.len() + (!measured.is_empty()) as usize;
         measured.push((o, scratch.len()));
     }
@@ -4270,10 +4777,10 @@ fn fill_welcome<'a>(welcome: &mut ServerMsg, mut used: usize, visible: impl Iter
     for (o, len) in measured {
         used += len + (!objects.is_empty()) as usize;
         if used <= crate::proto::MAX_MESSAGE {
-            objects.push(o.clone());
+            objects.push(o.into_owned());
         } else {
             // The receiver is still local to serve; the writer starts only after Welcome.
-            let _ = tx.send(ServerMsg::Object { object: o.clone() });
+            let _ = tx.send(ServerMsg::Object { object: o.into_owned() });
         }
     }
 }
@@ -4953,12 +5460,20 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             h.release_cars(session, zone);
             let old:Vec<u32>=h.objects.values().filter(|o|o.owner==id && o.street.is_some()).map(|o|o.id).collect();
             for oid in old {
+                if !h.objects.contains_key(&oid) { continue }
                 let next=h.object_relays.contains_key(&oid).then(||h.nearest_for(h.objects[&oid].pos,id,zone,true)).flatten();
                 if let Some(next)=next {
+                    let detached = h.detach_for_owner_change(oid, id, next, false);
                     let o=h.objects.get_mut(&oid).unwrap(); o.assign_owner(next);
                     let msg=ServerMsg::Object{object:o.clone()};h.tell_zone(zone,id,&msg);
-                } else {
-                    h.remove_object(oid);h.tell_zone(zone,id,&ServerMsg::Removed{object:oid});
+                    for (ped, was_hidden) in detached {
+                        h.tell_seat_change(zone, id, &ped, was_hidden);
+                    }
+                } else if let Some((_, children)) = h.remove_with_occupants(oid) {
+                    h.tell_zone(zone,id,&ServerMsg::Removed{object:oid});
+                    for (ped_id, hidden) in children {
+                        h.tell_removed(zone, id, ped_id, hidden);
+                    }
                 }
             }
             if !peer_sees_traffic(bits.unwrap_or(0)) {
@@ -4967,10 +5482,22 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     .map(|o| o.id)
                     .collect();
                 for oid in old_traffic {
-                    if let Some(o) = h.remove_object(oid) {
+                    if let Some((o, children)) = h.remove_with_occupants(oid) {
                         bump(&mut h.object_window.removed, o.kind);
+                        h.tell_removed(zone, id, oid, true);
+                        for (ped_id, hidden) in children {
+                            h.tell_removed(zone, id, ped_id, hidden);
+                        }
                     }
-                    h.tell_removed(zone, id, oid, true);
+                }
+                let linked: Vec<u32> = h.objects.values()
+                    .filter(|o| o.owner == id && o.seat.is_some())
+                    .map(|o| o.id)
+                    .collect();
+                for oid in linked {
+                    h.set_object_seat(oid, None);
+                    h.seat_window.unlinked = h.seat_window.unlinked.saturating_add(1);
+                    h.tell_seat_change(zone, id, &h.objects[&oid], false);
                 }
             }
         }
@@ -5039,6 +5566,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             pending_wanted_level: None,
             wanted_limit: Allowance::new(Some(WANTED_LIMIT)),
             ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
+            seat_change_limit: Allowance::new(Some(SEAT_CHANGE_LIMIT)),
             script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
             busted_at: None,
             anticheat: anticheat::GodModeGuard::new(admitted_at),
@@ -5047,8 +5575,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let tx = &h.peers[&id].tx;
         let peer_bits = bits.unwrap_or(0);
         let visible = h.objects.values().filter(|o| h.zone_of(o.owner) == zone
-            && peer_sees_object(o, peer_bits)
-            && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id))));
+            && h.peer_sees_entry(o, peer_bits)
+            && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id))))
+            .map(|o| project_object(o, peer_bits));
         fill_welcome(&mut welcome, base, visible, stale.as_ref().and_then(|p| p.pos), tx);
         for p in h.peers.values().filter(|p| receives_looks && p.info.key != key && p.zone == zone) {
             if let Some((items, variants)) = &p.look {
@@ -5448,7 +5977,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let oid=h.next_object;
                         h.next_object+=1;
                         let object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
-                            parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,preset: None, looks:None};
+                            parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,preset: None, looks:None,seat:None};
                         h.objects.insert(oid,object.clone());
                         // Nothing is visible to observers until the original handle has produced a real baseline.
                         let _=origin.send(ServerMsg::Object{object});
@@ -5830,7 +6359,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 let peer_bits = peer.mod_bits;
                                 let parent=h.objects.get(&state.seat_parent).filter(|o|
                                     o.kind==ObjectKind::Vehicle && o.model==state.vehicle
-                                    && peer_sees_object(o, peer_bits)
+                                    && h.peer_sees_entry(o, peer_bits)
                                     && h.zone_of(o.owner)==peer.zone && o.pos.iter().all(|c|c.is_finite())
                                     && (peer.seat_parent==Some(o.id) || dist(o.pos,state.pos)<=35.)
                                 );
@@ -5918,6 +6447,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 h.sync_things();
                             }
                             h.check_gesture(id);
+                            let displaced = admitted.and_then(|car| {
+                                (state.seat >= 0 || state.flags & driving == driving)
+                                    .then(|| h.displace_npc_from_seat(SeatLink { vehicle: car, seat: state.seat }))
+                                    .flatten()
+                            });
                             // If a player is admitted into a hidden TRAFFIC_TAG vehicle
                             // (owner or passenger before any Take), promote it to a normal
                             // vehicle and queue its create BEFORE relaying this state so
@@ -5928,7 +6462,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                     o.tag &= !AMBIENT_VEHICLE_BITS;
                                     let revealed = o.clone();
                                     h.tell_zone(zone, 0, &ServerMsg::Object { object: revealed });
+                                    h.reveal_traffic_occupants(zone, car);
                                 }
+                            }
+                            if let Some((ped, was_hidden)) = displaced {
+                                h.tell_seat_change(h.zone_of(id), 0, &ped, was_hidden);
                             }
                             // Standing still: one now and then (crate::idle). The
                             // server's own record above is kept up all the same.
@@ -5951,6 +6489,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let mut h = hub(&shared);
                             let connection = conn.stable_id();
                             let first=!h.object_relays.contains_key(&oid);
+                            let peer_bits = h.peers.get(&id).map_or(0, |p| p.mod_bits);
                             if h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection) {
                                 let owner=h.objects.get(&oid).map(|o| o.owner);
                                 let w=&mut h.object_window;
@@ -5973,12 +6512,43 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 None
                             } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
                                 state.seq = seq;
+                                let (kind, was_hidden) = {
+                                    let o = &h.objects[&oid];
+                                    (o.kind, h.is_hidden_traffic_npc(o))
+                                };
+                                let mut seat_changed = false;
+                                if kind == ObjectKind::Ped {
+                                    let mut next = None;
+                                    let mut snap = None;
+                                    if state.seat_parent != 0 {
+                                        let link = SeatLink { vehicle: state.seat_parent, seat: state.seat };
+                                        match h.validate_seat_link(id, peer_bits, Some(oid), link, state.pos, Some(state.vehicle)) {
+                                            Ok((parent_pos, parent_fresh)) => {
+                                                next = Some(link);
+                                                snap = parent_fresh.then_some(parent_pos);
+                                            }
+                                            Err(SeatRefusal::NoCap) => state.seat_parent = 0,
+                                            // Prevent upgraded clients from falling back to a private car.
+                                            Err(_) => state.seat_parent = UNRESOLVED_SEAT_PARENT,
+                                        }
+                                    }
+                                    let Some(changed) = h.apply_published_seat(id, oid, next) else { continue };
+                                    seat_changed = changed;
+                                    if let Some(parent_pos) = snap {
+                                        state.pos = parent_pos;
+                                        h.seat_window.snapped = h.seat_window.snapped.saturating_add(1);
+                                    }
+                                } else if state.seat_parent != 0 {
+                                    h.seat_window.refuse(SeatRefusal::NotPed);
+                                    state.seat_parent = 0;
+                                }
                                 let o = h.objects.get_mut(&oid).expect("registered object");
                                 let placed = std::mem::take(&mut o.auto_place);
                                 o.pos = state.pos;
                                 o.heading = state.heading;
                                 let street=o.street.is_some();
-                                if o.kind == ObjectKind::Ped {
+                                let snapshot = o.clone();
+                                if kind == ObjectKind::Ped {
                                     use crate::proto::flags::{DRIVER, IN_VEHICLE};
                                     let driving = state.vehicle != 0 && state.seat == -1
                                         && state.flags & (DRIVER | IN_VEHICLE) == (DRIVER | IN_VEHICLE);
@@ -5989,16 +6559,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 // Release waiting replicas even when the first datagram is lost.
                                 if placed || (street && first) {
                                     h.tell_zone(h.zone_of(id), if placed { 0 } else { id },
-                                        &ServerMsg::Object { object: h.objects[&oid].clone() });
+                                        &ServerMsg::Object { object: snapshot.clone() });
+                                } else if seat_changed {
+                                    h.tell_seat_change(h.zone_of(id), 0, &snapshot, was_hidden);
                                 }
                                 let says = Some(said(&state));
                                 let changed = h.object_relays.get_mut(&oid)
                                     .is_some_and(|r| std::mem::replace(&mut r.said, says) != says);
-                                Some(h.state_audience(Thing::Object(oid), state.pos, id, changed, false))
+                                Some(h.state_audience_with_caps(Thing::Object(oid), state.pos, id, changed, false))
                             } else { None }
                         };
                         if let Some(others) = relay {
-                            relay_to(others, || Datagram::Object { id: oid, state }.encode(),
+                            relay_object_to(others, oid, state,
                                 |o, out| o.send(Kind::State(Thing::Object(oid), said(&state)), out));
                         }
                     }
@@ -6162,7 +6734,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, reason: &'static 
         let (handed, removed) = h.give_up(id, zone);
         if peer.announced { h.tell_zone(zone, id, &ServerMsg::Left { id }); }
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
-        for &(object, traffic) in &removed { h.tell_removed(zone, 0, object, traffic); }
+        for &(object, hidden) in &removed { h.tell_removed(zone, 0, object, hidden); }
         let scripts = if peer.announced { h.scripts.clone() } else { None };
         let drain = h.wanted_drain_if_pending();
         (handed, removed, scripts, drain)
@@ -6292,17 +6864,18 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
             parts: (0..64).map(|j| (1234567890 + j, 2234567890 + j)).collect(),
             ..VehicleLooks::default()
         }),
+        seat: None,
     }).collect();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut small = envelope(Vec::new());
     let base = checked_body(&small, MAX_MESSAGE).unwrap().len();
     let at = all.last().unwrap().pos;
-    fill_welcome(&mut small, base, all[..208].iter(), Some(at), &tx);
+    fill_welcome(&mut small, base, all[..208].iter().map(std::borrow::Cow::Borrowed), Some(at), &tx);
     assert_eq!(checked_body(&small, MAX_MESSAGE).unwrap(), serde_json::to_vec(&envelope(all[..208].to_vec())).unwrap());
     assert!(rx.try_recv().is_err());
 
     let mut large = envelope(Vec::new());
-    fill_welcome(&mut large, base, all.iter(), Some(at), &tx);
+    fill_welcome(&mut large, base, all.iter().map(std::borrow::Cow::Borrowed), Some(at), &tx);
     let body = checked_body(&large, MAX_MESSAGE).unwrap();
     let ServerMsg::Welcome { mut objects, .. } = serde_json::from_slice(&body).unwrap() else { panic!() };
     assert!(!objects.is_empty() && objects.len() < all.len());
@@ -7138,5 +7711,457 @@ mod wanted_policy_tests {
         assert_eq!(handle.wanted_level(ia), Some(0));
 
         drop((a, server));
+    }
+}
+
+#[cfg(test)]
+mod seat_link_tests {
+    use super::*;
+
+    async fn test_peer(id: u32, zone: u32, mod_bits: u32, pos: [f32; 3]) -> (Peer, mpsc::UnboundedReceiver<ServerMsg>, quinn::Endpoint, quinn::Endpoint) {
+        let (cfg, _, _) = tls::server_config(None, false).unwrap();
+        let server_ep = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_ep.local_addr().unwrap();
+        let client_cfg = tls::client_config().unwrap();
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+        let c_fut = client_ep.connect(addr, "localhost").unwrap();
+        let s_fut = async { server_ep.accept().await.unwrap().await.unwrap() };
+        let (s_conn, _c_conn) = tokio::join!(s_fut, c_fut);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let peer = Peer {
+            mobility: admin_moves::Status::default(),
+            gesture: None,
+            claimed_key: format!("k{id}"),
+            admitted_at: now,
+            session: 1,
+            things: None,
+            things_ready: None,
+            announced: true,
+            info: PlayerInfo { id, name: format!("p{id}"), key: format!("k{id}"), fluxer: None },
+            fluxer: None,
+            conn: s_conn.clone(),
+            tx,
+            pos: Some(pos),
+            weapon: 0,
+            far_sent: None,
+            last_state_seq: None,
+            street_session: Some(1),
+            last_enroll: 0,
+            last_share: [None; 4],
+            raw_pose: Some((pos, now)),
+            driver_hold: None,
+            seat_parent: None,
+            wanted: None,
+            passenger_at: None,
+            driver_at: None,
+            seat: crate::proto::NO_SEAT,
+            car: None,
+            heading: 0.0,
+            velocity: None,
+            population: None,
+            population_source: None,
+            population_adjacent: Vec::new(),
+            look: None,
+            receives_looks: false,
+            carried: None,
+            zone,
+            voice_sent: None,
+            radio_sent: None,
+            voice_mode: 1,
+            voice_wideband: false,
+            voice_channels: Vec::new(),
+            radio_tell: RadioTell::default(),
+            station_told: None,
+            voice_heard: Vec::new(),
+            feed: Feed::default(),
+            out: Outbox::new(s_conn, GATHER),
+            said: None,
+            mod_bits,
+            build: None,
+            shove_due: None,
+            mod_view: 1,
+            on_foot: true,
+            alive: true,
+            map_seq: 0,
+            wanted_level: 0,
+            pending_wanted_level: None,
+            wanted_limit: Allowance::new(Some(WANTED_LIMIT)),
+            ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
+            seat_change_limit: Allowance::new(Some(SEAT_CHANGE_LIMIT)),
+            script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
+            busted_at: None,
+            anticheat: anticheat::GodModeGuard::new(now),
+        };
+        (peer, rx, server_ep, client_ep)
+    }
+
+    fn empty_hub() -> Hub {
+        Hub {
+            console: crate::proto::ConsoleAccess::default(),
+            discord: None,
+            script_cars: std::collections::HashSet::new(),
+            held: false,
+            wanted: false,
+            idle: false,
+            compact_voice: false,
+            things: Default::default(),
+            rules: HostRules::default(),
+            bans: bans::Bans::default(),
+            whitelist: bans::Whitelist::default(),
+            object_window: ObjectWindow::default(),
+            seat_window: SeatLinkWindow::default(),
+            own_peds: false,
+            anticheat: Arc::new(AtomicU8::new(0)),
+            next_id: 1,
+            ids: std::collections::HashMap::new(),
+            peers: BTreeMap::new(),
+            world: World::default(),
+            world_at: Instant::now(),
+            world_rest: 0,
+            next_object: 1,
+            event_limit: None,
+            character_names: None,
+            fluxer: None,
+            resources: BTreeMap::new(),
+            legacy: BTreeMap::new(),
+            keyless: BTreeMap::new(),
+            needs_large_model_packs: Default::default(),
+            streams: Arc::default(),
+            voice_policy: None,
+            scripts: None,
+            connecting: 0,
+            last_attempt: 0,
+            stopping: false,
+            grants: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            seat_children: BTreeMap::new(),
+            cull_blocks: HashMap::new(),
+            object_relays: BTreeMap::new(),
+            script_looks: VecDeque::new(),
+            script_looks_sent: Instant::now(),
+            quiet_zones: Default::default(),
+            start_zone: None,
+            zone_wanted: BTreeMap::new(),
+            wanted_events: VecDeque::new(),
+            wanted_drain: Arc::default(),
+            station: crate::station::Station::default(),
+            station_audience: None,
+        }
+    }
+
+    fn obj(id: u32, owner: u32, kind: ObjectKind, model: u64, pos: [f32; 3], tag: u32) -> NetObject {
+        NetObject {
+            auto_place: false,
+            id,
+            owner,
+            kind,
+            model,
+            pos,
+            heading: 0.0,
+            tag,
+            parked_source: None,
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            preset: None,
+            looks: None,
+            seat: None,
+        }
+    }
+
+    #[test]
+    fn seat_window_lines_stay_under_400_chars_at_u64_max() {
+        let full = SeatLinkWindow {
+            share_ok: u64::MAX,
+            link_ok: u64::MAX,
+            snapped: u64::MAX,
+            unlinked: u64::MAX,
+            cascade_rm: u64::MAX,
+            throttled: u64::MAX,
+            refused: [u64::MAX; 11],
+        };
+        let summary = full.summary_line(999).unwrap();
+        let refusals = full.refusals_line(999).unwrap();
+        assert!(summary.len() < 400, "summary len {}", summary.len());
+        assert!(refusals.len() < 400, "refusals len {}", refusals.len());
+        assert!(SeatLinkWindow::default().summary_line(60).is_none());
+        assert!(SeatLinkWindow::default().refusals_line(60).is_none());
+    }
+
+    #[tokio::test]
+    async fn validate_seat_link_covers_every_refusal_reason() {
+        use crate::proto::MAX_SEAT;
+        let cap = crate::world::SHARED_TRAFFIC_VEHICLES;
+        let mut h = empty_hub();
+        let (p1, _r1, _e1, _c1) = test_peer(1, 0, cap, [0.0; 3]).await;
+        let (p2, _r2, _e2, _c2) = test_peer(2, 0, cap, [0.0; 3]).await;
+        let (p3, _r3, _e3, _c3) = test_peer(3, 1, cap, [0.0; 3]).await;
+        h.peers.insert(1, p1);
+        h.peers.insert(2, p2);
+        h.peers.insert(3, p3);
+
+        // Vehicle 10 owned by 1, ped 11 owned by 1, vehicle 12 owned by 2, vehicle 13 owned by 3 (zone 1).
+        h.objects.insert(10, obj(10, 1, ObjectKind::Vehicle, 0xaaaa, [10.0, 0.0, 0.0], PARKED_TAG | TRAFFIC_TAG | 1));
+        h.objects.insert(11, obj(11, 1, ObjectKind::Ped, 0xbbbb, [10.0, 0.0, 0.0], 1));
+        h.objects.insert(12, obj(12, 2, ObjectKind::Vehicle, 0xaaaa, [10.0, 0.0, 0.0], PARKED_TAG | 1));
+        h.objects.insert(13, obj(13, 3, ObjectKind::Vehicle, 0xaaaa, [10.0, 0.0, 0.0], PARKED_TAG | 1));
+        let mut street_unconfirmed = obj(14, 1, ObjectKind::Vehicle, 0xaaaa, [10.0, 0.0, 0.0], 1);
+        street_unconfirmed.street = Some((1, 1, 1));
+        h.objects.insert(14, street_unconfirmed);
+        let mut auto = obj(15, 1, ObjectKind::Vehicle, 0xaaaa, [10.0, 0.0, 0.0], 0);
+        auto.auto_place = true;
+        h.objects.insert(15, auto);
+
+        // NoCap
+        assert_eq!(h.validate_seat_link(1, 0, Some(11), SeatLink { vehicle: 10, seat: -1 }, [10.0, 0.0, 0.0], Some(0xaaaa)), Err(SeatRefusal::NoCap));
+        // BadSeat
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 0, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::BadSeat));
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 10, seat: -2 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::BadSeat));
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 10, seat: MAX_SEAT + 1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::BadSeat));
+        // Cycle
+        assert_eq!(h.validate_seat_link(1, cap, Some(10), SeatLink { vehicle: 10, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::Cycle));
+        // NoVehicle
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 999, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::NoVehicle));
+        // NotVehicle
+        assert_eq!(h.validate_seat_link(1, cap, None, SeatLink { vehicle: 11, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::NotVehicle));
+        // NotVisible (other zone, unconfirmed street, auto_place)
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 13, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::NotVisible));
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 14, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::NotVisible));
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 15, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::NotVisible));
+        // WrongOwner
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 12, seat: -1 }, [10.0, 0.0, 0.0], None), Err(SeatRefusal::WrongOwner));
+        // ModelMismatch
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 10, seat: -1 }, [10.0, 0.0, 0.0], Some(0xdead)), Err(SeatRefusal::ModelMismatch));
+        // TooFar & non-finite
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 10, seat: -1 }, [100.0, 0.0, 0.0], Some(0xaaaa)), Err(SeatRefusal::TooFar));
+        assert_eq!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 10, seat: -1 }, [f32::NAN, 0.0, 0.0], Some(0xaaaa)), Err(SeatRefusal::TooFar));
+
+        // Valid link succeeds and blocks a second NPC in the same seat.
+        assert!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 10, seat: -1 }, [12.0, 0.0, 0.0], Some(0xaaaa)).is_ok());
+        assert!(h.set_object_seat(11, Some(SeatLink { vehicle: 10, seat: -1 })));
+        h.objects.insert(16, obj(16, 1, ObjectKind::Ped, 0xcccc, [10.0, 0.0, 0.0], 2));
+        assert_eq!(h.validate_seat_link(1, cap, Some(16), SeatLink { vehicle: 10, seat: -1 }, [10.0, 0.0, 0.0], Some(0xaaaa)), Err(SeatRefusal::SeatTaken));
+        // Different seat in same vehicle succeeds.
+        assert!(h.validate_seat_link(1, cap, Some(16), SeatLink { vehicle: 10, seat: 0 }, [10.0, 0.0, 0.0], Some(0xaaaa)).is_ok());
+        // Already-linked ped is allowed even when pose drifts past 35 m.
+        assert!(h.validate_seat_link(1, cap, Some(11), SeatLink { vehicle: 10, seat: -1 }, [200.0, 0.0, 0.0], Some(0xaaaa)).is_ok());
+
+        // Player holding seat 1 blocks an NPC claiming seat 1.
+        if let Some(p) = h.peers.get_mut(&2) {
+            p.seat_parent = Some(10);
+            p.seat = 1;
+            p.passenger_at = Some(Instant::now());
+        }
+        assert_eq!(h.validate_seat_link(1, cap, Some(16), SeatLink { vehicle: 10, seat: 1 }, [10.0, 0.0, 0.0], Some(0xaaaa)), Err(SeatRefusal::SeatTaken));
+
+        // Every refusal except NotPed (tested via object_msg) was bumped.
+        assert_eq!(h.seat_window.refused[SeatRefusal::NoCap as usize], 1);
+        assert_eq!(h.seat_window.refused[SeatRefusal::BadSeat as usize], 3);
+        assert_eq!(h.seat_window.refused[SeatRefusal::Cycle as usize], 1);
+        assert_eq!(h.seat_window.refused[SeatRefusal::NoVehicle as usize], 1);
+        assert_eq!(h.seat_window.refused[SeatRefusal::NotVehicle as usize], 1);
+        assert_eq!(h.seat_window.refused[SeatRefusal::NotVisible as usize], 3);
+        assert_eq!(h.seat_window.refused[SeatRefusal::WrongOwner as usize], 1);
+        assert_eq!(h.seat_window.refused[SeatRefusal::ModelMismatch as usize], 1);
+        assert_eq!(h.seat_window.refused[SeatRefusal::TooFar as usize], 2);
+        assert_eq!(h.seat_window.refused[SeatRefusal::SeatTaken as usize], 2);
+    }
+
+    #[tokio::test]
+    async fn departure_cascades_even_when_the_occupant_is_older_than_its_vehicle() {
+        let cap = crate::world::SHARED_TRAFFIC_VEHICLES;
+        let mut h = empty_hub();
+        let (peer, _rx, _server, _client) = test_peer(2, 0, cap, [0.0; 3]).await;
+        h.peers.insert(2, peer);
+        h.objects.insert(10, obj(10, 1, ObjectKind::Ped, 100, [0.0; 3], 1));
+        h.objects.insert(11, obj(11, 1, ObjectKind::Vehicle, 200, [0.0; 3], PARKED_TAG | TRAFFIC_TAG | 1));
+        h.set_object_seat(10, Some(SeatLink { vehicle: 11, seat: -1 }));
+
+        let (handed, removed) = h.give_up(1, 0);
+
+        assert!(handed.is_empty());
+        assert_eq!(removed, [(11, true), (10, true)]);
+        assert!(h.objects.is_empty());
+        assert!(h.seat_children.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quiet_zone_removal_does_not_announce_hidden_npcs_to_old_peers() {
+        let mut h = empty_hub();
+        let (peer, mut rx, _server, _client) = test_peer(2, 0, 0, [0.0; 3]).await;
+        h.peers.insert(2, peer);
+        h.objects.insert(10, obj(10, 1, ObjectKind::Ped, 100, [0.0; 3], 1));
+        h.objects.insert(11, obj(11, 1, ObjectKind::Vehicle, 200, [0.0; 3], PARKED_TAG | TRAFFIC_TAG | 1));
+        h.set_object_seat(10, Some(SeatLink { vehicle: 11, seat: -1 }));
+
+        assert_eq!(h.set_zone_ambient(0, false), [10, 11]);
+        assert!(h.seat_children.is_empty());
+        while let Ok(msg) = rx.try_recv() {
+            assert!(!matches!(msg, ServerMsg::Removed { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn reliable_seat_changes_are_limited_without_changing_the_current_link() {
+        let cap = crate::world::SHARED_TRAFFIC_VEHICLES;
+        let mut h = empty_hub();
+        let (mut peer, _rx, _server, _client) = test_peer(1, 0, cap, [0.0; 3]).await;
+        peer.seat_change_limit = Allowance::new(Some(Limit { burst: 1.0, every: Duration::from_secs(60) }));
+        h.peers.insert(1, peer);
+        h.objects.insert(10, obj(10, 1, ObjectKind::Vehicle, 100, [0.0; 3], 0));
+        h.objects.insert(11, obj(11, 1, ObjectKind::Ped, 200, [0.0; 3], 1));
+        let link = Some(SeatLink { vehicle: 10, seat: 0 });
+
+        assert_eq!(h.apply_published_seat(1, 11, link), Some(true));
+        assert_eq!(h.apply_published_seat(1, 11, link), Some(false));
+        assert_eq!(h.apply_published_seat(1, 11, None), None);
+        assert_eq!(h.objects[&11].seat, link);
+        assert_eq!(h.seat_children[&10], [11]);
+        assert_eq!(h.seat_window.throttled, 1);
+    }
+
+    #[tokio::test]
+    async fn stress_64_vehicles_4_occupants_and_churn() {
+        use crate::proto::MAX_SEAT;
+        let cap = crate::world::SHARED_TRAFFIC_VEHICLES;
+        let mut h = empty_hub();
+        let (p1, _r1, _e1, _c1) = test_peer(1, 0, cap, [0.0; 3]).await;
+        h.peers.insert(1, p1);
+
+        let mut next_id = 1u32;
+        let mut veh_ids = Vec::with_capacity(64);
+        for v in 0..64u32 {
+            let vid = next_id;
+            next_id += 1;
+            let pos = [v as f32 * 5.0, 0.0, 0.0];
+            h.objects.insert(vid, obj(vid, 1, ObjectKind::Vehicle, 0x1000 + u64::from(v), pos, PARKED_TAG | TRAFFIC_TAG | (v + 1)));
+            veh_ids.push((vid, 0x1000 + u64::from(v), pos));
+            for seat in -1i8..=2 {
+                let pid = next_id;
+                next_id += 1;
+                h.objects.insert(pid, obj(pid, 1, ObjectKind::Ped, 0x2000 + u64::from(pid), pos, pid));
+                let link = SeatLink { vehicle: vid, seat };
+                assert!(h.validate_seat_link(1, cap, Some(pid), link, pos, Some(0x1000 + u64::from(v))).is_ok());
+                assert!(h.set_object_seat(pid, Some(link)));
+            }
+        }
+        assert_eq!(h.seat_children.len(), 64);
+        assert_eq!(h.seat_children.values().map(Vec::len).sum::<usize>(), 256);
+
+        // Churn: detach & re-attach every occupant, verify no stale entries and invariants hold.
+        for &(vid, model, pos) in &veh_ids {
+            let children = h.seat_children[&vid].clone();
+            for pid in children {
+                let old = h.objects[&pid].seat.unwrap();
+                assert!(h.set_object_seat(pid, None));
+                assert!(h.validate_seat_link(1, cap, Some(pid), old, pos, Some(model)).is_ok());
+                assert!(h.set_object_seat(pid, Some(old)));
+            }
+        }
+        // Invariant: every seated ped references a live vehicle owned by the same owner.
+        for o in h.objects.values() {
+            if let Some(link) = o.seat {
+                let v = h.objects.get(&link.vehicle).expect("live parent");
+                assert_eq!(v.kind, ObjectKind::Vehicle);
+                assert_eq!(v.owner, o.owner);
+                assert!((-1..=MAX_SEAT).contains(&link.seat));
+            }
+        }
+        // Cascade-remove all 64 vehicles -> all 256 peds removed, seat_children empty.
+        for &(vid, _, _) in &veh_ids {
+            let (_, children) = h.remove_with_occupants(vid).expect("vehicle");
+            assert_eq!(children.len(), 4);
+            assert!(children.iter().all(|&(_, hidden)| hidden));
+        }
+        assert!(h.objects.is_empty());
+        assert!(h.seat_children.is_empty());
+        assert_eq!(h.seat_window.cascade_rm, 256);
+    }
+
+    #[tokio::test]
+    async fn pose_audience_and_relay_object_to_project_per_peer_and_detach_on_owner_change() {
+        const OBJECT_STATE_PREFIX: usize = 95;
+        let cap = crate::world::SHARED_TRAFFIC_VEHICLES;
+        let mut h = empty_hub();
+        let (p1, _r1, _e1, _c1) = test_peer(1, 0, cap, [0.0; 3]).await;
+        let (p2, _r2, _e2, _c2) = test_peer(2, 0, cap, [5.0, 0.0, 0.0]).await;
+        let (p3, _r3, _e3, _c3) = test_peer(3, 0, 0, [5.0, 0.0, 0.0]).await;
+        h.peers.insert(1, p1);
+        h.peers.insert(2, p2);
+        h.peers.insert(3, p3);
+
+        // Hidden TRAFFIC_TAG car 10 with seated ped 11.
+        h.objects.insert(10, obj(10, 1, ObjectKind::Vehicle, 0x100, [5.0, 0.0, 0.0], PARKED_TAG | TRAFFIC_TAG | 1));
+        h.objects.insert(11, obj(11, 1, ObjectKind::Ped, 0x200, [5.0, 0.0, 0.0], 1));
+        assert!(h.set_object_seat(11, Some(SeatLink { vehicle: 10, seat: -1 })));
+        assert_eq!(h.pose_audience(Thing::Object(11), [5.0, 0.0, 0.0], 1, false).len(), 1, "only capable peer #2 gets pose");
+
+        // Detaching ped 11 (e.g. cull handoff) drops seat link and makes pose visible to #3.
+        assert!(h.detach_for_owner_change(11, 1, 2, false).is_empty());
+        assert_eq!(h.objects[&11].seat, None);
+        assert!(h.seat_children.is_empty());
+        assert_eq!(h.seat_window.unlinked, 1);
+        assert_eq!(h.pose_audience(Thing::Object(11), [5.0, 0.0, 0.0], 1, false).len(), 2);
+
+        // Re-link ped 11 and detach via vehicle 10 owner change.
+        assert!(h.set_object_seat(11, Some(SeatLink { vehicle: 10, seat: 0 })));
+        let detached = h.detach_for_owner_change(10, 1, 2, true);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].0.id, 11);
+        assert_eq!(detached[0].0.seat, None);
+        assert!(detached[0].1);
+        assert!(h.seat_children.is_empty());
+        assert_eq!(h.seat_window.unlinked, 2);
+
+        // Raw wire check of relay_object_to: capable peers get SP01, old peers get exact 95-byte frame without SP01.
+        let state = PlayerState {
+            seq: 1,
+            time: 100,
+            pos: [5.0, 0.0, 0.0],
+            model: 0x200,
+            vehicle: 0x100,
+            seat: -1,
+            flags: crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER,
+            seat_parent: 10,
+            ..Default::default()
+        };
+        let mut received = Vec::new();
+        relay_object_to(
+            vec![("cap_plain", false, true), ("cap_compact", true, true), ("old_plain", false, false), ("old_compact", true, false)],
+            11,
+            state,
+            |who, bytes| received.push((who, bytes)),
+        );
+        for (who, bytes) in received {
+            let decoded = match who {
+                "cap_compact" | "old_compact" => Datagram::decode(&crate::compact_state::unpack(&bytes).unwrap()).unwrap(),
+                _ => Datagram::decode(&bytes).unwrap(),
+            };
+            let Datagram::Object { state: s, .. } = decoded else { panic!() };
+            match who {
+                "cap_plain" => {
+                    assert_eq!(bytes.len(), OBJECT_STATE_PREFIX + 8);
+                    assert_eq!(&bytes[OBJECT_STATE_PREFIX..OBJECT_STATE_PREFIX + 4], b"SP01");
+                    assert_eq!(s.seat_parent, 10);
+                }
+                "cap_compact" => {
+                    assert!(bytes.windows(4).any(|w| w == b"SP01"));
+                    assert_eq!(s.seat_parent, 10);
+                }
+                "old_plain" => {
+                    assert_eq!(bytes.len(), OBJECT_STATE_PREFIX);
+                    assert!(!bytes.windows(4).any(|w| w == b"SP01"));
+                    assert_eq!(s.seat_parent, 0);
+                }
+                "old_compact" => {
+                    assert!(!bytes.windows(4).any(|w| w == b"SP01"));
+                    assert_eq!(s.seat_parent, 0);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }
