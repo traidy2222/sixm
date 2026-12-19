@@ -159,6 +159,118 @@ pub(crate) enum UnreadableKind {
     CoordsOrHeading,
 }
 
+/// Which seat read left a car's people unknown (an `Unreadable(Seats)`
+/// refusal), so the log tells the cases apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeatsUnread {
+    /// `IS_VEHICLE_SEAT_FREE(car, -1)` failed.
+    Driver,
+    /// The passenger count failed or was below `-1` ([`world::SeatBoundMiss::Count`]).
+    Count,
+    /// The passenger count was `-1` and the model was not loaded yet.
+    ModelNotReady,
+    /// The passenger count was `-1` and the model's seat count was unreadable.
+    ModelSeats,
+    /// One `GET_PED_IN_VEHICLE_SEAT` failed.
+    Seat,
+    /// A rider's checks (player, mission, population type) failed.
+    Rider,
+}
+
+impl From<world::SeatBoundMiss> for SeatsUnread {
+    fn from(miss: world::SeatBoundMiss) -> Self {
+        match miss {
+            world::SeatBoundMiss::Count => Self::Count,
+            world::SeatBoundMiss::ModelNotReady => Self::ModelNotReady,
+            world::SeatBoundMiss::ModelSeats => Self::ModelSeats,
+        }
+    }
+}
+
+/// Why someone aboard is not one of the game's own free people, so the car
+/// is not shared (an `Occupied` refusal; the car stays the old path's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RiderRefusal {
+    /// Our player, a puppet, one of ours, or a person already shared.
+    Ours,
+    /// `IS_PED_A_PLAYER`.
+    Player,
+    /// `IS_ENTITY_A_MISSION_ENTITY`.
+    Mission,
+    /// Population type 7 (a player's) or 8 and up (a script's).
+    Script,
+}
+
+/// Owner side: how the seats of the cars a scan looked at were read. A car
+/// is counted at most once per [`SEAT_NOTE_EVERY`] (it is asked again on
+/// every scan; the counters say how many cars, not how many scans).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeatCounters {
+    /// Cars whose passenger count was `-1`, read through all 16 seat slots.
+    pub layout_fallback: u64,
+    pub unread_driver: u64,
+    pub unread_count: u64,
+    pub unread_model_wait: u64,
+    pub unread_model_seats: u64,
+    pub unread_seat: u64,
+    pub unread_rider: u64,
+    pub rider_ours: u64,
+    pub rider_player: u64,
+    pub rider_mission: u64,
+    pub rider_script: u64,
+}
+
+impl SeatCounters {
+    pub(crate) fn bump_unread(&mut self, why: SeatsUnread) {
+        match why {
+            SeatsUnread::Driver => self.unread_driver += 1,
+            SeatsUnread::Count => self.unread_count += 1,
+            SeatsUnread::ModelNotReady => self.unread_model_wait += 1,
+            SeatsUnread::ModelSeats => self.unread_model_seats += 1,
+            SeatsUnread::Seat => self.unread_seat += 1,
+            SeatsUnread::Rider => self.unread_rider += 1,
+        }
+    }
+
+    pub(crate) fn bump_rider(&mut self, why: RiderRefusal) {
+        match why {
+            RiderRefusal::Ours => self.rider_ours += 1,
+            RiderRefusal::Player => self.rider_player += 1,
+            RiderRefusal::Mission => self.rider_mission += 1,
+            RiderRefusal::Script => self.rider_script += 1,
+        }
+    }
+
+    /// One short line (well under the stats' 400 characters).
+    pub(crate) fn summary(&self) -> String {
+        [
+            ("layout_fallback", self.layout_fallback),
+            ("unread_driver", self.unread_driver),
+            ("unread_count", self.unread_count),
+            ("unread_model_wait", self.unread_model_wait),
+            ("unread_model_seats", self.unread_model_seats),
+            ("unread_seat", self.unread_seat),
+            ("unread_rider", self.unread_rider),
+            ("rider_ours", self.rider_ours),
+            ("rider_player", self.rider_player),
+            ("rider_mission", self.rider_mission),
+            ("rider_script", self.rider_script),
+        ]
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+}
+
+/// A car's seat refusal (or seat fallback) is counted at most this often.
+pub(crate) const SEAT_NOTE_EVERY: Duration = Duration::from_secs(60);
+
+/// Pure: whether a seat note for a car last noted at `last` counts at `now`.
+pub(crate) fn seat_note_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= SEAT_NOTE_EVERY)
+}
+
 /// Which native read failed on the receiving side (`objects.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecvUnreadable {
@@ -381,6 +493,8 @@ struct Counters {
     /// Follower side: local duplicates of a remote copy left in place.
     dup_refusals: Refusals,
     receiving: Receiving,
+    /// Owner side: how candidates' seats were read (`ev=traffic_seats`).
+    seats: SeatCounters,
 }
 
 impl Counters {
@@ -481,6 +595,8 @@ struct State {
     /// This connection's server dropped a seat link ([`server_keeps_seats`]).
     seats_refused: bool,
     moving: MovingTracker,
+    /// When each car's seat refusal or seat fallback was last counted.
+    seat_noted: HashMap<Guid, Instant>,
     counters: Counters,
     last_logged: Counters,
     last_log_at: Option<Instant>,
@@ -566,6 +682,7 @@ pub fn clear() {
         s.handoff_cooldown.clear();
         s.seats_refused = false;
         s.moving.clear();
+        s.seat_noted.clear();
     });
 }
 
@@ -695,6 +812,12 @@ pub(crate) struct CandidateReads {
     /// when one does not, `None` when a read failed. `Some(true)` for an
     /// empty car.
     pub npc_aboard: Option<bool>,
+    /// Which seat read failed, when one did (for the counters only).
+    pub seats_unread: Option<SeatsUnread>,
+    /// Why someone aboard is not a free NPC, when `npc_aboard == Some(false)`.
+    pub rider_refused: Option<RiderRefusal>,
+    /// The passenger count was `-1`: all 16 seat slots were read instead.
+    pub layout_fallback: bool,
 }
 
 impl CandidateReads {
@@ -977,20 +1100,26 @@ fn is_in_memory_claimed(car: Guid) -> bool {
 /// Whether `ped`, sitting in a car we may share, is one of the game's own
 /// people nothing of ours claims; `None` when a read failed.
 pub(crate) fn free_occupant(m: &Mod, ped: Guid, player: Option<Guid>) -> Option<bool> {
+    rider_check(m, ped, player).map(|r| r.is_ok())
+}
+
+/// [`free_occupant`] with the reason a rider is not free; `None` when a
+/// read failed.
+pub(crate) fn rider_check(m: &Mod, ped: Guid, player: Option<Guid>) -> Option<Result<(), RiderRefusal>> {
     if player == Some(ped) || puppets::is_puppet(ped) || crate::is_ours(ped) || objects::is_object(ped)
         || crate::npcs::is_shared(ped)
     {
-        return Some(false);
+        return Some(Err(RiderRefusal::Ours));
     }
     if m.call(n::IS_PED_A_PLAYER, &Args::new().guid(ped)).map(|r| r.bool())? {
-        return Some(false);
+        return Some(Err(RiderRefusal::Player));
     }
     if m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(ped)).map(|r| r.bool())? {
-        return Some(false);
+        return Some(Err(RiderRefusal::Mission));
     }
     // The player reads 7 and a script's ped 8 (`npcs::made_by_a_script`).
     let population = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(ped)).map(|r| r.int())?;
-    Some(population < 7)
+    Some(if population < 7 { Ok(()) } else { Err(RiderRefusal::Script) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1034,6 +1163,9 @@ fn read_candidate(
         seats: None,
         seated_mode,
         npc_aboard: None,
+        seats_unread: None,
+        rider_refused: None,
+        layout_fallback: false,
     };
     if claimed_or_tracked || protected_or_used || player_vehicle || entering != Some(false) {
         return r;
@@ -1061,6 +1193,9 @@ fn read_candidate(
             return r;
         }
         r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
+        if r.driver_free.is_none() {
+            r.seats_unread = Some(SeatsUnread::Driver);
+        }
         if r.driver_free != Some(false) {
             return r;
         }
@@ -1091,6 +1226,9 @@ fn read_candidate(
     // Driver seat before population type (see `qualifies_driverless_moving`).
     if r.driver_free.is_none() {
         r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
+        if r.driver_free.is_none() {
+            r.seats_unread = Some(SeatsUnread::Driver);
+        }
     }
     let driven = seated_mode && r.driver_free == Some(false);
     if r.driver_free != Some(true) && !driven {
@@ -1111,44 +1249,76 @@ fn read_candidate(
         return r;
     }
 
-    r.seats = m
-        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
-        .and_then(|v| world::capped_passengers(v.int()))
-        .map(|count| {
-            let mut out = Vec::with_capacity((count + 1) as usize);
-            let mut aboard = Some(true);
-            for seat in -1..count {
-                let who = world::seat_occupant(m, car, seat);
-                let empty = who.map(|who| who.is_none());
-                out.push(empty);
-                if !seated_mode && empty != Some(true) {
-                    break;
-                }
-                match who {
-                    None => {
-                        aboard = None;
-                        break;
-                    }
-                    Some(None) => {}
-                    Some(Some(ped)) => match free_occupant(m, ped, player) {
-                        Some(true) => {}
-                        Some(false) => {
-                            aboard = Some(false);
-                            break;
-                        }
-                        None => {
-                            aboard = None;
-                            break;
-                        }
-                    },
-                }
-            }
-            if seated_mode {
-                r.npc_aboard = aboard;
-            }
-            out
-        });
+    // A passenger count of -1 (no seat layout on this car) used to leave
+    // the whole car unreadable on every scan: read all 16 slots instead.
+    let upper = match world::seat_upper_of(m, car) {
+        Ok((upper, fallback)) => {
+            r.layout_fallback = fallback;
+            upper
+        }
+        Err(miss) => {
+            r.seats_unread = Some(miss.into());
+            return r;
+        }
+    };
+    let (seats, aboard) = read_seats(upper, seated_mode, |seat| world::seat_occupant(m, car, seat), |ped| {
+        rider_check(m, ped, player)
+    });
+    r.seats = Some(seats);
+    match aboard {
+        Aboard::Free => r.npc_aboard = seated_mode.then_some(true),
+        Aboard::Refused(why) => {
+            r.npc_aboard = seated_mode.then_some(false);
+            r.rider_refused = seated_mode.then_some(why);
+        }
+        Aboard::Unread(why) => {
+            r.npc_aboard = None;
+            r.seats_unread = Some(why);
+        }
+        Aboard::Stopped => {}
+    }
     r
+}
+
+/// What [`read_seats`] found about the people aboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Aboard {
+    /// Every seat read; everyone aboard (if anyone) is a free NPC.
+    Free,
+    /// Someone aboard is not a free NPC.
+    Refused(RiderRefusal),
+    /// A seat or a rider could not be read.
+    Unread(SeatsUnread),
+    /// Not seated mode: stopped at the first seat not confirmed empty.
+    Stopped,
+}
+
+/// Pure seat loop over `-1..upper`: each seat `Some(true)` empty,
+/// `Some(false)` taken, `None` unread. Outside seated mode it stops at the
+/// first seat not confirmed empty; in seated mode it checks each rider and
+/// stops at the first one that is not free or not readable.
+pub(crate) fn read_seats(
+    upper: i32,
+    seated_mode: bool,
+    mut seat: impl FnMut(i32) -> Option<Option<Guid>>,
+    mut rider: impl FnMut(Guid) -> Option<Result<(), RiderRefusal>>,
+) -> (Vec<Option<bool>>, Aboard) {
+    let mut out = Vec::with_capacity((upper + 1).max(0) as usize);
+    for index in -1..upper {
+        let who = seat(index);
+        out.push(who.map(|who| who.is_none()));
+        match who {
+            Some(None) => {}
+            _ if !seated_mode => return (out, Aboard::Stopped),
+            None => return (out, Aboard::Unread(SeatsUnread::Seat)),
+            Some(Some(ped)) => match rider(ped) {
+                Some(Ok(())) => {}
+                Some(Err(why)) => return (out, Aboard::Refused(why)),
+                None => return (out, Aboard::Unread(SeatsUnread::Rider)),
+            },
+        }
+    }
+    (out, Aboard::Free)
 }
 
 fn read_owned_driver(
@@ -1174,10 +1344,7 @@ fn read_owned_driver(
             seat_links,
         };
     }
-    let Some(count) = m
-        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
-        .and_then(|r| world::capped_passengers(r.int()))
-    else {
+    let Ok((count, _)) = world::seat_upper_of(m, car) else {
         return OwnedDriverReads {
             active,
             quiet,
@@ -1243,11 +1410,14 @@ fn maybe_log(m: &Mod, now: Instant) {
         Some((
             format!("ev=traffic_vehicles {}", c.summary(false)),
             fit(format!("ev=traffic_vehicles {}", c.summary(true)), STATS_LINE_MAX),
+            fit(format!("ev=traffic_seats {}", c.seats.summary()), STATS_LINE_MAX),
         ))
     });
-    if let Some((full, short)) = line {
+    if let Some((full, short, seats)) = line {
         m.log(&full);
         crate::stats::event(short);
+        m.log(&seats);
+        crate::stats::event(seats);
     }
 }
 
@@ -1447,12 +1617,16 @@ pub fn scan_candidates(
         if candidate.trailer_unread() {
             with(|s| s.counters.refusals.trailer_unread += 1);
         }
-        match qualifies_driverless_moving(&candidate) {
+        let verdict = qualifies_driverless_moving(&candidate);
+        with(|s| note_seats(s, g, &candidate, verdict, now));
+        match verdict {
             Ok(()) => {}
             Err(RefusalReason::NotMoving) | Err(RefusalReason::Binding) | Err(RefusalReason::Occupied) => {
                 // Ordinary parked, already-tracked, or driver-occupied cars belong to other paths.
                 continue;
             }
+            // Counted by `note_seats`, once a minute per car: asked again next scan.
+            Err(RefusalReason::Unreadable(UnreadableKind::Seats)) => continue,
             Err(reason) => {
                 with(|s| s.counters.refusals.bump(reason));
                 continue;
@@ -1491,9 +1665,40 @@ pub fn scan_candidates(
         added += 1;
     }
 
-    with(|s| s.moving.end_scan(now));
+    with(|s| {
+        s.moving.end_scan(now);
+        s.seat_noted.retain(|_, at| !seat_note_due(Some(*at), now));
+    });
     maybe_log(m, now);
     added
+}
+
+/// Counts what a candidate's seat reads found, at most once per car per
+/// [`SEAT_NOTE_EVERY`]: an `Unreadable(Seats)` refusal split by the read
+/// that failed, a rider who is not a free NPC, or a `-1` passenger count
+/// read through every seat slot.
+fn note_seats(s: &mut State, car: Guid, r: &CandidateReads, verdict: Result<(), RefusalReason>, now: Instant) {
+    let unread = verdict == Err(RefusalReason::Unreadable(UnreadableKind::Seats));
+    let rider = r.rider_refused.filter(|_| verdict == Err(RefusalReason::Occupied));
+    if !unread && rider.is_none() && !r.layout_fallback {
+        return;
+    }
+    if !seat_note_due(s.seat_noted.get(&car).copied(), now) {
+        return;
+    }
+    s.seat_noted.insert(car, now);
+    let c = &mut s.counters;
+    if r.layout_fallback {
+        c.seats.layout_fallback += 1;
+    }
+    if unread {
+        c.refusals.bump(RefusalReason::Unreadable(UnreadableKind::Seats));
+        // `Seats` with no recorded read is the seat list itself (`Seat`).
+        c.seats.bump_unread(r.seats_unread.unwrap_or(SeatsUnread::Seat));
+    }
+    if let Some(why) = rider {
+        c.seats.bump_rider(why);
+    }
 }
 
 #[cfg(test)]
@@ -1522,7 +1727,96 @@ mod tests {
             seats: Some(vec![Some(true); 4]),
             seated_mode: false,
             npc_aboard: None,
+            seats_unread: None,
+            rider_refused: None,
+            layout_fallback: false,
         }
+    }
+
+    fn g(n: u64) -> Guid {
+        Guid { low: n, high: 0 }
+    }
+
+    #[test]
+    fn a_driven_car_without_a_seat_layout_is_read_through_every_slot() {
+        // The owner's census: GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS gave -1
+        // (loaded model, 0 model seats) and every such car was "unreadable".
+        assert_eq!(world::seat_upper(Some(-1), || (true, Some(0))), Ok((world::MAX_PASSENGERS, true)));
+        assert_eq!(world::seat_upper(Some(3), || unreachable!()), Ok((3, false)));
+        assert_eq!(world::seat_upper(Some(40), || unreachable!()), Ok((world::MAX_PASSENGERS, false)));
+        // Not ready yet: asked again on a later scan, never guessed.
+        assert_eq!(world::seat_upper(Some(-1), || (false, None)), Err(world::SeatBoundMiss::ModelNotReady));
+        assert_eq!(world::seat_upper(Some(-1), || (true, None)), Err(world::SeatBoundMiss::ModelSeats));
+        assert_eq!(world::seat_upper(Some(-1), || (true, Some(17))), Err(world::SeatBoundMiss::ModelSeats));
+        assert_eq!(world::seat_upper(None, || unreachable!()), Err(world::SeatBoundMiss::Count));
+        assert_eq!(world::seat_upper(Some(-2), || unreachable!()), Err(world::SeatBoundMiss::Count));
+        // Through the fallback the driver is found and the car qualifies.
+        let (upper, _) = world::seat_upper(Some(-1), || (true, Some(0))).unwrap();
+        let mut asked = Vec::new();
+        let (seats, aboard) = read_seats(upper, true, |i| { asked.push(i); Some((i == -1).then(|| g(7))) }, |_| Some(Ok(())));
+        assert_eq!(aboard, Aboard::Free);
+        assert_eq!(asked, (-1..world::MAX_PASSENGERS).collect::<Vec<_>>());
+        assert_eq!(seats.len(), 16);
+        let r = CandidateReads { seats: Some(seats), layout_fallback: true, ..driven_candidate() };
+        assert_eq!(qualifies_driverless_moving(&r), Ok(()));
+    }
+
+    #[test]
+    fn the_seat_loop_names_what_stopped_it() {
+        let taken = |i: i32| Some((i <= 0).then(|| g((i + 11) as u64)));
+        // Two free NPCs aboard.
+        assert_eq!(read_seats(3, true, taken, |_| Some(Ok(()))).1, Aboard::Free);
+        // A rider of ours, a player, a mission or script ped: refused, never shared.
+        for why in [RiderRefusal::Ours, RiderRefusal::Player, RiderRefusal::Mission, RiderRefusal::Script] {
+            let (seats, aboard) = read_seats(3, true, taken, |p| Some(if p == g(11) { Err(why) } else { Ok(()) }));
+            assert_eq!(aboard, Aboard::Refused(why));
+            assert_eq!(seats, vec![Some(false), Some(false)]);
+        }
+        // An unreadable seat is not an empty one.
+        let (seats, aboard) = read_seats(3, true, |i| if i == 1 { None } else { Some(None) }, |_| unreachable!());
+        assert_eq!(aboard, Aboard::Unread(SeatsUnread::Seat));
+        assert_eq!(seats.last(), Some(&None));
+        let r = CandidateReads { seats: Some(seats), npc_aboard: None, ..driven_candidate() };
+        assert_eq!(qualifies_driverless_moving(&r), Err(RefusalReason::Unreadable(UnreadableKind::Seats)));
+        // A rider whose checks fail is not a free NPC.
+        assert_eq!(read_seats(3, true, taken, |_| None).1, Aboard::Unread(SeatsUnread::Rider));
+        // Outside seated mode the loop stops at the first seat not empty.
+        let (seats, aboard) = read_seats(3, false, taken, |_| unreachable!());
+        assert_eq!((seats, aboard), (vec![Some(false)], Aboard::Stopped));
+        let (seats, aboard) = read_seats(3, false, |_| Some(None), |_| unreachable!());
+        assert_eq!((seats.len(), aboard), (4, Aboard::Free));
+    }
+
+    #[test]
+    fn a_car_s_seat_refusal_counts_once_a_minute_not_every_scan() {
+        let t0 = Instant::now();
+        assert!(seat_note_due(None, t0));
+        assert!(!seat_note_due(Some(t0), t0 + Duration::from_secs(59)));
+        assert!(seat_note_due(Some(t0), t0 + SEAT_NOTE_EVERY));
+        let mut s = State::default();
+        let unread = CandidateReads { npc_aboard: None, seats_unread: Some(SeatsUnread::ModelNotReady), ..driven_candidate() };
+        let verdict = qualifies_driverless_moving(&unread);
+        for scan in 0..120 {
+            note_seats(&mut s, g(1), &unread, verdict, t0 + Duration::from_millis(500 * scan));
+        }
+        assert_eq!(s.counters.refusals.unread_seats, 1);
+        assert_eq!(s.counters.refusals.unreadable, 1);
+        assert_eq!(s.counters.seats.unread_model_wait, 1);
+        note_seats(&mut s, g(1), &unread, verdict, t0 + SEAT_NOTE_EVERY);
+        assert_eq!(s.counters.seats.unread_model_wait, 2);
+        // Each case has its own counter; a car that qualifies is not counted.
+        let rider = CandidateReads { npc_aboard: Some(false), rider_refused: Some(RiderRefusal::Mission), ..driven_candidate() };
+        note_seats(&mut s, g(2), &rider, qualifies_driverless_moving(&rider), t0);
+        assert_eq!(s.counters.seats.rider_mission, 1);
+        assert_eq!(s.counters.refusals.unread_seats, 2);
+        note_seats(&mut s, g(3), &driven_candidate(), Ok(()), t0);
+        let fallback = CandidateReads { layout_fallback: true, ..driven_candidate() };
+        note_seats(&mut s, g(4), &fallback, Ok(()), t0);
+        assert_eq!(s.counters.seats.layout_fallback, 1);
+        assert_eq!(s.seat_noted.len(), 3);
+        let line = format!("ev=traffic_seats {}", s.counters.seats.summary());
+        assert!(line.len() < STATS_LINE_MAX, "{line}");
+        assert!(line.contains("unread_model_wait=2") && line.contains("rider_mission=1") && line.contains("layout_fallback=1"));
     }
 
     /// A car an NPC drives, read with seat links on.
