@@ -935,6 +935,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsVehicleSeatFree` | `v, seat` | Boolean; invalid seats false. | `IsVehicleSeatFree(v,0)` |
 | `GetVehicleMaxNumberOfPassengers` | `v` | Passenger capacity clamped 0–15. | `GetVehicleMaxNumberOfPassengers(v)` |
 | `GetVehicleClass` | `v` | List estimate, unknown model 1, no model 0. | `GetVehicleClass(v)` |
+| `IsVehicleModel` | `veh, model` | Client. Boolean: existing vehicle whose `GetEntityModel` matches `model` (number or name via `GetHashKey`). | `IsVehicleModel(veh, 0x5678)` |
 | `GetVehicleNumberPlateText` | `v` | Fixed empty string. | `GetVehicleNumberPlateText(v)` |
 | `GetVehicleNumberPlateTextIndex` | `v` | Fixed 0. | `GetVehicleNumberPlateTextIndex(v)` |
 | `GetVehicleFuelLevel` | `v` | Local resource value for a known car, starts at 100; returns 0 for an invalid handle. Not engine fuel. | `GetVehicleFuelLevel(v)` |
