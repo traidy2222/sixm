@@ -51,6 +51,10 @@ still be hit. Offline and in Story Mode they pause as before.
 Free Roam hosts can limit new traffic and pedestrians. Cars already there
 leave naturally. Story Mode uses the game's normal amounts.
 
+In Free Roam a locked door one player breaks open, as to a shop's back room,
+is open for everyone near it. It is as before 10 seconds after everyone is
+60 m away. The host's server has to know this too.
+
 In Free Roam the game's police can come after you, unless the host turned
 wanted levels off (`wanted = false`); during a race they never do. Joining
 a shared vehicle can give you the highest wanted level among its

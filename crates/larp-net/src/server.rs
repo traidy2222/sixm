@@ -458,6 +458,7 @@ mod admin_moves;
 mod population;
 mod wanted;
 mod gestures;
+mod doors;
 pub use admin_moves::Moves;
 
 struct Peer {
@@ -966,6 +967,8 @@ struct Hub {
     /// The server is stopping: its own close of a connection is no kick.
     stopping: bool,
     grants: BTreeMap<u32, handoff::Grant>,
+    /// Doors players forced open.
+    forced_doors: Vec<doors::Open>,
     objects: BTreeMap<u32, NetObject>,
     /// Per NPC, the games that culled it lately, and until when they aren't
     /// handed it back ([`CULL_BLOCK`]).
@@ -2991,6 +2994,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         world_rest: 0,
         next_object: 1,
         grants: BTreeMap::new(),
+        forced_doors: Vec::new(),
         objects: BTreeMap::new(),
         cull_blocks: HashMap::new(),
         object_relays: BTreeMap::new(),
@@ -3119,6 +3123,7 @@ async fn keep(shared: Shared, log: Log) {
             h.sync_things();
             h.flush_pending_wanted();
             let now = Instant::now();
+            h.keep_doors(now);
             for p in h.peers.values_mut() { p.sync_radio(now); }
             h.tell_station();
             let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
@@ -5064,6 +5069,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut vehicle_looks = Allowance::new(Some(Limit { burst: 24.0, every: Duration::from_millis(150) }));
     let mut invites = Allowance::new(Some(Limit { burst: 1.0, every: Duration::from_secs(4) }));
     let mut actions = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(500) }));
+    let mut forced_doors = Allowance::new(Some(Limit { burst: 4.0, every: Duration::from_secs(1) }));
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
     let mut stars = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(250) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
@@ -5099,6 +5105,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     ClientMsg::Pong { to, nonce } => { send_to(&shared, to, ServerMsg::Pong { from: id, nonce }); }
                     ClientMsg::Event { name, args } if name == "sixm:voice:wideband" && args.is_empty() => {
                         if let Some(peer) = hub(&shared).peers.get_mut(&id) { peer.voice_wideband = true; }
+                    }
+                    ClientMsg::Event { name, args } if name == crate::doors::EVENT => {
+                        if forced_doors.take() { hub(&shared).report_door(id, &args); }
                     }
                     m @ (ClientMsg::Event { .. } | ClientMsg::Command { .. }) => {
                         let valid_name =

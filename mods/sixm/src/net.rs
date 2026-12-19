@@ -812,6 +812,7 @@ fn clear_replicas(m: &Mod) {
     crate::damage::clear();
     npcs::release_population(m);
     npcs::clear();
+    crate::forced_doors::clear(m);
     combat::reset();
     crate::things::stop();
     combat::disconnected(m);
@@ -1409,6 +1410,9 @@ pub fn tick(m: &Mod) {
                 crate::npcs::set_traffic(on);
                 m.log(&format!("npcs: traffic sharing {}", if on { "on" } else { "off" }));
             }
+            if let Event::Script { name, args } = &e {
+                crate::forced_doors::event(m, name, args);
+            }
             // The traffic-cleanup resource: drivers of ours stuck where no
             // player is. Only our own, a few at a time (npcs::clear_stuck).
             if let Event::Script { name, args } = &e
@@ -1764,6 +1768,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/sounds", || crate::stream_sounds::tick(m));
         n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
+        crate::timed(m, "net/doors", || crate::forced_doors::tick(m, client, &view));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
         // Bodies: each pose names its rig and goes only on a puppet of the
         // same one; the others keep the engine's own animation.

@@ -24,6 +24,8 @@ Players start in zone 0 after a full departure. Only a connection taking over a 
 
 An object's zone follows its owner. The server tracks ownership; a client simulates its assigned objects. When the owner leaves a zone, `give_up` can transfer an object to an eligible peer in the old zone or remove it. Check owner changes before interpreting gaps in an object's history. Relevance is not a zone boundary: the server uses a 400 m relevance radius and a one-second far update interval for state. Voice has separate range checks.
 
+A building door a player forces open is open for everyone near it. The games say so with the `sixm:forced_doors` event ([doors.rs](../../crates/larp-net/src/server/doors.rs)), which an older server passes to its scripts and an older game ignores, so there is no capability bit. The server takes a claim only from a player within 6 m of the door, at a limited rate, and tells the games near it every second until everyone has been 60 m away for 10 seconds. Not in an empty world, where the doors are the resources'.
+
 ## Limits worth testing
 
 | Scope | Bound at this revision |

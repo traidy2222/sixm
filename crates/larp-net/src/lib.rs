@@ -37,6 +37,7 @@ mod outbox;
 pub mod portmap;
 pub mod socket;
 pub mod proto;
+pub mod doors;
 pub mod same_build;
 pub mod world;
 pub mod server;
@@ -3787,6 +3788,42 @@ mod tests {
         let v = wait_for(&b, |v| v.objects.values().any(|o| o.model == 54) && v.objects.values().any(|o| o.model == 55));
         let models: std::collections::BTreeSet<_> = v.objects.values().map(|o| o.model).collect();
         assert_eq!(models, [52, 53, 54, 55].into_iter().collect());
+    }
+
+    #[test]
+    fn a_door_one_forces_is_open_for_those_near_and_who_comes_later() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let stand = |c: &Client, seq, x| c.send_state(PlayerState { seq, pos: [x, 0.0, 0.0], health: 200, ..Default::default() });
+        // What a player standing at `x` hears of; a game says where it is all the time.
+        let hears = |c: &Client, x| {
+            let (mut got, mut seq) = (None, 0);
+            until(|| {
+                seq += 1;
+                stand(c, seq, x);
+                got = c.events().into_iter().find_map(|e| match e {
+                    Event::Script { name, args } if name == doors::EVENT => doors::heard(&args),
+                    _ => None,
+                });
+                got.is_some()
+            });
+            got.unwrap()
+        };
+        let (a, b) = (join("forces"), join("near"));
+        let aid = id_of(&a);
+        id_of(&b);
+        let mut seq = 0;
+        until(|| {
+            seq += 1;
+            stand(&a, seq, 0.0);
+            b.view().states.contains_key(&aid)
+        });
+        let door = |id, x| doors::Door { id, at: [x, 0.0, 0.0] };
+        a.emit(doors::EVENT, doors::force(door(1, 30.0)));
+        a.emit(doors::EVENT, doors::force(door(2, 2.0)));
+        a.emit(doors::EVENT, doors::force(door(2, 2.0)));
+        assert_eq!(hears(&b, 8.0), [door(2, 2.0)], "the one out of reach isn't believed");
+        assert_eq!(hears(&join("later"), 10.0), [door(2, 2.0)]);
     }
 
     #[test]
