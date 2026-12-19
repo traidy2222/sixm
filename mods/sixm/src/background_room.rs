@@ -40,6 +40,27 @@ pub(crate) const CORE: f32 = 100.0;
 pub(crate) const MARGIN: f32 = 40.0;
 /// A copy within this (m) of the local player is never taken away.
 pub(crate) const PROTECT_NEAR: f32 = 20.0;
+/// A copy is taken away only for a car at least this many times nearer as
+/// well as [`MARGIN`] nearer: moving cars change order all the time, and a
+/// bare 40 m margin had copies taken and made again about 33 times a minute
+/// with both players standing still (live, 2026-12-19).
+pub(crate) const RATIO: f32 = 1.5;
+/// Only a waiting car this near (m) is worth taking a copy away for. Farther
+/// ones wait: a car taken away and made again is the pop-in this is meant to
+/// stop, and one beyond this is no nearer to anything the player looks at.
+pub(crate) const NEED_NEAR: f32 = 120.0;
+/// A copy made less than this long ago is never taken away: it was just made
+/// for a reason, and taking it at once is the churn seen live.
+pub(crate) const MIN_AGE: Duration = Duration::from_secs(30);
+/// How long a copy taken away is not made again: 30 s the first time, twice
+/// as long each time the same one is taken again, at most 120 s.
+pub(crate) fn hold_for(times_taken: u32) -> Duration {
+    let base = Duration::from_secs(30);
+    base.saturating_mul(1 << times_taken.saturating_sub(1).min(2))
+}
+/// A copy taken away again within this of coming back counts as churn
+/// (`again_30s` in the log): with [`MIN_AGE`] it should stay 0.
+pub(crate) const AGAIN_WITHIN: Duration = Duration::from_secs(30);
 /// A moving copy counts as waiting for room this long after it last asked.
 const WAIT_FRESH: Duration = Duration::from_millis(1500);
 /// Grace after a retired copy leaves `puppets::RETIRED` so the 100 ms
@@ -76,6 +97,13 @@ pub(crate) struct Counters {
     pub script_cars: Option<u32>,
     /// Last pass: retired copies still waiting for deletion / settle.
     pub in_flight: u64,
+    /// Copies taken away that had been taken away before.
+    pub again: u64,
+    /// Of those, taken again within [`AGAIN_WITHIN`] of being made again.
+    pub again_30s: u64,
+    /// NPC copies that went with their car copy and were seated in it again
+    /// when it came back (`puppets::tick_npcs`).
+    pub riders_back: u64,
 }
 
 /// Which eviction caller is asking for scan/budget allowance.
@@ -459,6 +487,20 @@ pub(crate) fn room_made(parked: u64, traffic: u64) {
     });
 }
 
+/// An NPC copy that went with its car copy is seated in it again.
+pub(crate) fn note_rider_back() {
+    with(|s| s.counters.riders_back += 1);
+}
+
+/// A copy taken away had been taken before; `soon` when it came back less
+/// than [`AGAIN_WITHIN`] before.
+pub(crate) fn note_taken_again(soon: bool) {
+    with(|s| {
+        s.counters.again += 1;
+        s.counters.again_30s += u64::from(soon);
+    });
+}
+
 /// A copy that might be taken away to make room.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Candidate {
@@ -466,20 +508,24 @@ pub(crate) struct Candidate {
     /// From the local player, already checked readable and protected.
     pub distance: f32,
     pub parked: bool,
+    /// Since the copy got its car; `None` (not known yet) counts as new.
+    pub age: Option<Duration>,
 }
 
 /// Which copies give way to the moving copies waiting at `waiting`
 /// (distances, any order): for each, nearest first, the first copy in
 /// order (parked beyond [`CORE`] farthest first, then any other farthest
-/// first) at least `margin` farther away, at most `max` in all. Copies with
-/// an unread distance or within [`PROTECT_NEAR`] are never chosen.
+/// first) at least `margin` and [`RATIO`] times farther away, at most `max`
+/// in all. Only waiting cars within [`NEED_NEAR`] count. Copies with an
+/// unread distance, within [`PROTECT_NEAR`], or younger than [`MIN_AGE`] are
+/// never chosen.
 pub(crate) fn evictions(waiting: &[f32], candidates: &[Candidate], margin: f32, max: usize) -> Vec<u32> {
-    let mut need: Vec<f32> = waiting.iter().copied().filter(|d| d.is_finite()).collect();
+    let mut need: Vec<f32> = waiting.iter().copied().filter(|d| d.is_finite() && *d <= NEED_NEAR).collect();
     need.sort_by(f32::total_cmp);
     let mut order: Vec<Candidate> = candidates
         .iter()
         .copied()
-        .filter(|c| c.distance.is_finite() && c.distance >= PROTECT_NEAR)
+        .filter(|c| c.distance.is_finite() && c.distance >= PROTECT_NEAR && c.age.is_some_and(|a| a >= MIN_AGE))
         .collect();
     let first = |c: &Candidate| !(c.parked && c.distance > CORE);
     order.sort_by(|a, b| first(a).cmp(&first(b)).then(b.distance.total_cmp(&a.distance)).then(a.id.cmp(&b.id)));
@@ -488,7 +534,7 @@ pub(crate) fn evictions(waiting: &[f32], candidates: &[Candidate], margin: f32, 
         if out.len() >= max {
             break;
         }
-        let Some(c) = order.iter().find(|c| !out.contains(&c.id) && c.distance > n + margin) else {
+        let Some(c) = order.iter().find(|c| !out.contains(&c.id) && c.distance > n + margin && c.distance >= n * RATIO) else {
             // Farther waiting cars need farther copies still.
             break;
         };
@@ -509,7 +555,7 @@ pub(crate) fn note_pass(waiting_now: usize, script_cars: Option<u32>, in_flight:
 
 pub(crate) fn summary(c: &Counters) -> String {
     format!(
-        "ev=background_room script_cars={} reserve_used={} moving_waiting={} moving_waited={} parked_held={} evicted_parked={} evicted_traffic={} in_flight={}",
+        "ev=background_room script_cars={} reserve_used={} moving_waiting={} moving_waited={} parked_held={} evicted_parked={} evicted_traffic={} in_flight={} again={} again_30s={} riders_back={}",
         c.script_cars.map_or_else(|| "unread".to_owned(), |n| n.to_string()),
         c.reserve_used,
         c.waiting_now,
@@ -518,6 +564,9 @@ pub(crate) fn summary(c: &Counters) -> String {
         c.evicted_parked,
         c.evicted_traffic,
         c.in_flight,
+        c.again,
+        c.again_30s,
+        c.riders_back,
     )
 }
 
@@ -578,11 +627,37 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    const OLD: Option<Duration> = Some(MIN_AGE);
     fn parked(id: u32, distance: f32) -> Candidate {
-        Candidate { id, distance, parked: true }
+        Candidate { id, distance, parked: true, age: OLD }
     }
     fn traffic(id: u32, distance: f32) -> Candidate {
-        Candidate { id, distance, parked: false }
+        Candidate { id, distance, parked: false, age: OLD }
+    }
+
+    #[test]
+    fn a_copy_gives_way_only_to_a_clearly_nearer_near_car_and_only_once_settled() {
+        // The live churn: a moving car at 90 m took a copy at 135 m (40 m
+        // margin met), and the next second the order changed again.
+        assert!(evictions(&[90.0], &[traffic(1, 134.0)], MARGIN, 4).is_empty());
+        assert_eq!(evictions(&[90.0], &[traffic(1, 136.0)], MARGIN, 4), vec![1]);
+        // A far waiting car is worth no copy, however far the copy.
+        assert!(evictions(&[NEED_NEAR + 1.0], &[traffic(1, 900.0)], MARGIN, 4).is_empty());
+        // A young copy, or one whose age is unknown, stays.
+        let young = Candidate { age: Some(MIN_AGE - Duration::from_millis(1)), ..traffic(1, 300.0) };
+        assert!(evictions(&[30.0], &[young], MARGIN, 4).is_empty());
+        assert!(evictions(&[30.0], &[Candidate { age: None, ..traffic(1, 300.0) }], MARGIN, 4).is_empty());
+        assert_eq!(evictions(&[30.0], &[young, traffic(2, 200.0)], MARGIN, 4), vec![2]);
+    }
+
+    #[test]
+    fn the_same_copy_is_held_off_longer_each_time_it_is_taken() {
+        assert_eq!(hold_for(0), Duration::from_secs(30));
+        assert_eq!(hold_for(1), Duration::from_secs(30));
+        assert_eq!(hold_for(2), Duration::from_secs(60));
+        assert_eq!(hold_for(3), Duration::from_secs(120));
+        assert_eq!(hold_for(u32::MAX), Duration::from_secs(120));
+        assert!(AGAIN_WITHIN <= MIN_AGE, "with MIN_AGE, again_30s stays 0");
     }
 
     #[test]
@@ -664,6 +739,9 @@ mod tests {
             reserve_used: u64::MAX,
             script_cars: Some(u32::MAX),
             in_flight: u64::MAX,
+            again: u64::MAX,
+            again_30s: u64::MAX,
+            riders_back: u64::MAX,
         };
         let line = summary(&c);
         assert!(line.len() < 400, "{line}");

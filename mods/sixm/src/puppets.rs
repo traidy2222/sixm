@@ -3783,6 +3783,34 @@ fn preloads_models_only_for_nearby_fresh_living_drivers() {
 /// it goes too (the car comes back, made anew, and it is seated again).
 const SEATED_HOST_LOST: Duration = Duration::from_secs(1);
 
+/// NPC copies that went with their car copy, by object id, until seated in
+/// it again (counted as `riders_back` in `ev=background_room`).
+static RIDERS_LOST: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
+
+fn note_rider_lost(id: u32) {
+    let mut g = RIDERS_LOST.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(Default::default);
+    // Objects that never come back are not kept for ever.
+    if set.len() >= 512 {
+        set.clear();
+    }
+    set.insert(id);
+}
+
+/// Whether NPC copy `id` had gone with its car and is now seated again.
+fn rider_back(id: u32) -> bool {
+    RIDERS_LOST.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|set| set.remove(&id))
+}
+
+#[test]
+fn a_rider_that_went_with_its_car_counts_once_when_seated_again() {
+    let id = u32::MAX - 17;
+    assert!(!rider_back(id));
+    note_rider_lost(id);
+    assert!(rider_back(id));
+    assert!(!rider_back(id));
+}
+
 /// What an NPC copy does about the car its owner says it sits in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NpcSeat {
@@ -3958,15 +3986,22 @@ pub fn tick_npcs(m: &Mod, view: &View, shared: &[(u32, Guid, u64)]) -> Vec<Impac
         let hosts: Vec<Host> = host.into_iter().filter_map(|car| shared.iter().find(|h| h.1 == car))
             .map(|&(player, vehicle, model)| Host { player, vehicle, model, shared: true }).collect();
         step(m, &mut p, &s, model, &hosts, o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
-        if npc_seat(s.seat_parent, in_vehicle, host.is_some(), p.ped.guid().is_some()) == NpcSeat::Lost {
+        let seat_now = npc_seat(s.seat_parent, in_vehicle, host.is_some(), p.ped.guid().is_some());
+        if seat_now == NpcSeat::Lost {
             if p.host_lost.get_or_insert(now).elapsed() >= SEATED_HOST_LOST {
                 // Its car copy went (taken for room, or gone from the server
-                // first): the person goes with it rather than stay in the road.
+                // first): the person goes with it rather than stay in the
+                // road. Its object stays, so it waits (no body) and is seated
+                // again when the car copy is made again.
                 remove_object(m, &mut p);
+                note_rider_lost(*id);
                 continue;
             }
         } else {
             p.host_lost = None;
+        }
+        if seat_now == NpcSeat::Bind && p.ped.guid().is_some() && rider_back(*id) {
+            crate::background_room::note_rider_back();
         }
         if let Some(i) = p.impact.take() {
             hits.push(i);

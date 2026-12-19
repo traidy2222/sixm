@@ -80,6 +80,25 @@ const SEND_UNWATCHED_EVERY: Duration = Duration::from_millis(200);
 /// motion, so their own state is only a heartbeat (and is sent at once when
 /// their seat or life changes).
 const SEND_SEATED_EVERY: Duration = Duration::from_millis(500);
+/// With seat links on, how long a driven car may go without being shared as
+/// its own object (`traffic_vehicles`, which scans every 500 ms) before its
+/// driver is shared the old way, carrying the car. Without this a car the
+/// object path refused (1,277 unreadable-seat refusals in 8.5 min live,
+/// 2026-12-19) was shared by neither path, and other games showed its car
+/// with nobody in it or not at all.
+const LEGACY_DRIVER_AFTER: Duration = Duration::from_secs(2);
+
+/// With seat links on, whether a driven car's driver is now shared the old
+/// way: only once the car has gone [`LEGACY_DRIVER_AFTER`] unshared as an
+/// object (`as_object`: shared, or asked to be). Records when it was first
+/// seen; a car shared as an object starts over.
+fn legacy_driver_due(first: &mut HashMap<Guid, Instant>, car: Guid, as_object: bool, now: Instant) -> bool {
+    if as_object {
+        first.remove(&car);
+        return false;
+    }
+    now.saturating_duration_since(*first.entry(car).or_insert(now)) >= LEGACY_DRIVER_AFTER
+}
 const SEND_SEATED_UNWATCHED_EVERY: Duration = Duration::from_secs(1);
 /// Most people shared seated in our cars per scan (500 ms): 16 a second, under
 /// the server's 20 seat changes a second per player.
@@ -217,6 +236,10 @@ struct Npcs {
     pending: HashMap<u32, (Guid, Instant, u64, [f32;3])>,
     /// The seat link asked for with a pending share, by tag.
     seated_pending: HashMap<u32, SeatLink>,
+    /// Driven cars seen while seat links are on, and since when: the car's
+    /// own object gets [`LEGACY_DRIVER_AFTER`] to take one before its driver
+    /// is shared the old way.
+    driven_since: HashMap<Guid, Instant>,
     /// Our shared NPCs, by object id.
     mine: BTreeMap<u32, Mine>,
     scanned: Option<Instant>,
@@ -2038,9 +2061,14 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             continue;
         }
         // With seat links the car itself is shared (traffic_vehicles) and
-        // its driver is seated in it: never the driver carrying the car.
+        // its driver is seated in it, never the driver carrying the car. A
+        // car that path does not take in time is shared the old way rather
+        // than not at all.
         if links {
-            continue;
+            let as_object = crate::traffic_vehicles::pending_car(car) || crate::objects::object_id_for_vehicle(car).is_some();
+            if !with(|s| legacy_driver_due(&mut s.driven_since, car, as_object, now)) {
+                continue;
+            }
         }
         let (driving, all) = with(|s| (s.mine.values().filter(|x| x.driving).count(), s.mine.len() + s.pending.len()));
         if !seen_by_others(c) || world::is_dead(m, driver) {
@@ -2052,6 +2080,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
         new_moving += 1;
     }
+    with(|s| s.driven_since.retain(|car, _| cars.iter().any(|(_, g, _)| g == car)));
     crate::traffic_vehicles::scan_candidates(
         m, client, view, player, &cars, MAX_NEW_MOVING_PER_SCAN.saturating_sub(new_moving),
         &ours_at, &seen_by_others,
@@ -2594,4 +2623,18 @@ mod tests {
         assert_eq!(authority(&two, [900.0, 0.0, 0.0]), Some(2));
         assert_eq!(authority(&two, [-900.0, 0.0, 0.0]), Some(1));
     }
+}
+
+#[test]
+fn a_driven_car_the_object_path_does_not_take_is_shared_the_old_way_after_a_while() {
+    let mut first = HashMap::new();
+    let car = Guid { low: 7, high: 0 };
+    let t0 = Instant::now();
+    // The object path gets four scans first.
+    assert!(!legacy_driver_due(&mut first, car, false, t0));
+    assert!(!legacy_driver_due(&mut first, car, false, t0 + LEGACY_DRIVER_AFTER - Duration::from_millis(1)));
+    assert!(legacy_driver_due(&mut first, car, false, t0 + LEGACY_DRIVER_AFTER));
+    // Taken as an object: never the old way, and the clock starts over.
+    assert!(!legacy_driver_due(&mut first, car, true, t0 + LEGACY_DRIVER_AFTER));
+    assert!(!legacy_driver_due(&mut first, car, false, t0 + LEGACY_DRIVER_AFTER * 2));
 }
