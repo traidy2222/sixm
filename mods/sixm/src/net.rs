@@ -800,6 +800,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    crate::world_systems::clear(m);
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
     crate::gestures::clear(m);
@@ -1308,6 +1309,11 @@ pub fn tick(m: &Mod) {
             console::line_from(m, "net", hint, larp_mod_api::Tone::Warn);
             return;
         }
+        {
+            use larp_net::proto::EmptyParts as P;
+            let part = |bit| crate::story::free(m) && empty_part(&view_now, bit);
+            crate::world_systems::tick(m, part(P::BLOCK_ATMS), part(P::BLOCK_RENTALS), part(P::BLOCK_CAR_STORAGE));
+        }
         crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
         crate::gestures::tick(m, client, &view_now, &events);
         // Even a teleport or a missing body can skip the later NPC tick.
@@ -1717,6 +1723,9 @@ pub fn tick(m: &Mod) {
     if crate::tp::busy() {
         puppets::unseen::suspend(client);
         crate::timed(m, "net/tp", || crate::tp::underway(m, client));
+        // Nothing below runs on a move, our pose included: without this, others
+        // see us stand where we were until it ends (a respawn's body on the ground).
+        crate::pose::while_held(client);
         return;
     }
     let view = loopback(m, frame_view(client));
@@ -1853,6 +1862,11 @@ pub(crate) fn empty_part(view: &larp_net::View, part: u32) -> bool {
     empty_world(view) && view.world_now().is_some_and(|world| world.empty_part(part))
 }
 
+/// Whether the server hides the game's cash and bank, empty world or not.
+pub(crate) fn hides_cash(view: &larp_net::View) -> bool {
+    view.id.is_some() && view.world_now().is_some_and(|world| world.hide_cash == Some(true))
+}
+
 pub(crate) fn tick_resources(m: &Mod) {
     let network = net();
     let loopback = network.server.as_deref()
@@ -1969,6 +1983,11 @@ const FLIGHT_LINE_EVERY: Duration = Duration::from_millis(100);
 /// Which connection to a server this is: one more each time one is made.
 /// A report's lines are for the connection they were asked on.
 static CONNECTION: AtomicU32 = AtomicU32::new(0);
+
+/// Which connection to a server this is ([`CONNECTION`]).
+pub(crate) fn connection() -> u32 {
+    CONNECTION.load(Ordering::Relaxed)
+}
 
 /// Why a report was not taken.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]

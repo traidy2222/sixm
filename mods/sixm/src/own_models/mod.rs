@@ -152,9 +152,21 @@ fn load(dir: &Path, mut add: impl FnMut(&format::Part, Stock) -> Result<(), Stri
 trait Live: hook::Find {
     fn disable(&self);
     fn status(&self) -> String;
-    /// Grown shapes for this key (or unkeyed stock replacements), and its parts still to come.
-    fn shapes(&self, _key: Option<u64>) -> bounds::Wanted<'_> {
-        bounds::Wanted::default()
+    /// Stock replacements' grown shapes, whose boxes the game must hold ([`bounds`]).
+    fn shapes(&self) -> Vec<bounds::Shape> {
+        Vec::new()
+    }
+    /// The digests of keyed model `key`'s parts ([`grow::digest`]).
+    fn keyed_digests(&self, _key: u64) -> Vec<u64> {
+        Vec::new()
+    }
+    /// Keyed parts' grown shapes seen loading (`key`, or every key): (key, digest, shape).
+    fn keyed_grown(&self, _key: Option<u64>) -> Vec<(u64, u64, bounds::Shape)> {
+        Vec::new()
+    }
+    /// Keyed model `key`'s parts still to come: unrouted, and the digests not seen yet.
+    fn keyed_waiting(&self, _key: u64) -> (usize, Vec<u64>) {
+        (0, Vec::new())
     }
 }
 impl Live for Swaps {
@@ -172,9 +184,68 @@ impl Live for swaps::Lazy {
     fn status(&self) -> String {
         swaps::Lazy::status(self)
     }
-    fn shapes(&self, key: Option<u64>) -> bounds::Wanted<'_> {
-        self.shapes_for(key)
+    fn shapes(&self) -> Vec<bounds::Shape> {
+        swaps::Lazy::shapes(self)
     }
+    fn keyed_digests(&self, key: u64) -> Vec<u64> {
+        swaps::Lazy::keyed_digests(self, key)
+    }
+    fn keyed_waiting(&self, key: u64) -> (usize, Vec<u64>) {
+        swaps::Lazy::keyed_waiting(self, key)
+    }
+    fn keyed_grown(&self, key: Option<u64>) -> Vec<(u64, u64, bounds::Shape)> {
+        swaps::Lazy::keyed_grown(self, key)
+    }
+}
+
+/// Keyed parts' grown shapes, by key: (the part's digest, its shape). A finder sees a model's
+/// blocks only when the game loads them, and a keyed model's slot stays loaded past a stop of its
+/// resource: a restart's new finder never sees it load, so without these its map objects would
+/// wait for a shape forever. Kept past every finder (a stop, a mode switch); a part is known
+/// again by its digest only, so a changed file never takes an old shape, and [`bounds::fit`]
+/// still finds each one in the loaded model before it counts.
+type Kept = std::collections::BTreeMap<u64, Vec<(u64, bounds::Shape)>>;
+static KEPT: Mutex<Kept> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Keeps `grown` (key, digest, shape): a newer shape of a part replaces its older one.
+fn keep(kept: &mut Kept, grown: Vec<(u64, u64, bounds::Shape)>) {
+    for (key, digest, shape) in grown {
+        let row = kept.entry(key).or_default();
+        match row.iter_mut().find(|(d, _)| *d == digest) {
+            Some(at) => at.1 = shape,
+            None => row.push((digest, shape)),
+        }
+    }
+}
+
+/// `key`'s shapes for its parts now (`digests`): those just seen (`fresh`, kept from now on),
+/// else those kept for the same part. Shapes of parts it no longer has go.
+fn kept_shapes(kept: &mut Kept, key: u64, digests: &[u64], fresh: Vec<(u64, bounds::Shape)>) -> Vec<bounds::Shape> {
+    keep(kept, fresh.into_iter().map(|(d, s)| (key, d, s)).collect());
+    let Some(row) = kept.get_mut(&key) else { return Vec::new() };
+    row.retain(|(d, _)| digests.contains(d));
+    let shapes = row.iter().map(|(_, s)| s.clone()).collect();
+    if row.is_empty() {
+        kept.remove(&key);
+    }
+    shapes
+}
+
+/// What model `key`'s boxes must hold ([`bounds::Wanted`]): a stock model, the stock swaps'
+/// shapes; a keyed one, its parts' shapes seen loading or kept from an earlier finder
+/// ([`kept_shapes`]), and how many of its parts are still to come (not routed yet, or not seen
+/// loading with no shape kept for them).
+fn wanted(a: &dyn Live, key: u64) -> bounds::Wanted {
+    if !is_keyed(key) {
+        return bounds::Wanted { shapes: a.shapes(), pending: 0 };
+    }
+    let fresh = a.keyed_grown(Some(key)).into_iter().map(|(_, d, s)| (d, s)).collect();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let shapes = kept_shapes(&mut kept, key, &a.keyed_digests(key), fresh);
+    let (unrouted, waiting) = a.keyed_waiting(key);
+    let known = |d: &u64| kept.get(&key).is_some_and(|row| row.iter().any(|(k, _)| k == d));
+    let pending = unrouted + waiting.iter().filter(|d| !known(d)).count();
+    bounds::Wanted { shapes, pending }
 }
 
 struct State {
@@ -570,6 +641,8 @@ fn off(s: &mut State) -> Result<(), String> {
     if let Some(a) = &s.active {
         a.disable();
         hook::set(None)?;
+        // What it grew stays known: its models stay loaded past it.
+        keep(&mut KEPT.lock().unwrap_or_else(|e| e.into_inner()), a.keyed_grown(None));
         s.active = None
     }
     if s.observing {
@@ -964,11 +1037,12 @@ fn fit_cached(
     cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant, use_: FitUse, spent: &dyn Fn() -> bool,
     in_world: &mut dyn FnMut() -> bool,
 ) -> Option<(Arc<bounds::Fitted>, Got)> {
-    let wanted = a.shapes(is_keyed(key).then_some(key));
+    let wanted = wanted(a, key);
     // No shapes: no model reads either.
     let binding = if wanted.shapes.is_empty() { None } else { bounds::binding(base, key) };
-    // Its parts still to come are part of what it was fitted for: one coming in is a new set.
-    let ids = wanted.shapes.iter().map(|&s| std::ptr::from_ref(s) as usize).chain([wanted.pending]).collect();
+    // What it was fitted for, by the shapes' contents (a kept copy is the same shape) and its
+    // parts still to come: one coming in is a new set.
+    let ids = wanted.shapes.iter().map(bounds::Shape::id).chain([wanted.pending]).collect();
     let FitCache { entries, regions, regions_since, .. } = cache;
     memo_fit(entries, key, binding, ids, now, use_, bounds::still_holds, |binding, from| {
         let mut writable = |at: usize, len: usize| region_writable(regions, regions_since, at, len, Instant::now(), hook::query_region);

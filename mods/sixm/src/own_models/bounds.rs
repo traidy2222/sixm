@@ -37,6 +37,14 @@ pub(super) struct Shape {
 }
 
 impl Shape {
+    /// What tells the shape from others, by content (its length, first bytes and box): the same
+    /// for a copy of it, whoever holds it.
+    pub(super) fn id(&self) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.len, &self.head, self.low.map(f32::to_bits), self.high.map(f32::to_bits)).hash(&mut h);
+        h.finish() as usize
+    }
     /// The shape of a grown corner block, if it reads as one.
     pub(super) fn of(block: &[u8]) -> Option<Shape> {
         let (n, _) = layout(block).ok()?;
@@ -431,8 +439,8 @@ pub(super) fn still_holds(f: &Fitted) -> bool {
 /// parts are still to come (their grown corners not built yet, or their key not bound yet). A
 /// fit is complete only once none is.
 #[derive(Default)]
-pub(super) struct Wanted<'a> {
-    pub shapes: Vec<&'a Shape>,
+pub(super) struct Wanted {
+    pub shapes: Vec<Shape>,
     pub pending: usize,
 }
 
@@ -476,7 +484,7 @@ pub(super) struct Ctx<'a, 't> {
 
 /// Grows the boxes of model `key` around the grown parts in its drawable, from `from` (a walk
 /// paused before) or from the start.
-pub(super) fn fit(base: usize, key: u64, expected: Binding, wanted: &Wanted<'_>, from: Option<Box<Progress>>,
+pub(super) fn fit(base: usize, key: u64, expected: Binding, wanted: &Wanted, from: Option<Box<Progress>>,
     touch: Touch<'_>, spent: &dyn Fn() -> bool) -> Fit {
     let current = || binding(base, key) == Some(expected);
     fit_walk(expected, super::is_keyed(key), wanted, from, Ctx { current: &current, touch, spent })
@@ -485,12 +493,13 @@ pub(super) fn fit(base: usize, key: u64, expected: Binding, wanted: &Wanted<'_>,
 /// [`fit`] on the drawable and model info of `expected`, as long as `current` says it is still
 /// the model's. Bounded: at most 64 models and [`MOST_PROBES`] part slots are looked at, and once
 /// `spent` says so it pauses before the next part (at least one part a call, so it always moves).
-fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted<'_>, from: Option<Box<Progress>>, cx: Ctx<'_, '_>) -> Fit {
+fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted, from: Option<Box<Progress>>, cx: Ctx<'_, '_>) -> Fit {
     let Ctx { current, mut touch, spent } = cx;
     let writing = matches!(touch, Touch::Write(_));
     if wanted.shapes.is_empty() || !current() { return Fit::Done(Fitted::default()); }
     let (info, d) = (expected.info, expected.drawable);
-    let shapes = ShapeIndex::new(&wanted.shapes);
+    let refs: Vec<&Shape> = wanted.shapes.iter().collect();
+    let shapes = ShapeIndex::new(&refs);
     let mut p = from.unwrap_or_else(|| Box::new(Progress {
         whole: true, low: [f32::MAX; 3], high: [f32::MIN; 3],
         out: Fitted { info, drawable: d, ..Fitted::default() }, ..Progress::default()
@@ -863,7 +872,7 @@ mod tests {
         match f { Fit::Done(f) => f, Fit::Paused(p) => panic!("paused at {:?}", p.at) }
     }
     /// A whole walk with no clock, checking regions as the game's hook does.
-    fn walk(m: &Model, keyed: bool, current: bool, wanted: &Wanted<'_>) -> Fitted {
+    fn walk(m: &Model, keyed: bool, current: bool, wanted: &Wanted) -> Fitted {
         let current = move || current;
         done(fit_walk(bound(m), keyed, wanted, None,
             Ctx { current: &current, touch: Touch::Write(&mut super::super::hook::writable), spent: &|| false }))
@@ -873,7 +882,7 @@ mod tests {
     fn a_part_still_streaming_in_leaves_the_fit_partial_until_it_is_in() {
         let (a, b): (Vec<u8>, Vec<u8>) = ((0..200u8).collect(), (1..201u8).collect());
         let shapes = [grown(&a, -2., 2.), grown(&b, -3., 5.)];
-        let wanted = Wanted { shapes: shapes.iter().collect(), pending: 0 };
+        let wanted = Wanted { shapes: shapes.to_vec(), pending: 0 };
         let mut f = Fake(Vec::new());
         // The second grown part's bytes are not there yet.
         let m = model(&mut f, &[a.as_ptr() as usize, 0]);
@@ -914,11 +923,11 @@ mod tests {
     fn a_model_in_the_world_is_never_written() {
         let (a, b): (Vec<u8>, Vec<u8>) = ((0..200u8).collect(), (1..201u8).collect());
         let shapes = [grown(&a, -2., 2.), grown(&b, -3., 5.)];
-        let wanted = Wanted { shapes: shapes.iter().collect(), pending: 0 };
+        let wanted = Wanted { shapes: shapes.to_vec(), pending: 0 };
         let mut f = Fake(Vec::new());
         // Its first part in, before any object: written.
         let m = model(&mut f, &[a.as_ptr() as usize, 0]);
-        let first = walk(&m, true, true, &Wanted { shapes: vec![&shapes[0]], pending: 0 });
+        let first = walk(&m, true, true, &Wanted { shapes: vec![shapes[0].clone()], pending: 0 });
         assert!(!first.complete && first.unwritten == 0 && first.drawable_grew && first.info_grew);
         assert!(still_holds(&first));
         // The second part comes in once the model has objects: every byte stays as it is.
@@ -945,14 +954,14 @@ mod tests {
         let mut f = Fake(Vec::new());
         let m = model(&mut f, &[a.as_ptr() as usize, b.as_ptr() as usize]);
         // Every published shape found, but a third declared part's corners aren't built yet.
-        let waiting = Wanted { shapes: shapes.iter().collect(), pending: 1 };
+        let waiting = Wanted { shapes: shapes.to_vec(), pending: 1 };
         let partial = walk(&m, true, true, &waiting);
         assert_eq!((partial.parts, partial.complete), (2, false));
         // It came in (here: settled without a shape of its own): complete.
-        let all = Wanted { shapes: shapes.iter().collect(), pending: 0 };
+        let all = Wanted { shapes: shapes.to_vec(), pending: 0 };
         assert!(walk(&m, true, true, &all).complete);
         // Only one of the two published: partial, whatever else is settled.
-        let one = Wanted { shapes: vec![&shapes[0]], pending: 0 };
+        let one = Wanted { shapes: vec![shapes[0].clone()], pending: 0 };
         let m = model(&mut f, &[a.as_ptr() as usize]);
         assert!(walk(&m, true, true, &one).complete);
         assert!(!walk(&m, true, true, &all).complete);
@@ -970,7 +979,7 @@ mod tests {
         const DEADLINE: Duration = Duration::from_millis(5);
         let a: Vec<u8> = (0..200u8).collect();
         let shapes = [grown(&a, -2., 2.)];
-        let wanted = Wanted { shapes: shapes.iter().collect(), pending: 0 };
+        let wanted = Wanted { shapes: shapes.to_vec(), pending: 0 };
         let mut f = Fake(Vec::new());
         let m = model(&mut f, &vec![a.as_ptr() as usize; PARTS]);
         let (clock, checks) = (std::cell::Cell::new(Duration::ZERO), std::cell::Cell::new(0));
