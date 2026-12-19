@@ -2662,6 +2662,9 @@ fn set_interval_repeats_and_clears_cleanly() {
     }
     assert_eq!(vm.eval("return { COUNT_A, COUNT_B }").unwrap(), json!([6, 0]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
