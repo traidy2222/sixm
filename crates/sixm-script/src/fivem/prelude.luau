@@ -2615,6 +2615,18 @@ do
             function GetVehicleExtraColours(veh)
                 local c = extra_colours[veh]
                 return if c then c[1] else 0, if c then c[2] else 0
+    do
+        local tints = {}
+        if not game.SetVehicleWindowTint then
+            function SetVehicleWindowTint(veh, tint)
+                if veh ~= nil and veh ~= 0 then
+                    tints[veh] = math.clamp(math.floor(tonumber(tint) or 0), 0, 6)
+                end
+            end
+        end
+        if not game.GetVehicleWindowTint then
+            function GetVehicleWindowTint(veh)
+                return tints[veh] or 0
             end
         end
     end
