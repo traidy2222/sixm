@@ -6531,6 +6531,33 @@ mod input_tests {
         )
     }
 
+    /// A placed person may play one of the game's scenarios: its hash, 1 to 8
+    /// hex digits or a whole number. Another scenario for the same people is not
+    /// a change of people: nobody is made again, and no second is waited for.
+    #[test]
+    fn peds_place_takes_a_scenario_without_making_again() {
+        use crate::server_npcs::Extras;
+        let (vm, shared) = people_vm("shop", true);
+        vm.load(
+            "scenario",
+            r#"
+            assert(peds.place({{x=1, y=2, z=3, model='0c5b4035', scenario='03f4c5c7'}, {x=4, y=5, z=6, model='0c5b4035'}}))
+            for _, bad in {'', '0', 'xyz', '123456789', 0, -1, 1.5, true} do
+                assert(not pcall(peds.place, {{x=1, y=2, z=3, model='0c5b4035', scenario=bad}}), tostring(bad))
+            end
+            "#,
+        )
+        .unwrap();
+        let smoking = Extras { scenario: Some(0x03f4_c5c7), ..Extras::PLACED };
+        assert_eq!(shared.borrow().placed_extras["shop"], vec![smoking, Extras::PLACED]);
+        let stamp = shared.borrow().placed_changed["shop"];
+        vm.load("again", "assert(peds.place({{x=1, y=2, z=3, model='0c5b4035'}, {x=4, y=5, z=6, model='0c5b4035', scenario=7}}))").unwrap();
+        assert_eq!(shared.borrow().placed_extras["shop"], vec![Extras::PLACED, Extras { scenario: Some(7), ..Extras::PLACED }]);
+        assert_eq!(shared.borrow().placed_changed["shop"], stamp, "not made again");
+        vm.load("clear", "assert(peds.clear())").unwrap();
+        assert!(!shared.borrow().placed_extras.contains_key("shop"));
+    }
+
     #[test]
     fn peds_place_takes_a_look_made_to_measure_and_turns_without_making_again() {
         let (vm, shared) = people_vm("shop", true);
@@ -6791,7 +6818,7 @@ mod input_tests {
         let race = Organizers::default();
         let mut placed = Placed::default();
         let mut turn = |placed: &mut Placed, w| {
-            placed.tick(&m, &race, &BTreeMap::from([("shop".to_owned(), vec![w])]), &BTreeMap::new(), |_| true);
+            placed.tick(&m, &race, &BTreeMap::from([("shop".to_owned(), vec![w])]), &BTreeMap::new(), &BTreeMap::new(), |_| true);
             placed.waiting_until("shop")
         };
         placed.stand("shop", want(0.0, 0.0), larp_mod_api::Guid { low: 41, high: 1 });
@@ -6814,13 +6841,13 @@ mod input_tests {
         let wants = BTreeMap::from([("shop".to_owned(), vec![want])]);
         let mut race = Organizers::default();
         race.stand(want, race_ped);
-        placed.tick(&m, &race, &wants, &BTreeMap::new(), |_| true);
+        placed.tick(&m, &race, &wants, &BTreeMap::new(), &BTreeMap::new(), |_| true);
         let (held, asking) = placed.told_of("shop").unwrap();
         assert_eq!(held, std::collections::HashSet::from([race_ped]), "the race's person, not its own");
         assert!(!asking);
         // The race waiting on the game for a person holds the set back.
         race.ask_for_test(Want { at: [5.0; 3], ..want });
-        placed.tick(&m, &race, &wants, &BTreeMap::new(), |_| true);
+        placed.tick(&m, &race, &wants, &BTreeMap::new(), &BTreeMap::new(), |_| true);
         assert!(placed.told_of("shop").unwrap().1, "the race's request in flight");
         // Both stay as they were: the set's person is still standing.
         assert_eq!(placed.counts("shop"), (1, 0));
@@ -6837,15 +6864,15 @@ mod input_tests {
         let mut placed = Placed::default();
         // A list left behind by a resource that is not running makes no set.
         let wants = BTreeMap::from([("ghost".to_owned(), vec![want])]);
-        placed.tick(&m, &race, &wants, &BTreeMap::new(), |_| false);
+        placed.tick(&m, &race, &wants, &BTreeMap::new(), &BTreeMap::new(), |_| false);
         assert!(!placed.has_set("ghost"));
         // A running resource gets one, and keeps its person while it runs.
         placed.stand("shop", want, ped);
         let wants = BTreeMap::from([("shop".to_owned(), vec![want])]);
-        placed.tick(&m, &race, &wants, &BTreeMap::new(), |_| true);
+        placed.tick(&m, &race, &wants, &BTreeMap::new(), &BTreeMap::new(), |_| true);
         assert_eq!(placed.counts("shop"), (1, 0));
         // It stops with its list still there: its person is let go of, not kept.
-        placed.tick(&m, &race, &wants, &BTreeMap::new(), |_| false);
+        placed.tick(&m, &race, &wants, &BTreeMap::new(), &BTreeMap::new(), |_| false);
         assert_eq!(placed.counts("shop"), (0, 1));
     }
 

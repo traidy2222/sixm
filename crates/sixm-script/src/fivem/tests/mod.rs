@@ -13,3 +13,4 @@ mod events;
 mod math_time;
 mod entities;
 mod network;
+mod npcs;
