@@ -5826,6 +5826,10 @@ mod tests {
         let oid_still_traffic = nv.objects.values().find(|o| o.model == 0xd002).unwrap().id;
         let oid_parked = nv.objects.values().find(|o| o.model == 0xd003).unwrap().id;
         wait_for(&old_peer, |v| v.objects.contains_key(&oid_parked));
+        owner.share_seated(ObjectKind::Ped, 0xd005, [18.0, 0.0, 0.0], 0.0, 1,
+            Some(SeatLink { vehicle: oid_parked, seat: 0 }));
+        let nv = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xd005 && o.seat.is_some()));
+        let parked_passenger = nv.objects.values().find(|o| o.model == 0xd005).unwrap().id;
         assert!(!old_peer.view().objects.contains_key(&oid_board));
         assert!(!old_peer.view().objects.contains_key(&oid_still_traffic));
 
@@ -5868,7 +5872,10 @@ mod tests {
         ).unwrap();
         let rv = wait_for(&owner_old, |v| v.id == Some(owner_id));
         assert_eq!(rv.mod_bits & world::SHARED_TRAFFIC_VEHICLES, 0);
-        wait_for(&new_peer, |v| !v.objects.contains_key(&oid_still_traffic));
+        wait_for(&new_peer, |v| {
+            !v.objects.contains_key(&oid_still_traffic)
+                && v.objects.get(&parked_passenger).is_some_and(|o| o.seat.is_none())
+        });
         assert!(new_peer.events().iter().any(|e| matches!(e, Event::Removed(id) if *id == oid_still_traffic)));
         assert!(!server.handle().objects().iter().any(|o| o.id == oid_still_traffic));
         assert!(server.handle().objects().iter().any(|o| o.id == oid_parked));
@@ -6072,33 +6079,45 @@ mod tests {
         wait_for(&old_obs, |v| v.objects.values().any(|o| o.model == 0xaaaa_1111));
         assert!(!old_obs.events().iter().any(|e| matches!(e, Event::Removed(id) if *id == traffic_car || *id == drv_id || *id == pax_id)));
 
-        // Re-link parked_drv to parked_car, then new_obs Takes parked_car:
-        // parked_drv keeps owner_id with seat dropped to None (no dangling owner mismatch).
+        // Re-link parked_drv to parked_car. When new_obs takes the wheel,
+        // the driver's link is dropped on boarding and a separate passenger
+        // is detached when ownership actually changes.
         owner.send_object_state(parked_drv, PlayerState {
             seq: 3, pos: [45.0, 3.0, 0.0], model: 0xee01, vehicle: 0xbb01, seat: -1,
             seat_parent: parked_car, flags: flags::IN_VEHICLE | flags::DRIVER, ..Default::default()
         });
         wait_for(&new_obs, |v| v.objects.get(&parked_drv).is_some_and(|o| o.seat == Some(SeatLink { vehicle: parked_car, seat: -1 })));
+        owner.share_seated(ObjectKind::Ped, 0xee02, [45.0, 3.0, 0.0], 0.0, 21,
+            Some(SeatLink { vehicle: parked_car, seat: 0 }));
+        let nv = wait_for(&new_obs, |v| v.objects.values().any(|o| o.model == 0xee02));
+        let parked_pax = nv.objects.values().find(|o| o.model == 0xee02).unwrap().id;
         new_obs.send_state(PlayerState {
             seq: 1, pos: [45.0, 3.0, 0.0], vehicle: 0xbb01, seat: -1,
             seat_parent: parked_car, flags: flags::IN_VEHICLE | flags::DRIVER, ..Default::default()
         });
         wait_for(&owner, |v| v.states.get(&nv_self.id.unwrap()).is_some_and(|(s, _)| s.seat_parent == parked_car));
+        let nv = wait_for(&new_obs, |v| v.objects.get(&parked_drv).is_some_and(|o| o.seat.is_none()));
+        assert_eq!(nv.objects[&parked_pax].seat, Some(SeatLink { vehicle: parked_car, seat: 0 }));
         new_obs.take(parked_car);
         let nv = wait_for(&new_obs, |v| {
             v.objects.get(&parked_car).is_some_and(|o| o.owner == nv_self.id.unwrap())
-                && v.objects.get(&parked_drv).is_some_and(|o| o.seat.is_none())
+                && v.objects.get(&parked_pax).is_some_and(|o| o.seat.is_none())
         });
-        assert_eq!(nv.objects[&parked_drv].owner, owner_id);
+        assert_eq!(nv.objects[&parked_pax].owner, owner_id);
 
         // Reveal on owner boarding: traffic_car2 + seated NPC revealed to old_obs without `seat`.
         owner.share(ObjectKind::Vehicle, 0xaa03, [30.0, 0.0, 0.0], 0.0, PARKED_TAG | TRAFFIC_TAG | 3);
         let nv = wait_for(&new_obs, |v| v.objects.values().any(|o| o.model == 0xaa03));
         let tc2 = nv.objects.values().find(|o| o.model == 0xaa03).unwrap().id;
-        owner.share_seated(ObjectKind::Ped, 0xdd04, [30.0, 0.0, 0.0], 0.0, 21, Some(SeatLink { vehicle: tc2, seat: 0 }));
-        let nv = wait_for(&new_obs, |v| v.objects.values().any(|o| o.model == 0xdd04));
+        owner.share_seated(ObjectKind::Ped, 0xdd04, [30.0, 0.0, 0.0], 0.0, 22, Some(SeatLink { vehicle: tc2, seat: 0 }));
+        owner.share_seated(ObjectKind::Ped, 0xdd05, [30.0, 0.0, 0.0], 0.0, 23, Some(SeatLink { vehicle: tc2, seat: 1 }));
+        let nv = wait_for(&new_obs, |v| v.objects.values().any(|o| o.model == 0xdd05));
         let tc2_pax = nv.objects.values().find(|o| o.model == 0xdd04).unwrap().id;
+        let hidden_pax = nv.objects.values().find(|o| o.model == 0xdd05).unwrap().id;
         assert!(!old_obs.view().objects.contains_key(&tc2_pax));
+        let _ = old_obs.events();
+        assert!(server.handle().remove_object(hidden_pax));
+        wait_for(&new_obs, |v| !v.objects.contains_key(&hidden_pax));
         owner.send_state(PlayerState {
             seq: 1, pos: [30.0, 0.0, 0.0], vehicle: 0xaa03, seat: -1,
             seat_parent: tc2, flags: flags::IN_VEHICLE | flags::DRIVER, ..Default::default()
@@ -6106,11 +6125,49 @@ mod tests {
         let oldv = wait_for(&old_obs, |v| v.objects.contains_key(&tc2) && v.objects.contains_key(&tc2_pax));
         assert_eq!(oldv.objects[&tc2].tag & AMBIENT_VEHICLE_BITS, 0);
         assert_eq!(oldv.objects[&tc2_pax].seat, None);
+        assert!(!old_obs.events().iter().any(|e| matches!(e, Event::Removed(id) if *id == hidden_pax)));
         drop((owner, new_obs, old_obs, late_new, late_old));
     }
 
     #[test]
-    fn new_client_with_old_server_omits_seat_links() {
+    fn range_handoff_publishes_the_vehicle_before_detaching_its_npc() {
+        let (_rt, server, addr) = serve();
+        let owner = Client::connect(&addr, "owner", Identity::generate().unwrap()).unwrap();
+        let heir = Client::connect(&addr, "heir", Identity::generate().unwrap()).unwrap();
+        let owner_id = wait_for(&owner, |v| v.players.len() == 1).id.unwrap();
+        let heir_id = wait_for(&heir, |v| v.players.len() == 1).id.unwrap();
+
+        owner.spawn_object(ObjectKind::Vehicle, 0x7101, [0.0; 3], 0.0);
+        let view = wait_for(&heir, |v| v.objects.values().any(|o| o.model == 0x7101));
+        let car = view.objects.values().find(|o| o.model == 0x7101).unwrap().id;
+        owner.share_seated(ObjectKind::Ped, 0x7102, [0.0; 3], 0.0, 1,
+            Some(SeatLink { vehicle: car, seat: 0 }));
+        let view = wait_for(&heir, |v| v.objects.values().any(|o| o.model == 0x7102));
+        let ped = view.objects.values().find(|o| o.model == 0x7102).unwrap().id;
+        let _ = heir.events();
+
+        heir.send_state(PlayerState { seq: 1, pos: [10.0, 0.0, 0.0], ..Default::default() });
+        let view = wait_for(&owner, |v| v.states.contains_key(&heir_id));
+        assert!(view.states.contains_key(&heir_id));
+        owner.send_state(PlayerState { seq: 1, pos: [320.0, 0.0, 0.0], ..Default::default() });
+
+        let view = wait_for(&heir, |v| v.objects[&car].owner == heir_id && v.objects[&ped].seat.is_none());
+        assert_eq!(view.objects[&car].owner, heir_id);
+        assert_eq!(view.objects[&ped].seat, None);
+        let mut messages = Vec::new();
+        until(|| {
+            messages.extend(heir.events());
+            messages.iter().any(|event| matches!(event, Event::Object(o) if o.id == ped && o.seat.is_none()))
+        });
+        let moved_car = messages.iter().position(|event| matches!(event, Event::Object(o) if o.id == car && o.owner == heir_id)).unwrap();
+        let detached_ped = messages.iter().position(|event| matches!(event, Event::Object(o) if o.id == ped && o.seat.is_none())).unwrap();
+        assert!(moved_car < detached_ped);
+        assert!(matches!(&messages[detached_ped], Event::Object(o) if o.owner == owner_id));
+        assert!(server.objects().into_iter().any(|o| o.id == ped && o.seat.is_none()));
+    }
+
+    #[test]
+    fn peer_without_negotiated_traffic_cannot_publish_object_sp01() {
         // Without SHARED_TRAFFIC_VEHICLES negotiated, seat link sharing is refused cleanly.
         let (_rt, _server, addr) = serve();
         let old_offer = world::offer_without(world::SHARED_TRAFFIC_VEHICLES);

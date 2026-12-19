@@ -2391,7 +2391,7 @@ mod old_server_tests {
         let welcome = ServerMsg::Welcome { console: None, id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None, discord: None };
         let body = serde_json::to_vec(&welcome).unwrap();
         assert!(body.len() > crate::proto::MAX_MESSAGE && body.len() < crate::proto::MAX_WELCOME);
-        rt.spawn(async move {
+        let old_server = rt.spawn(async move {
             let conn = endpoint.accept().await.unwrap().await.unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg::<ClientMsg>(&mut recv).await, Ok(Some(ClientMsg::Hello { .. }))));
@@ -2400,7 +2400,19 @@ mod old_server_tests {
             // As they wrote it: no look at its length.
             send.write_all(&(body.len() as u32).to_le_bytes()).await.unwrap();
             send.write_all(&body).await.unwrap();
-            conn.closed().await;
+            let share = loop {
+                let msg = read_msg::<serde_json::Value>(&mut recv).await.unwrap().unwrap();
+                if msg["t"] == "share" { break msg; }
+            };
+            assert!(share.get("seat").is_none());
+            loop {
+                let bytes = conn.read_datagram().await.unwrap();
+                if let Some(Datagram::Object { id: 7, state }) = Datagram::decode(&bytes) {
+                    assert_eq!(state.seat_parent, 0);
+                    assert!(!bytes.windows(4).any(|tag| tag == b"SP01"));
+                    break;
+                }
+            }
         });
         let client = Client::connect(&at.to_string(), "late", Identity::generate().unwrap()).unwrap();
         let until = Instant::now() + Duration::from_secs(20);
@@ -2410,6 +2422,16 @@ mod old_server_tests {
         let view = client.view();
         assert!(client.joined(), "{}", view.status);
         assert_eq!(view.objects.len(), 9_000);
+        assert_eq!(view.mod_bits & crate::world::SHARED_TRAFFIC_VEHICLES, 0);
+        client.share(ObjectKind::Ped, 10, [0.0; 3], 0.0, 1);
+        client.send_object_state(7, PlayerState {
+            seq: 1, model: 10, vehicle: 15, seat: -1,
+            flags: crate::flags::IN_VEHICLE | crate::flags::DRIVER,
+            ..PlayerState::default()
+        });
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), old_server).await.unwrap().unwrap();
+        });
     }
 }
 

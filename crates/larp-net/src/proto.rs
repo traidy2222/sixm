@@ -3820,7 +3820,12 @@ mod wanted_compat {
         assert_eq!(encoded.len(), STATE_LEN + 8 + 8 + 6 + 8);
         assert_eq!(&encoded[STATE_LEN..STATE_LEN + 4], b"SP01");
         assert_eq!(u32::from_le_bytes(encoded[STATE_LEN + 4..STATE_LEN + 8].try_into().unwrap()), 0x1234_5678);
-        assert_eq!(Datagram::decode(&encoded), Some(Datagram::Object { id: 7, state: full_state }));
+        assert_eq!(&encoded[STATE_LEN + 8..STATE_LEN + 16], b"DI01\x20\x40\x00\x00");
+        let decoded_state = PlayerState {
+            driver_inputs: Some(DriverInputs::from_bytes([32, 64, 0, 0])),
+            ..full_state
+        };
+        assert_eq!(Datagram::decode(&encoded), Some(Datagram::Object { id: 7, state: decoded_state }));
         // Compact state preserves SP01 verbatim on Datagram::Object.
         let compact = crate::compact_state::pack(&encoded).unwrap();
         assert_eq!(crate::compact_state::unpack(&compact).unwrap(), encoded);
@@ -3868,7 +3873,7 @@ mod wanted_compat {
         };
         assert_eq!(
             legacy_object_decode(&encoded),
-            Some((0, full_state.lights, full_state.driver_inputs))
+            Some((0, decoded_state.lights, decoded_state.driver_inputs))
         );
 
         // Fuzz-style table of edge cases: none may panic.
