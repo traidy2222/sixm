@@ -2753,3 +2753,17 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn is_ped_fatally_injured_delegates_to_dead_or_dying() {
+    let (vm, _) = vm_with("fatal", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { IsPedDeadOrDying = function(p) return p == 7 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("fatal.lua", "GOT = { IsPedFatallyInjured(7), IsPedFatallyInjured(8) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
+}
