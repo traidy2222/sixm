@@ -518,12 +518,18 @@ struct Peer {
     carried: Option<Vec<u32>>,
     /// The copy of the world they are in.
     zone: u32,
+    /// The player they spectate ([`Handle::spectate`]): meanwhile they are
+    /// out of everyone's sight, and get that player's every state and pose
+    /// however far.
+    watching: Option<u32>,
     /// Voice frames taken from them in the second that began then.
     voice_sent: Option<(Instant, u32)>,
     /// Car radio datagrams taken from them in the second that began then.
     radio_sent: Option<(Instant, u32)>,
     voice_mode: u8,
     voice_wideband: bool,
+    /// Their game said it takes [`crate::world::SPECTATE_EVENT`].
+    takes_spectate: bool,
     /// The voice channels a resource put them on, and how, at most [`VOICE_CHANNELS`].
     voice_channels: Vec<(u32, VoiceHow)>,
     /// What they were told of their radio.
@@ -1372,6 +1378,55 @@ impl Hub {
         }
     }
 
+    /// Whether player `id` is out of everyone's sight: they spectate someone.
+    fn hidden(&self, id: u32) -> bool {
+        self.peers.get(&id).is_some_and(|p| p.watching.is_some())
+    }
+
+    /// Tells the others in player `id`'s zone `msg` about them, unless they
+    /// are out of sight.
+    fn tell_about(&self, id: u32, msg: &ServerMsg) {
+        if !self.hidden(id) {
+            self.tell_zone(self.zone_of(id), id, msg);
+        }
+    }
+
+    /// Shows player `id` to the others in their zone, as if they had just
+    /// come there: who they are, what they wear and carry.
+    fn show_to_zone(&self, id: u32) {
+        let Some(me) = self.peers.get(&id) else { return };
+        for (_, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == me.zone) {
+            let _ = p.tx.send(ServerMsg::Joined { player: me.info.clone() });
+            if p.receives_looks && let Some((mine, variants)) = &me.look {
+                let _ = p.tx.send(ServerMsg::Look { from: id, items: mine.clone(), variants: variants.clone() });
+            }
+            if carries(p.mod_bits) && let Some(mine) = &me.carried {
+                let _ = p.tx.send(ServerMsg::Carried { from: id, weapons: mine.clone() });
+            }
+        }
+    }
+
+    /// Player `id` spectates `target`, or no one (`None`). Out of sight, the
+    /// others' games are told they left, as when they go to another zone;
+    /// back, that they came. False, and nothing changed, for a player who is
+    /// not in, a target who is not in or is themselves.
+    fn set_watching(&mut self, id: u32, target: Option<u32>) -> bool {
+        if target.is_some_and(|t| t == id || !self.peers.get(&t).is_some_and(|p| p.announced)) {
+            return false;
+        }
+        let Some(me) = self.peers.get_mut(&id).filter(|p| p.announced) else { return false };
+        let (was, zone) = (std::mem::replace(&mut me.watching, target), me.zone);
+        match (was, target) {
+            (None, Some(_)) => {
+                self.end_gesture(id);
+                self.tell_zone(zone, id, &ServerMsg::Left { id });
+            }
+            (Some(_), None) => self.show_to_zone(id),
+            _ => {}
+        }
+        true
+    }
+
     /// `id` is going from `zone`: each of its objects goes to the player
     /// there nearest it, or away. An NPC goes on only in a game near it
     /// (whose clone becomes the real one).
@@ -1409,6 +1464,8 @@ impl Hub {
         let Some(me) = self.peers.get(&id) else { return false };
         if !me.announced { return false; }
         let modern=me.street_session.is_some();
+        // One who spectates goes unseen, from the old zone and into the new.
+        let seen = me.watching.is_none();
         let (old, info, tx, look, receives_looks, mod_bits, carried) =
             (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits, me.carried.clone());
         if old == zone {
@@ -1423,15 +1480,15 @@ impl Hub {
             for (id,rev) in std::mem::take(view) { let _=tx.send(ServerMsg::ThingGone{id,rev}); }
         }
         // What was seen there goes from their game, and they from the others'.
-        let seen: Vec<u32> = self.objects.values().filter(|o| self.zone_of(o.owner) == old).map(|o| o.id).collect();
+        let was_seen: Vec<u32> = self.objects.values().filter(|o| self.zone_of(o.owner) == old).map(|o| o.id).collect();
         self.release_cars((id, self.peers[&id].conn.stable_id()), old);
         let (handed, removed) = self.give_up(id, old);
-        for object in seen {
+        for object in was_seen {
             let _ = tx.send(ServerMsg::Removed { object });
         }
         for (other, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == old) {
-            let _ = p.tx.send(ServerMsg::Left { id });
-            if p.announced { let _ = tx.send(ServerMsg::Left { id: *other }); }
+            if seen { let _ = p.tx.send(ServerMsg::Left { id }); }
+            if p.announced && p.watching.is_none() { let _ = tx.send(ServerMsg::Left { id: *other }); }
         }
         for object in handed {
             self.tell_zone(old, id, &ServerMsg::Object { object });
@@ -1477,19 +1534,20 @@ impl Hub {
             let _ = tx.send(ServerMsg::WantedClear);
         }
         for (other, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == zone) {
-            let _ = p.tx.send(ServerMsg::Joined { player: info.clone() });
-            if p.announced { let _ = tx.send(ServerMsg::Joined { player: p.info.clone() }); }
+            let shown = p.watching.is_none();
+            if seen { let _ = p.tx.send(ServerMsg::Joined { player: info.clone() }); }
+            if p.announced && shown { let _ = tx.send(ServerMsg::Joined { player: p.info.clone() }); }
             // Receiving another outfit does not require publishing your own.
-            if p.receives_looks && let Some((mine, variants)) = &look {
+            if seen && p.receives_looks && let Some((mine, variants)) = &look {
                 let _ = p.tx.send(ServerMsg::Look { from: id, items: mine.clone(), variants: variants.clone() });
             }
-            if receives_looks && let Some((theirs, variants)) = &p.look {
+            if shown && receives_looks && let Some((theirs, variants)) = &p.look {
                 let _ = tx.send(ServerMsg::Look { from: *other, items: theirs.clone(), variants: variants.clone() });
             }
-            if carries(p.mod_bits) && let Some(mine) = &carried {
+            if seen && carries(p.mod_bits) && let Some(mine) = &carried {
                 let _ = p.tx.send(ServerMsg::Carried { from: id, weapons: mine.clone() });
             }
-            if carries(mod_bits) && let Some(theirs) = &p.carried {
+            if shown && carries(mod_bits) && let Some(theirs) = &p.carried {
                 let _ = tx.send(ServerMsg::Carried { from: *other, weapons: theirs.clone() });
             }
         }
@@ -1508,8 +1566,9 @@ impl Hub {
             .collect();
         for (id, zone, at) in stale {
             let near = |pos: [f32; 3]| Some(dist(pos, at)).filter(|d| *d <= RELEVANT);
+            // One who spectates sends nothing to anyone: no place in a feed.
             let players = self.peers.iter()
-                .filter(|(other, p)| **other != id && p.zone == zone)
+                .filter(|(other, p)| **other != id && p.zone == zone && p.watching.is_none())
                 .filter_map(|(&other, p)| Some((other, near(p.pos?)?)))
                 .collect();
             let objects = self.objects.values()
@@ -1525,15 +1584,20 @@ impl Hub {
     /// Who gets a body pose, come now, of `thing` at `at` (player `but`, or a
     /// ped they run).
     /// `beat`: a still player's heartbeat ([`crate::idle`]), not thinned again.
+    /// One who spectates player `but` gets each of theirs, however far.
     fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, beat: bool) -> Vec<(Outbox, bool)> {
+        if thing == Thing::Player(but) && self.hidden(but) {
+            return Vec::new();
+        }
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
         self.peers
             .iter_mut()
             .filter(|(id, p)| **id != but && p.zone == zone)
             .filter_map(|(_, p)| {
+                let watched = thing == Thing::Player(but) && p.watching == Some(but);
                 let d = p.pos.map(|q| dist(q, at));
-                p.feed.pose(thing, d, now, beat).then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_POSE != 0))
+                (watched || p.feed.pose(thing, d, now, beat)).then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_POSE != 0))
             })
             .collect()
     }
@@ -1542,6 +1606,8 @@ impl Hub {
     /// object they run): the others in their zone within [`RELEVANT`] (and
     /// those whose place isn't known yet), each as often as their feed has it.
     /// `changed`: it says more than a new place. `everyone`: however far.
+    /// One who spectates player `but` gets every state of theirs, and of the
+    /// car they run, however far.
     fn state_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<(Outbox, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
@@ -1556,8 +1622,9 @@ impl Hub {
             .filter_map(|(_, p)| {
                 // A car they ride in: all of it, always.
                 let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
+                let watched = p.watching == Some(but) && (thing == Thing::Player(but) || vehicle.is_some());
                 let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
-                (riding || everyone || (near && p.feed.state(thing, changed, now)))
+                (riding || watched || everyone || (near && p.feed.state(thing, changed, now)))
                     .then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_STATE != 0))
             })
             .collect()
@@ -1572,7 +1639,8 @@ impl Hub {
     /// [`crate::world::VOICE_EFFECTS`].
     fn listeners(&mut self, id: u32, key: Option<VoiceKey>, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm, Option<crate::proto::VoiceEffect>)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
-        let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
+        // One who spectates is heard by nobody.
+        let Some(talker) = self.peers.get_mut(&id).filter(|p| p.watching.is_none()) else { return Vec::new() };
         let (since, count) = match talker.voice_sent {
             Some((since, count)) if now.duration_since(since).as_secs() < 1 => (since, count + 1),
             _ => (now, 1),
@@ -1722,8 +1790,9 @@ impl Hub {
     /// Who gets player `id`'s state: the [`Self::state_audience`], and once in
     /// [`FAR_EVERY`] everyone in the zone. `beat`: a still player's heartbeat
     /// ([`crate::idle`]), which the feeds do not thin again.
+    /// Nobody, for one who spectates.
     fn hearing(&mut self, state: &PlayerState, id: u32, beat: bool) -> Vec<(Outbox, bool)> {
-        let Some(p) = self.peers.get_mut(&id) else { return Vec::new() };
+        let Some(p) = self.peers.get_mut(&id).filter(|p| p.watching.is_none()) else { return Vec::new() };
         let everyone = p.far_sent.is_none_or(|t| t.elapsed() >= FAR_EVERY);
         if everyone {
             p.far_sent = Some(Instant::now());
@@ -1745,7 +1814,7 @@ impl Hub {
     fn nearest_unblocked(&self, object: u32, at: [f32; 3], but: u32, zone: u32, street: bool) -> Option<u32> {
         let mut best: Option<(u32, f32)> = None;
         for (id, p) in &self.peers {
-            if *id == but || p.zone != zone || (street && p.street_session.is_none()) || self.cull_blocked(object, *id) {
+            if *id == but || p.zone != zone || p.watching.is_some() || (street && p.street_session.is_none()) || self.cull_blocked(object, *id) {
                 continue;
             }
             let d = p.pos.map_or(f32::MAX, |q| dist(q, at));
@@ -1777,7 +1846,7 @@ impl Hub {
                 .then_some(source);
         }
         let near: Vec<(u32, f32)> = self.peers.iter()
-            .filter(|(id, p)| **id != culler && p.zone == zone && p.announced && !blocked.contains(id))
+            .filter(|(id, p)| **id != culler && p.zone == zone && p.announced && p.watching.is_none() && !blocked.contains(id))
             .filter_map(|(id, p)| p.pos.map(|q| (*id, dist(q, at))))
             .filter(|(_, d)| *d <= PED_HANDOVER)
             .collect();
@@ -1787,7 +1856,7 @@ impl Hub {
     fn nearest_for(&self, at: [f32; 3], but: u32, zone: u32, street:bool) -> Option<u32> {
         let mut best: Option<(u32, f32)> = None;
         for (id, p) in &self.peers {
-            if *id == but || p.zone != zone || (street && p.street_session.is_none()) {
+            if *id == but || p.zone != zone || p.watching.is_some() || (street && p.street_session.is_none()) {
                 continue;
             }
             let d = p.pos.map_or(f32::MAX, |q| dist(q, at));
@@ -2507,6 +2576,43 @@ impl Handle {
         })
     }
 
+    /// Whether player `id`'s last state had them in a vehicle, any vehicle
+    /// (a shared car or one of their game's own). Their game's claim. None
+    /// when there is no such player.
+    pub fn in_vehicle(&self, id: u32) -> Option<bool> {
+        hub(&self.hub).peers.get(&id).map(|p| p.car.is_some())
+    }
+
+    /// Player `id` spectates player `target` (`None`: stops). Meanwhile
+    /// nobody else gets anything of theirs (states, poses, voice, looks):
+    /// the others' games are told they left, as for a zone change, and that
+    /// they came back when it ends. They get every state and pose of
+    /// `target`, and of the car `target` runs, however far. They run nobody's
+    /// population nor are handed anything. The rules (who may, when it ends)
+    /// are the caller's. False, and nothing changed, when either is not in
+    /// or `target` is `id`.
+    pub fn spectate(&self, id: u32, target: Option<u32>) -> bool {
+        let done = hub(&self.hub).set_watching(id, target);
+        if done {
+            (self.log)(match target {
+                Some(t) => format!("#{id} spectates #{t}, out of sight"),
+                None => format!("#{id} spectates no one, in sight again"),
+            });
+        }
+        done
+    }
+
+    /// Whom player `id` spectates.
+    pub fn spectating(&self, id: u32) -> Option<u32> {
+        hub(&self.hub).peers.get(&id).and_then(|p| p.watching)
+    }
+
+    /// Whether player `id`'s game said it takes [`crate::world::SPECTATE_EVENT`]
+    /// ([`crate::world::SPECTATE_READY`]). A game from before spectating never does.
+    pub fn takes_spectate(&self, id: u32) -> bool {
+        hub(&self.hub).peers.get(&id).is_some_and(|p| p.takes_spectate)
+    }
+
     /// Moves player `id` to `zone`. Their shared cars stay behind.
     pub fn set_zone(&self, id: u32, zone: u32) -> bool {
         let (before, moved, drain) = {
@@ -3121,7 +3227,9 @@ async fn keep(shared: Shared, log: Log) {
             let now = Instant::now();
             for p in h.peers.values_mut() { p.sync_radio(now); }
             h.tell_station();
-            let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
+            // One who spectates runs no population for anyone: their place is
+            // the watched player's, and their game shows that one's leader's.
+            let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter(|(_, p)| p.watching.is_none()).filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
             let before: BTreeMap<u32, Option<u32>> = h.peers.iter().map(|(id, p)| (*id, p.population.and_then(|(l, _)| l))).collect();
             let cars: Vec<RideCar> = h.peers.iter().filter_map(|(id, p)| {
                 let (model, driving, seat, at) = p.car?;
@@ -3137,7 +3245,12 @@ async fn keep(shared: Shared, log: Log) {
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
                 let local_cars: Vec<_> = cars.iter().copied().filter(|c| h.zone_of(c.0) == zone).collect();
                 let riding = rides(&local_cars);
-                let group = populations_riding(&there, &before, &riding);
+                let mut group = populations_riding(&there, &before, &riding);
+                for (&id, p) in h.peers.iter().filter(|(_, p)| p.zone == zone) {
+                    if let Some(t) = p.watching && let Some(&leader) = group.get(&t) {
+                        group.insert(id, Some(leader.unwrap_or(t)));
+                    }
+                }
                 if h.world.ambient {
                     sources.extend(population::sources(&h.peers, &group, &riding, now));
                 }
@@ -4817,7 +4930,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             next_id,
         )
         .ok_or("there is no zone left to start you in")?;
-        let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
+        let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.watching.is_none() && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         let count = others.len() + 1;
         let zone_world = h.world_for_zone(zone, h.world_now());
         let bits = welcome_bits(mod_v1, zone_world.effective_wanted(), h.compact_voice);
@@ -4912,10 +5025,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             receives_looks,
             carried: None,
             zone,
+            watching: None,
             voice_sent: None,
             radio_sent: None,
             voice_mode: 1,
             voice_wideband:false,
+            takes_spectate: false,
             voice_channels: Vec::new(),
             radio_tell: RadioTell::default(),
             station_told: None,
@@ -4943,13 +5058,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let visible = h.objects.values().filter(|o| h.zone_of(o.owner) == zone
             && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id))));
         fill_welcome(&mut welcome, base, visible, stale.as_ref().and_then(|p| p.pos), tx);
-        for p in h.peers.values().filter(|p| receives_looks && p.info.key != key && p.zone == zone) {
+        for p in h.peers.values().filter(|p| receives_looks && p.watching.is_none() && p.info.key != key && p.zone == zone) {
             if let Some((items, variants)) = &p.look {
                 let _ = tx.send(ServerMsg::Look { from: p.info.id, items: items.clone(), variants: variants.clone() });
             }
         }
         if carries(bits.unwrap_or(0)) {
-            for p in h.peers.values().filter(|p| p.info.key != key && p.zone == zone) {
+            for p in h.peers.values().filter(|p| p.info.key != key && p.zone == zone && p.watching.is_none()) {
                 if let Some(weapons) = &p.carried {
                     let _ = tx.send(ServerMsg::Carried { from: p.info.id, weapons: weapons.clone() });
                 }
@@ -5099,6 +5214,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     ClientMsg::Pong { to, nonce } => { send_to(&shared, to, ServerMsg::Pong { from: id, nonce }); }
                     ClientMsg::Event { name, args } if name == "sixm:voice:wideband" && args.is_empty() => {
                         if let Some(peer) = hub(&shared).peers.get_mut(&id) { peer.voice_wideband = true; }
+                    }
+                    ClientMsg::Event { name, args } if name == crate::world::SPECTATE_READY && args.is_empty() => {
+                        if let Some(peer) = hub(&shared).peers.get_mut(&id) { peer.takes_spectate = true; }
                     }
                     m @ (ClientMsg::Event { .. } | ClientMsg::Command { .. }) => {
                         let valid_name =
@@ -5278,7 +5396,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let target = target.filter(|t| *t != id && hub(&shared).peers.contains_key(t));
                         let h = hub(&shared);
                         grab.aim(&h, id, session, target);
-                        h.tell_zone(h.zone_of(id), id, &ServerMsg::Melee { from: id, target });
+                        h.tell_about(id, &ServerMsg::Melee { from: id, target });
                     }
                     ClientMsg::Look { mut items, variants } => {
                         // Model changes can legitimately repeat identical items. Limit
@@ -5292,18 +5410,19 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let Some(me) = h.peers.get_mut(&id) else { continue };
                         // A replaced connection must not re-publish its old outfit.
                         if me.conn.stable_id() != conn.stable_id() { continue; }
-                        let zone = me.zone;
+                        let (zone, seen) = (me.zone, me.watching.is_none());
                         let newly_capable = !me.receives_looks;
                         me.receives_looks = true;
                         me.look = Some((items.clone(), variants.clone()));
                         let tx = me.tx.clone();
                         for (&other, p) in h.peers.iter().filter(|(other,p)| **other != id && p.zone == zone) {
-                            if p.receives_looks {
+                            // One who spectates is shown in it when they come back.
+                            if seen && p.receives_looks {
                                 let _ = p.tx.send(ServerMsg::Look { from: id, items: items.clone(), variants: variants.clone() });
                             }
                             // Older outfit-aware clients never declared a capability:
                             // their first Look is evidence their receiver understands it.
-                            if newly_capable && let Some((theirs, variants)) = &p.look {
+                            if newly_capable && p.watching.is_none() && let Some((theirs, variants)) = &p.look {
                                 let _ = tx.send(ServerMsg::Look { from: other, items: theirs.clone(), variants: variants.clone() });
                             }
                         }
@@ -5319,6 +5438,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if me.carried.as_ref() == Some(&weapons) { continue; }
                         me.carried = Some(weapons.clone());
                         let zone = me.zone;
+                        if me.watching.is_some() { continue; }
                         for p in h.peers.values().filter(|p| p.info.id != id && p.zone == zone && carries(p.mod_bits)) {
                             let _ = p.tx.send(ServerMsg::Carried { from: id, weapons: weapons.clone() });
                         }
@@ -5385,7 +5505,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_died();
                         }
-                        h.tell_zone(h.zone_of(id), id, &ServerMsg::Died { id, killer, weapon });
+                        h.tell_about(id, &ServerMsg::Died { id, killer, weapon });
                         // The resources hear of it without the hub's lock.
                         // Only a real change of state, within the limit, goes on to them.
                         let heard = h.scripts.clone().filter(|_| deaths.died());
@@ -5400,7 +5520,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_respawned(Instant::now());
                         }
-                        h.tell_zone(h.zone_of(id), id, &ServerMsg::Respawned { id });
+                        h.tell_about(id, &ServerMsg::Respawned { id });
                         // Only after a death they were told of.
                         let heard = h.scripts.clone().filter(|_| deaths.respawned());
                         drop(h);
@@ -6037,7 +6157,8 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, reason: &'static 
         }
         h.release_cars((id, connection), zone);
         let (handed, removed) = h.give_up(id, zone);
-        if peer.announced { h.tell_zone(zone, id, &ServerMsg::Left { id }); }
+        // One who spectated was gone from the others' games already.
+        if peer.announced && peer.watching.is_none() { h.tell_zone(zone, id, &ServerMsg::Left { id }); }
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
         for &object in &removed { h.tell_zone(zone, 0, &ServerMsg::Removed { object }); }
         let scripts = if peer.announced { h.scripts.clone() } else { None };

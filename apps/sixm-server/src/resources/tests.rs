@@ -4503,3 +4503,128 @@ fn a_server_resource_makes_a_random_token() {
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The spectate events among `events`: `("spectate", target)` as the
+/// target, `("spectate_end", back)` as -1.
+fn watches_in(events: &[Event]) -> Vec<i64> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Script { name, args } if name == larp_net::world::SPECTATE_EVENT => match args.first().and_then(Json::as_str) {
+                Some("spectate") => args[1].as_i64(),
+                Some("spectate_end") => Some(-1),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// `spectate` tells the spectator's game alone, takes them out of the
+/// others' sight and back, and the scripts hear both ends and why; a refusal
+/// says why; the one watched leaving and the resource stopping end it.
+#[test]
+fn a_spectator_is_hidden_told_and_ended_by_the_rules() {
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-watch-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    let dir = root.join("staff");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        on("player_spectate_started", function(a, t) print("started", a, t) end)
+        on("player_spectate_stopped", function(a, t, why) print("stopped", a, t, why) end)
+        register_command("w", function(_, a)
+            local id, to = tonumber(a[2]), tonumber(a[3])
+            if a[1] == "on" then print("on", spectate(id, to))
+            elseif a[1] == "off" then print("off", spectate(id, nil))
+            elseif a[1] == "who" then print("who", spectating(id))
+            elseif a[1] == "forge" then print("forged", (pcall(net.emit, id, "sixm:spectate", "spectate", 2)))
+            end
+        end, {restricted = true})
+        print("nobody", spectate(998, 999))
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "admin", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    wait(&b, 10);
+    wait(&c, 10);
+    let (ia, ib, ic) = (a.view().id.unwrap(), b.view().id.unwrap(), c.view().id.unwrap());
+    let said = |line: &str| lines.lock().unwrap().iter().any(|l| l.contains(line));
+    assert!(said("nobody false no such player"), "{:?}", lines.lock().unwrap());
+    r.console(&format!("w on {ia} {ia}"));
+    assert!(said("on false a player can't spectate themselves"));
+    // A game that never said it takes spectating (one from before it).
+    r.console(&format!("w on {ia} {ib}"));
+    assert!(said("on false their game can't spectate"), "{:?}", lines.lock().unwrap());
+    a.emit(larp_net::world::SPECTATE_READY, Vec::new());
+    wait(&a, 200);
+    r.console(&format!("w on {ia} {ib}"));
+    assert!(said("on false not in the world yet"), "{:?}", lines.lock().unwrap());
+    // Scripts can't send the game's own event.
+    r.console(&format!("w forge {ia}"));
+    assert!(said("forged false"), "{:?}", lines.lock().unwrap());
+    r.console(&format!("w off {ia}"));
+    assert!(said("off false not spectating"));
+    a.send_state(PlayerState { seq: 1, pos: [5.0, 6.0, 7.0], ..PlayerState::default() });
+    wait(&b, 300);
+    r.console(&format!("w on {ia} {ib}"));
+    assert!(said("on true"), "{:?}", lines.lock().unwrap());
+    assert_eq!(watches_in(&wait(&a, 400)), [ib as i64], "the spectator's game is told");
+    assert!(watches_in(&wait(&b, 10)).is_empty() && watches_in(&wait(&c, 10)).is_empty(), "only theirs");
+    assert!(said(&format!("started {ia} {ib}")), "{:?}", lines.lock().unwrap());
+    assert!(!b.view().players.contains_key(&ia) && !c.view().players.contains_key(&ia), "out of sight");
+    r.console(&format!("w who {ia}"));
+    assert!(said(&format!("who {ib}")));
+    r.console(&format!("w on {ic} {ia}"));
+    assert!(said("on false they are spectating someone"));
+    r.console(&format!("w off {ia}"));
+    assert!(said("off true"));
+    let back = wait(&a, 400);
+    assert_eq!(watches_in(&back), [-1]);
+    let end = back.iter().find_map(|e| match e {
+        Event::Script { name, args } if name == larp_net::world::SPECTATE_EVENT && args[0] == "spectate_end" => Some(args[1].clone()),
+        _ => None,
+    });
+    assert_eq!(end, Some(serde_json::json!([5.0, 6.0, 7.0])), "back where they stood");
+    assert!(said(&format!("stopped {ia} {ib} stopped")));
+    wait(&b, 200);
+    assert!(b.view().players.contains_key(&ia) && c.view().players.contains_key(&ia), "in sight again");
+    // A restart of the resource ends what it started.
+    r.console(&format!("w on {ia} {ib}"));
+    wait(&a, 200);
+    assert!(r.console("restart staff").contains("restarted"));
+    assert_eq!(watches_in(&wait(&a, 400)), [-1]);
+    assert!(said(&format!("stopped {ia} {ib} resource")), "{:?}", lines.lock().unwrap());
+    // The one watched leaves: it ends, and the spectator is seen again.
+    r.console(&format!("w on {ia} {ib}"));
+    wait(&a, 200);
+    assert!(!c.view().players.contains_key(&ia));
+    b.close();
+    assert_eq!(watches_in(&wait(&a, 800)), [-1]);
+    assert!(said(&format!("stopped {ia} {ib} left")), "{:?}", lines.lock().unwrap());
+    wait(&c, 200);
+    assert!(c.view().players.contains_key(&ia));
+    a.close();
+    c.close();
+    drop(r);
+    drop(own);
+}

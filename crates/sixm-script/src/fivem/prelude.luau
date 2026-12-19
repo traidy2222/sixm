@@ -2740,6 +2740,29 @@ do
         end
     end
 
+    -- Spectating is the server's to allow: a request goes to the server's
+    -- "spectate:request" event (the moderation resource lets admins), with
+    -- the player to watch, or nothing to stop. Whether this game spectates
+    -- is what the server told it.
+    do
+        local player_of, sixm_spectating = game.NetworkGetPlayerIndexFromPed, spectating
+        function NetworkSetInSpectatorMode(toggle, ped)
+            if not toggle then return sixm_net.emit("spectate:request") end
+            local to = if player_of then player_of(ped) else nil
+            if not to or to < 0 or to == own_player() then
+                if not said.spectate_target then
+                    said.spectate_target = true
+                    sixm_print("NetworkSetInSpectatorMode: sixm spectates another player's ped only")
+                end
+                return
+            end
+            sixm_net.emit("spectate:request", to)
+        end
+        function NetworkIsInSpectatorMode()
+            return raw_type(sixm_spectating) == "function" and sixm_spectating() ~= nil
+        end
+    end
+
     -- Seats: only a car the server shares can be sat in this way. FiveM's -2
     -- is any free seat.
     if sixm_seat and to_net then

@@ -474,3 +474,32 @@ fn shape_test_los_probe_and_material_aliases() {
         json!([42, 2, 1, 10, 20, 30, 1, 0, 99])
     );
 }
+
+/// In the game, `NetworkSetInSpectatorMode` asks the server (its
+/// `spectate:request` event) to watch the player whose ped it names, or to
+/// stop; the player's own ped or anything else asks nothing.
+/// `NetworkIsInSpectatorMode` is what the server told this game.
+#[test]
+fn spectator_mode_asks_the_server() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        NetworkSetInSpectatorMode(true, 44)
+        NetworkSetInSpectatorMode(true, PlayerPedId())
+        NetworkSetInSpectatorMode(true, 99)
+        NetworkSetInSpectatorMode(false, 44)
+        __log("before", NetworkIsInSpectatorMode())
+        "#,
+    )
+    .unwrap();
+    vm.load("server says", "watching = 8").unwrap();
+    vm.load_fivem("d.lua", r#"__log("after", NetworkIsInSpectatorMode())"#).unwrap();
+    let all = said.borrow().clone();
+    let asked: Vec<_> = all.iter().filter(|(name, _)| name.starts_with("net ")).cloned().collect();
+    assert_eq!(asked, vec![("net spectate:request".to_owned(), vec![json!(8)]), ("net spectate:request".to_owned(), vec![])]);
+    assert_eq!(
+        logged(&said),
+        vec![("before".into(), vec![json!(false)]), ("after".into(), vec![json!(true)])]
+    );
+}

@@ -1,5 +1,6 @@
 --!strict
--- No client event invokes these actions.
+-- No client event invokes these actions, but an admin's game asking to
+-- spectate ("spectate:request", below).
 
 local function message(args: { string }): string?
 	local text = table.concat(args, " ")
@@ -238,3 +239,69 @@ register_command("bring", function(s,a) movement(s,a,"bring") end, {restricted=t
 	usage="/bring #id", details={"#id: the player to invite over; they choose to come (/tp #id @s requests a move without consent)"}})
 register_command("acceptbring", function(s,a) movement(s,a,"acceptbring") end, {help="Accept an invitation: /acceptbring #id code",
 	usage="/acceptbring #id <code>", details={"#id and code: as the admin's invitation says"}})
+
+-- Watching a player unseen: /spectate #id, /spectate alone to stop. The
+-- server keeps the admin out of everyone's sight meanwhile (`spectate` in the
+-- modding reference). A game's FiveM script asks with NetworkSetInSpectatorMode,
+-- which comes here as "spectate:request"; only an admin's is taken.
+
+-- What /spectate's words ask: "stop", "list", "watch" and the player's
+-- number, or "usage".
+local function spectate_words(args: { string }): (string, number?)
+	if #args == 0 then return "stop" end
+	if #args > 1 then return "usage" end
+	if string.lower(args[1]) == "list" then return "list" end
+	local id = tonumber(string.match(args[1], "^#?(%d+)$") or "")
+	if id and id >= 1 and id <= 4294967295 then return "watch", id end
+	return "usage"
+end
+
+local function watch(src: number, id: number?)
+	if id == nil then
+		if not spectate(src, nil) then notice(src, "You aren't spectating anyone.") end
+		return
+	end
+	local ok, why = spectate(src, id)
+	if not ok then notice(src, "You can't spectate #" .. id .. ": " .. tostring(why) .. ".") end
+end
+
+register_command("spectate", function(src, args)
+	if src == 0 then return print("Use this command in Free Roam.") end
+	if not is_admin(src) then return notice(src, "Only an admin can spectate.") end
+	local what, id = spectate_words(args)
+	if what == "usage" then
+		return notice(src, "Use /spectate #id to watch a player unseen, /spectate to stop.")
+	elseif what == "list" then
+		local list = {}
+		for _, p in players() do
+			if p.id ~= src then table.insert(list, { id = p.id, name = p.name }) end
+		end
+		return net.emit(src, "moderation:spectate_list", list)
+	end
+	watch(src, id)
+end, {restricted=true, help="Watch a player unseen: /spectate #id, /spectate to stop", usage="/spectate [#id | list]",
+	details={"#id: the player to watch, from /players; nobody sees you meanwhile", "nothing: stop, back where you stood",
+		"list: the players, for the Admin page"}, complete={{"list"}}})
+
+net.on("spectate:request", function(src: number, target: any)
+	if not is_admin(src) then return end
+	if target ~= nil and (type(target) ~= "number" or target % 1 ~= 0 or target < 1 or target > 4294967295) then return end
+	watch(src, target)
+end)
+
+on("player_spectate_started", function(admin: number, target: number)
+	local p = player(target)
+	notice(admin, "Spectating #" .. target .. (if p then " " .. p.name else "") .. ". Nobody sees you. /spectate to stop.")
+end)
+
+local ENDED = {
+	stopped = "",
+	left = " (they left)",
+	zone = " (one of you changed zone)",
+	resource = " (the resource that started it stopped)",
+	spectating = " (they began spectating someone)",
+}
+on("player_spectate_stopped", function(admin: number, target: number, why: string)
+	if not player(admin) then return end
+	notice(admin, "Stopped spectating #" .. target .. (ENDED[why] or "") .. ". You are seen again.")
+end)

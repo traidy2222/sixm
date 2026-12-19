@@ -220,6 +220,27 @@ Passengers must exit; drivers must be alone. Old clients or missing updates
 can prevent travel. Retry with a new invite. Normal teleport recovery applies.
 Stop moderation to disable these commands and other moderation tools.
 
+## Spectating a player
+
+An admin watches a player unseen with `/spectate #3`, and stops with
+`/spectate` alone. The F3 Admin page has the same: **List players to
+spectate**, then the player, and **Stop spectating** while you watch.
+
+While you spectate, nobody sees or hears you: the server sends nothing of you
+to other players, and their games drop you as if you went to another zone
+(the player list still shows you). Your camera follows the player, however
+far away, and your mouse still turns it. Your own character can't move,
+fight or get into cars. When it ends you go back to where you stood and are
+seen again.
+
+You can't spectate from a car, yourself, a player in another zone, or a
+player who is spectating someone. It ends by itself when either of you
+leaves, when either of you changes zone (it doesn't follow the player into
+another zone), when the player you watch starts spectating, or when
+moderation stops or restarts. A FiveM script's `NetworkSetInSpectatorMode`
+asks for the same, and only an admin's request is taken. The camera and the
+hidden character have not been checked in the game yet: report what you see.
+
 ## World
 
 | Server command | Arguments | Result |
