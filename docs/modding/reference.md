@@ -888,6 +888,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityMaxSpeed` | `e` | Client. The value this resource last set, else `0.0`, not the model's top speed. | `GetEntityMaxSpeed(e)` |
 | `SetEntityCollision` | `e, toggle, keepPhysics?` | Client. Stores per-resource entity collision state (`false`/`0` disables); does not change game physics or sync. | `SetEntityCollision(e, false, true)` |
 | `GetEntityCollisionDisabled` | `e` | Client. Returns whether collision was disabled for `e` by this resource (`false` if unset). | `GetEntityCollisionDisabled(e)` |
+| `SetEntityAsMissionEntity` | `e, toggle?, unk?` | Client. Marks `e` as a mission entity in this resource (`false`/`0` clears); does not change game persistence or sync. | `SetEntityAsMissionEntity(e, true, true)` |
+| `IsEntityAMissionEntity` | `e` | Client. Returns whether `e` is marked as a mission entity in this resource (`false` if unset). | `IsEntityAMissionEntity(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |

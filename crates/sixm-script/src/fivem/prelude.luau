@@ -2456,6 +2456,17 @@ if game.DeleteEntity then
     if not game.GetEntityCollisionDisabled then
         function GetEntityCollisionDisabled(e)
             return no_collision[e] == true
+    local mission = {}
+    if not game.SetEntityAsMissionEntity then
+        function SetEntityAsMissionEntity(e, value)
+            if e ~= nil and e ~= 0 then
+                mission[e] = (value ~= false and value ~= 0) or nil
+            end
+        end
+    end
+    if not game.IsEntityAMissionEntity then
+        function IsEntityAMissionEntity(e)
+            return mission[e] == true
         end
     end
 end
