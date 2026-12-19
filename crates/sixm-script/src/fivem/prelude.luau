@@ -2362,6 +2362,7 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
     end
     IsPedInAnyHeli = in_kind("IsThisModelAHeli")
     IsPedInAnyPlane = in_kind("IsThisModelAPlane")
+    IsPedInFlyingVehicle = in_kind("IsThisModelAHeli", "IsThisModelAPlane")
     IsPedInAnyBoat = in_kind("IsThisModelABoat", "IsThisModelAJetski")
     if game.GetVehicleClass then
         -- Motorcycles (8) and bicycles (13), as FiveM's classes number them.

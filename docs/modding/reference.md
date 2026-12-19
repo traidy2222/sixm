@@ -906,6 +906,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedOnFoot` | `ped` | Client. Boolean: the ped exists and is in no vehicle. | `IsPedOnFoot(PlayerPedId())` |
 | `IsPedInAnyHeli` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a helicopter, as the game reads the model. False on foot. | `IsPedInAnyHeli(PlayerPedId())` |
 | `IsPedInAnyPlane` | `ped` | Client. The same for a plane. | `IsPedInAnyPlane(PlayerPedId())` |
+| `IsPedInFlyingVehicle` | `ped` | Client. Boolean: the ped's vehicle model is a helicopter or a plane. False on foot. | `IsPedInFlyingVehicle(PlayerPedId())` |
 | `IsPedInAnyBoat` | `ped` | Client. The same for a boat; a jet ski counts. | `IsPedInAnyBoat(PlayerPedId())` |
 | `IsPedOnAnyBike` | `ped` | Client. Boolean: the ped's vehicle is of class 8 (motorcycles) or 13 (bicycles), as `GetVehicleClass` gives it. A model `GetVehicleClass` doesn't know is class 1, so not a bike. | `IsPedOnAnyBike(PlayerPedId())` |
 | `IsPlayerPlaying` | `player` | Client. Boolean: `GetPlayerPed(player)` gives a character and it isn't dead. | `IsPlayerPlaying(PlayerId())` |

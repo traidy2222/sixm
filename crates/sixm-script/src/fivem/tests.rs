@@ -2753,3 +2753,29 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn is_ped_in_flying_vehicle_checks_heli_and_plane_models() {
+    let (vm, _) = vm_with("fly", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            local vehs = { [1] = 10, [2] = 20, [3] = 30 }
+            local models = { [10] = 100, [20] = 200, [30] = 300 }
+            __fivem.game = {
+                GetVehiclePedIsIn = function(ped) return vehs[ped] or 0 end,
+                GetEntityModel = function(e) return models[e] or 0 end,
+                IsThisModelAHeli = function(m) return m == 100 end,
+                IsThisModelAPlane = function(m) return m == 200 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "fly.lua",
+        "GOT = { IsPedInFlyingVehicle(1), IsPedInFlyingVehicle(2), IsPedInFlyingVehicle(3), IsPedInFlyingVehicle(4) }",
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, false]));
+}
