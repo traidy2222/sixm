@@ -2724,6 +2724,18 @@ do
             function GetVehicleNeonLightsColour(veh)
                 local c = neon_rgb[veh]
                 return if c then c[1] else 255, if c then c[2] else 0, if c then c[3] else 255
+    do
+        local xenon = {}
+        if not game.SetVehicleXenonLightsColor then
+            function SetVehicleXenonLightsColor(veh, color_index)
+                if veh ~= nil and veh ~= 0 then
+                    xenon[veh] = math.clamp(math.floor(tonumber(color_index) or 255), -1, 255)
+                end
+            end
+        end
+        if not game.GetVehicleXenonLightsColor then
+            function GetVehicleXenonLightsColor(veh)
+                return if xenon[veh] ~= nil then xenon[veh] else 255
             end
         end
     end

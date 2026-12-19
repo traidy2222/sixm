@@ -964,6 +964,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsVehicleNeonLightEnabled` | `v, index` | Client. Returns whether neon `index` (`0..3`) is enabled in this resource (`false` if unset). | `IsVehicleNeonLightEnabled(v, 0)` |
 | `SetVehicleNeonLightsColour` | `v, r, g, b` | Client. Stores per-resource neon RGB (`0..255`); does not change game rendering or sync. | `SetVehicleNeonLightsColour(v, 0, 255, 128)` |
 | `GetVehicleNeonLightsColour` | `v` | Client. Returns `r, g, b` neon colour stored by this resource (`255, 0, 255` if unset). | `GetVehicleNeonLightsColour(v)` |
+| `SetVehicleXenonLightsColor` | `v, colorIndex` | Client. Stores per-resource xenon colour index (`-1..255`); does not change game rendering or sync. | `SetVehicleXenonLightsColor(v, 8)` |
+| `GetVehicleXenonLightsColor` | `v` | Client. Returns xenon colour index stored by this resource (`255` if unset). | `GetVehicleXenonLightsColor(v)` |
 | `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
 | `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
 | `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |
