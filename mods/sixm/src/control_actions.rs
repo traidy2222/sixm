@@ -88,6 +88,20 @@ mod tests {
         }
     }
 
+    /// The walking trio is what keeps a player from walking (seen in the
+    /// game, docs/modding/reference.md `input.block`): noclip must hold all
+    /// three, and every name it keeps must be one the game has an id for.
+    #[test]
+    fn noclip_keeps_the_walking_controls_and_only_names_with_ids() {
+        for walk in ["input_move_ud", "input_move_lr", "input_move_up_only"] {
+            assert!(STILL_ON_FOOT.contains(&walk), "{walk}");
+        }
+        for name in STILL_ON_FOOT.iter().chain(STILL_IN_CAR) {
+            assert!(action(name).is_some(), "{name}");
+        }
+        assert!(STILL_IN_CAR.contains(&"enter") && STILL_ON_FOOT.contains(&"jump"));
+    }
+
     #[test]
     fn a_name_finds_its_action_in_any_case_and_a_wrong_one_none() {
         assert_eq!(action("Aim"), Some(crate::game_prompt::FOCUS));

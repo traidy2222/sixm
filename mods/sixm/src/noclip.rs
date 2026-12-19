@@ -222,6 +222,48 @@ mod tests {
         assert!(!on());
     }
 
+    /// On a French keyboard the key in W's place is Z: it flies forward, and
+    /// W (in Z's place) does nothing; the game's walk key and noclip's are one.
+    #[test]
+    fn the_keys_fly_by_their_place_on_the_keyboard() {
+        let french = |scan: u32| match scan { 0x11 => 0x5A, 0x1E => 0x51, 0x1F => 0x53, 0x20 => 0x44, _ => 0 };
+        let only = |vk: u32| move |k: u32| k == vk;
+        assert_eq!(super::asked(only(0x5A), french), (1., 0.), "Z in W's place: forward");
+        assert_eq!(super::asked(only(0x57), french), (0., 0.), "the letter W: nothing");
+        assert_eq!(super::asked(only(0x51), french), (0., -1.), "Q in A's place: left");
+        assert_eq!(super::asked(only(0x57), |_| 0), (1., 0.), "the letters where nothing tells");
+        assert_eq!(super::asked(|k| k == 0x53 || k == 0x44, |_| 0), (-1., 1.));
+    }
+
+    #[test]
+    fn one_step_never_outruns_the_world() {
+        use super::{MAX_STEP, Step, WAIT_LONGEST, next};
+        use larp_mod_api::Vector3;
+        use std::time::Duration;
+        let at = Vector3::new(10., 20., 30.);
+        let north = Vector3::new(0., 1., 0.);
+        let none = Duration::ZERO;
+        assert_eq!(next(at, Vector3::default(), 12., 0.016, Some(true), none), Step::Stay, "nothing asked: no move");
+        // A long frame at full speed still goes one short step.
+        let Step::Go(to) = next(at, north, 72., 0.1, Some(true), none) else { panic!("moves") };
+        assert!((to.distance(at) - MAX_STEP).abs() < 1e-4 && to.y > at.y);
+        // Diagonals are no faster than straight on.
+        let Step::Go(to) = next(at, Vector3::new(1., 1., 1.), 12., 0.05, Some(true), none) else { panic!("moves") };
+        assert!((to.distance(at) - 0.6).abs() < 1e-4);
+        // Around us not loaded (or unread): wait for it, up to a while.
+        assert_eq!(next(at, north, 12., 0.016, Some(false), none), Step::Wait);
+        assert_eq!(next(at, north, 12., 0.016, None, Duration::from_millis(500)), Step::Wait);
+        assert!(matches!(next(at, north, 12., 0.016, Some(false), WAIT_LONGEST), Step::Go(_)), "never stuck for good");
+        assert_eq!(next(at, Vector3::new(f32::NAN, 0., 0.), 12., 0.016, Some(true), none), Step::Stay);
+    }
+
+    #[test]
+    fn a_turn_is_the_short_way_round() {
+        assert!((super::turn(359.5, 0.2) - 0.7).abs() < 1e-3);
+        assert!((super::turn(10., 350.) - 20.).abs() < 1e-3);
+        assert!(super::turn(-90., 270.) < 1e-3, "the same heading written two ways");
+    }
+
     #[test]
     fn the_camera_axes_follow_the_game_heading() {
         let (ahead, right) = axes(0., 0.);
