@@ -2996,7 +2996,7 @@ mod tests {
             .count();
         assert_eq!(total_shared, 30, "all shares must be accepted even when looks bucket is empty");
         assert!(
-            with_looks_count <= 25 && with_looks_count >= 20,
+            (20..=25).contains(&with_looks_count),
             "expected ~24 initial looks from bucket, got {with_looks_count}"
         );
         let tail = after.objects.values().find(|o| o.tag == (PARKED_TAG | 39)).unwrap();

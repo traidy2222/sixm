@@ -4434,6 +4434,7 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
 
 /// As [`drive_slot`], passing the server's stored [`larp_net::VehicleLooks`] so
 /// a catalog-validated preset can be requested in the creation call itself.
+#[expect(clippy::too_many_arguments, reason = "Keep the spawn inputs explicit at the vehicle slot boundary")]
 pub(crate) fn drive_slot_with_looks(
     m: &Mod,
     slot: &mut Slot,
@@ -4450,6 +4451,7 @@ pub(crate) fn drive_slot_with_looks(
     // VerifyVehicle deliberately hides its handle from every teardown path.
     if let Some(old) = prior && slot.guid() != prior { crate::far_cars::forget(m, old); }
 }
+#[expect(clippy::too_many_arguments, reason = "The shared slot state machine handles ped and vehicle inputs")]
 fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool,looks:Option<&larp_net::VehicleLooks>){
     let _freeze = crate::Freeze(m, "drive_slot", Instant::now());
     let vehicle = key.is_some();
@@ -5160,6 +5162,7 @@ fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "A replica step takes both its current frame and the owner context")]
 fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>, relation: world::OccupantRelation, contact: Option<crate::pose::grapple::Contact<'_>>, vehicle_looks: Option<&larp_net::VehicleLooks>) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;

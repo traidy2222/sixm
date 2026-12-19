@@ -1271,13 +1271,13 @@ impl Client {
     /// Shares an entity our game has (an NPC): it comes back as
     /// [`Event::Object`], ours, with this `tag`.
     pub fn share(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32) {
-        self.share_person_with_looks(kind, model, pos, heading, tag, None, None);
+        self.share_person_with_looks(kind, model, (pos, heading), tag, None, None);
     }
 
     /// [`Client::share`] with the person's preset key, so the others' copies
     /// are the same person and not whoever their game picks from the model.
     pub fn share_person(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32, preset: Option<u32>) {
-        self.share_person_with_looks(kind, model, pos, heading, tag, preset, None);
+        self.share_person_with_looks(kind, model, (pos, heading), tag, preset, None);
     }
 
     /// As [`Self::share`], carrying an initial [`crate::VehicleLooks`] (typically
@@ -1292,7 +1292,7 @@ impl Client {
         tag: u32,
         looks: Option<crate::VehicleLooks>,
     ) {
-        self.share_person_with_looks(kind, model, pos, heading, tag, None, looks);
+        self.share_person_with_looks(kind, model, (pos, heading), tag, None, looks);
     }
 
     /// As [`Self::share`], carrying both an optional person preset key and an
@@ -1301,8 +1301,7 @@ impl Client {
         &self,
         kind: ObjectKind,
         model: u64,
-        pos: [f32; 3],
-        heading: f32,
+        placement: ([f32; 3], f32),
         tag: u32,
         preset: Option<u32>,
         looks: Option<crate::VehicleLooks>,
@@ -1319,6 +1318,7 @@ impl Client {
             l.for_peer(bits);
             l.checked()
         });
+        let (pos, heading) = placement;
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Share { kind, model, pos, heading, tag, preset, looks }));
     }
 
