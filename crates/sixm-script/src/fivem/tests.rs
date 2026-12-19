@@ -2656,6 +2656,9 @@ fn vehicle_window_tint_set_and_get_clamps_range() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 3, 6]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
