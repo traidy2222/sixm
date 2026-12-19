@@ -297,7 +297,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.8: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.9: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -330,6 +330,46 @@ fn voice_resource_controls_range_and_live_start_stop() {
     a.send_voice(4, vec![0x61, 128]);
     let _ = wait(&b, 350);
     assert_eq!(b.take_voice().len(), 1);
+}
+
+#[test]
+fn voice_resource_reports_mutes_to_target_and_voicemutes() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
+    let server = rt.block_on(start(opts, |_| {})).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let host = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let join = |name| {
+        let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
+        until("joined", || c.view().id.is_some());
+        let _ = wait(&c, 250);
+        c
+    };
+    let (a, b) = (join("alice"), join("bob"));
+    let (a_id, b_id) = (a.view().id.unwrap(), b.view().id.unwrap());
+    a.emit("voice:mutes", vec![json!([b_id, a_id, 999999, 1_000_000_000_000.0])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
+    b.command(&format!("voicemutes {b_id}"));
+    let b_list = wait(&b, 350);
+    assert!(b_list.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("Only admins can use /voicemutes."))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
+    a.emit("voice:mutes", vec![json!([])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("unmuted you"))));
+    let _ = host.console("voicemutes");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("No active voice mutes.")));
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    a.emit("voice:mutes", vec![json!([])]);
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
+    let _ = host.console("voicemutes 1000000000000");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("Usage: /voicemutes [id]")));
 }
 
 /// Another resource puts players on a voice channel by event; a player's
@@ -3725,6 +3765,55 @@ fn player_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
     (sets, gone)
 }
 
+/// `resources` says how much script time each resource takes a second,
+/// once it has run a window: a busy one more than an idle one.
+#[test]
+fn resources_say_their_script_time() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-load-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    for (name, script) in [
+        ("busy", "set_interval(50, function() local t = os.clock() + 0.01 while os.clock() < t do end end)"),
+        ("idle", "set_interval(1000, function() end)"),
+    ] {
+        let dir = own.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+        std::fs::write(dir.join("server.luau"), script).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), |_| {});
+    assert!(!r.console("resources").contains("ms/s"), "nothing before a window");
+    let until = Instant::now() + Duration::from_secs(10);
+    let json = loop {
+        let json: Json = serde_json::from_str(&r.console("resources --json")).unwrap();
+        if json["resources"].as_array().unwrap().iter().all(|x| !x["script_us_per_s"].is_null()) {
+            break json;
+        }
+        assert!(Instant::now() < until, "no figure: {json}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let us = |name: &str| json["resources"].as_array().unwrap().iter().find(|x| x["name"] == name).unwrap()["script_us_per_s"].as_u64().unwrap();
+    // 10 ms every 50 ms is about 200 ms a second; give a slow machine room.
+    assert!(us("busy") > 50_000, "{json}");
+    assert!(us("idle") < us("busy") / 10, "{json}");
+    let text = r.console("resources");
+    assert!(text.lines().any(|l| l.contains("busy") && l.contains("ms/s")), "{text}");
+}
+
 /// Player 0's data is the server's own: every game gets it, a game that
 /// joins later too, and it can't be made private.
 #[test]
@@ -4355,4 +4444,62 @@ fn resources_decide_who_comes_in() {
     assert!(said.contains("[gate] refused \"mallory\" joining"), "{said}");
     drop((alice, mallory, bob, eve, carol, dave, frank, gina));
     drop((host, own));
+}
+
+/// `random.token`: lower-case hex of the bytes asked for, new every call, and
+/// an error for a count it can't give.
+#[test]
+fn random_tokens_are_hex_of_the_size_asked_and_differ() {
+    let vm = Vm::new("tokens", Limits::SERVER, |_| {}).unwrap();
+    random_api(&vm).unwrap();
+    let token = |call: &str| vm.eval(&format!("return {call}")).unwrap().as_str().unwrap().to_owned();
+    for (call, len) in [("random.token()", 32), ("random.token(nil)", 32), ("random.token(1)", 2), ("random.token(8.0)", 16), ("random.token(64)", 128)] {
+        let t = token(call);
+        assert_eq!(t.len(), len, "{call}: {t}");
+        assert!(t.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')), "{call}: {t}");
+    }
+    let seen: HashSet<String> = (0..1000).map(|_| token("random.token()")).collect();
+    assert_eq!(seen.len(), 1000);
+    for bad in ["0", "65", "-1", "1.5", "'16'", "0/0", "math.huge", "{}", "true"] {
+        let e = vm.eval(&format!("return random.token({bad})")).unwrap_err();
+        assert!(e.contains("random.token: give a whole number of bytes from 1 to 64"), "{bad}: {e}");
+    }
+}
+
+/// A server resource has `random.token` from the start, a FiveM one too.
+#[test]
+fn a_server_resource_makes_a_random_token() {
+    let root = std::env::temp_dir().join(format!("sixm-token-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, manifest, script, text) in [
+        ("codes", "resource.toml", "server.luau", "server_scripts = [\"server.luau\"]\n"),
+        ("fxcodes", "fxmanifest.lua", "server.lua", "fx_version 'cerulean'\ngame 'gta5'\nserver_scripts { 'server.lua' }\n"),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(manifest), text).unwrap();
+        let command = if name == "codes" { "register_command(\"code\", function()" } else { "RegisterCommand(\"fxcode\", function()" };
+        std::fs::write(dir.join(script), format!("{command} print(\"{name} \" .. random.token(4)) end)\n")).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    // Loaded first, so a busy machine can't make a command miss its 2 s answer.
+    let till = Instant::now() + Duration::from_secs(30);
+    while r.console("resources") == "(no answer)" {
+        assert!(Instant::now() < till, "the resources never answered");
+    }
+    for command in ["code", "fxcode"] {
+        assert_ne!(r.console(command), "(no answer)", "{command}");
+    }
+    let said = lines.lock().unwrap().join("\n");
+    for name in ["codes", "fxcodes"] {
+        let code = said.split(&format!("[{name}] {name} ")).nth(1).map(|s| &s[..s.find('\n').unwrap_or(s.len())]);
+        assert!(code.is_some_and(|c| c.len() == 8 && c.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())), "{name}: {said}");
+    }
+    drop(r);
+    let _ = std::fs::remove_dir_all(root);
 }

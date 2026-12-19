@@ -104,6 +104,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `fluxer`, `pos=
 | `execute` | `line` | Void. Queues a resource console line as source 0. Never forward untrusted text. | `execute("resources")` |
 | `store.get` | `key` | Stored JSON value or nil. String key local to this resource. | `store.get("count")` |
 | `store.set` | `key, value` | Void. Queues a rewrite of `store.json`. Nil removes the key. If the store cannot be encoded or would exceed 4 MiB of JSON, the call raises an error and leaves the store unchanged. A disk error reports an earlier write. The new value is already queued for retry. | `store.set("count", 2)` |
+| `random.token` | `bytes?` | Lower-case hex text of `bytes` random bytes (1 to 64, default 16, so 32 characters) from the system's secure random source. Use it, not `math.random`, for anything nobody may guess: a one-time code, a link or invite code, an OAuth `state`. Server only: a player's game can't keep a secret. Any other `bytes`, or a system that can't give random numbers, raises an error that starts with `random.token:`. Absent on older servers: check `if random then`. | `random.token()` |
 | `give_weapon` | `id, name` | Void. Queue a server-only request for the optional weapons resource. Same recipient permissions, rate and matching as /weapon. No delivery receipt. | `give_weapon(id, "pistol")` |
 | `take_weapon` | `id, hash` | Void. Queue a server-only request for the optional weapons resource to take one weapon from a player: their game is asked to run `weapon.remove(hash)` and the answer comes back on `weapons:taken`. Not limited by the player's admin status or the resource's `access` setting (those are about who may be given equipment), so only call it for what your server decides. Pistols are not taken yet (FasterMP's `weapon.remove` puts a pistol away and still answers true), so `ok` is not proof for a pistol. `hash` is as `player(id).weapon` and `weapon.current` give it (up to 8 hex digits, any case); anything else is reported as `not a weapon`. It takes only a weapon from that one player and does not look at whose it was: their own go too, and nothing gives them back. One take per player at a time: a call made while the last is waiting is answered `busy` at once and asks nobody, so calling it every tick sends their game one message at a time. | `take_weapon(id, "362c337e")` |
 | `maps.read` | `path` | Text of a map file this resource declares, or nil. | `maps.read("maps/yard.map.json")` |
@@ -364,7 +365,7 @@ The functions down to `race.world` are limited to the named resources. The rest 
 | `voice.wideband` | none | Void. Windows `voice` only; flags wideband support. | `voice.wideband()` |
 | `voice.settings` | none | Void. Windows `voice` only; opens settings. | `voice.settings()` |
 | `voice.talking` | `id?` | Windows `voice` only. Boolean: that player (yourself without `id`) talked a moment ago; false for someone you muted or without voice. | `voice.talking(3)` |
-| `voice.mutes` | none | Windows `roster` only. Sorted muted ID list, nil without voice. | `voice.mutes()` |
+| `voice.mutes` | none | Windows `roster` and `voice` only. Sorted muted ID list, nil without voice. | `voice.mutes()` |
 | `voice.mute` | `id, muted` | Windows `roster` only. Boolean success; requires voice and a player in view. Session only. | `voice.mute(id, true)` |
 | `chat.show_ids` | none | Only `chat`. Boolean: the player ticked Settings > Players > Show player IDs in chat. Read it each draw; older games lack it. | `chat.show_ids()` |
 | `chat.filter_swearing` | none | Only `chat`. Boolean: the player turned on Settings > Players > Filter swear words in chat (also in General, under Text chat). Read it each draw; older games lack it. | `chat.filter_swearing()` |
@@ -668,6 +669,8 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `GetHeadingFromVector_2d` | `dx, dy` | GTA heading in degrees `[0, 360)` for a 2D direction (`0` = north/+Y). Safe every frame. | `GetHeadingFromVector_2d(-1,0)` |
 | `GetAngleBetween_2dVectors` | `x1, y1, x2, y2` | Angle in degrees `[0, 180]` between two 2D vectors (`0` if either is zero). Safe every frame. | `GetAngleBetween_2dVectors(1,0,0,1)` |
 | `IsPointInAngledArea` | `x, y, z, x1, y1, z1, x2, y2, z2, width, debug?, includeZ?` | True if `(x, y, z)` lies inside the angled box defined by centerline `(x1, y1, z1)-(x2, y2, z2)` and `width`. | `IsPointInAngledArea(1,1,5,0,0,0,4,4,10,2,false,true)` |
+| `IsEntityAtCoord` | `e, x, y, z, xSize, ySize, zSize, ...` | True if `GetEntityCoords(e)` is within `±(xSize, ySize, zSize)` of `(x, y, z)`. | `IsEntityAtCoord(ped, 10, 20, 30, 2, 2, 2)` |
+| `IsEntityInArea` | `e, x1, y1, z1, x2, y2, z2, ...` | True if `GetEntityCoords(e)` lies inside the axis-aligned box `(x1, y1, z1)-(x2, y2, z2)`. | `IsEntityInArea(ped, 0, 0, 0, 10, 10, 10)` |
 | `GetRandomIntInRange` | `a, b` | Whole number from `a` up to but not including `b`; fractions in `a` and `b` are cut off. `b <= a` gives `a`. A non-number argument raises an error. | `GetRandomIntInRange(1,7)` |
 | `GetRandomFloatInRange` | `a, b` | Number from `a` up to but not including `b`. `b <= a` gives `a`. A non-number argument raises an error. | `GetRandomFloatInRange(0,1)` |
 | `PerformHttpRequest` | `url, cb?, method?, data?, headers?, options?` | Void. On the server with `[network]` in server.toml: `http.request` with these (`data` "" sends no body), and `cb(status, body, headers, err)` runs in a thread; status 0 when the request was refused or failed, and without `[network]` (then `err` says `network off`). In a player's game always `cb(0, nil, {})`. `options.followLocation = false` follows no redirect. Left out or true, only redirects to the same origin are followed, unlike FiveM: give `options.redirect = "follow"` for another origin (see `http.request`). Same limits as `http.request`. | `PerformHttpRequest(url,fn,"POST",json.encode(t),{["Content-Type"]="application/json"})` |
@@ -749,6 +752,10 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `GetPedInVehicleSeat` | `veh, seat` | Server. For seat -1, the ped of the player driving that shared car, else 0: the server keeps no other seat numbers. | `GetPedInVehicleSeat(veh, -1)` |
 | `GetAllVehicles` | none | Server. Every shared car, all zones, as entities: a snapshot from `objects`, so not every tick. | `for _, v in ipairs(GetAllVehicles()) do end` |
 | `GetAllPeds` | none | Server. Every player's ped. The game's own people are not entities here. | `GetAllPeds()` |
+| `GetEntityModel` | `e` | Server. Low-53-bit model token of a shared car parsed from the 16-hex-digit `object(id).model` string (matching the client token), or `0` if unknown. | `GetEntityModel(veh)` |
+| `IsEntityAVehicle` | `e` | Server. True if `e` is a shared car. | `IsEntityAVehicle(e)` |
+| `IsEntityAPed` | `e` | Server. True if `e` is a player's ped. | `IsEntityAPed(e)` |
+| `IsEntityAnObject` | `e` | Server. Always `false` (server has no client objects). | `IsEntityAnObject(e)` |
 | `DeleteEntity` | `e` | Server. Takes a shared car away (`remove_object`); other entities are left. | `DeleteEntity(veh)` |
 | `SetPlayerRoutingBucket` | `id, bucket` | Void. `set_zone(id, bucket)`: players in one zone see and hear only each other. Nobody for an id that is no player. A bucket that is no whole number from 0 raises, and nobody moves. | `SetPlayerRoutingBucket(id, 5)` |
 | `GetPlayerRoutingBucket` | `id` | The player's zone, 0 for no such player. | `GetPlayerRoutingBucket(id)` |
@@ -866,8 +873,18 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityPitch` | `e` | Rotation x in degrees. | `GetEntityPitch(e)` |
 | `GetEntityRoll` | `e` | Rotation y in degrees. | `GetEntityRoll(e)` |
 | `GetEntitySpeed` | `e` | Scalar game speed. | `GetEntitySpeed(e)` |
+| `GetEntitySpeedVector` | `e, relative?` | Client. World velocity vector3, or local `(right, forward, up)` speed vector3 when `relative` is true. | `GetEntitySpeedVector(e,true)` |
 | `GetEntityVelocity` | `e` | Velocity vector3. | `GetEntityVelocity(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
+| `GetEntityForwardX` | `e` | Client. X component of `GetEntityForwardVector(e)`. | `GetEntityForwardX(e)` |
+| `GetEntityForwardY` | `e` | Client. Y component of `GetEntityForwardVector(e)`. | `GetEntityForwardY(e)` |
+| `GetEntityUprightValue` | `e` | Client. `cos(pitch) * cos(roll)` in `[-1, 1]` from `GetEntityPitch` and `GetEntityRoll` (`0` if missing). | `GetEntityUprightValue(veh)` |
+| `IsEntityUpright` | `e, angle?` | Client. Boolean: entity's upright value is at least `cos(angle)` (default `90`). | `IsEntityUpright(veh, 45.0)` |
+| `IsEntityUpsidedown` | `e` | Client. Boolean: `GetEntityUprightValue(e) < 0`. | `IsEntityUpsidedown(veh)` |
+| `GetClosestObjectOfType` | `x, y, z, radius, modelHash, isMission?, p6?, p7?` | Client. Closest object handle within `radius` (matching `modelHash` when nonzero), or `0`. Always `0` in the game for now (the `CObject` pool is empty). | `GetClosestObjectOfType(0,0,0,5.0,123,false,false,false)` |
+| `GetClosestVehicle` | `x, y, z, radius, modelHash?, flags?` | Client. Closest vehicle handle within `radius` (optionally matching `modelHash`), or `0`. | `GetClosestVehicle(0,0,0,10.0,0,70)` |
+| `GetClosestPed` | `x, y, z, radius, ...` | Client. `found, ped` for the closest ped in `CPed` pool within `radius` (skipping `PlayerPedId()`), or `false, 0`. | `GetClosestPed(0,0,0,10.0)` |
+| `GetEntityPopulationType` | `e` | Client. Always `7` (mission/script) when `DoesEntityExist(e)` (or `e ~= 0` if unavailable), else `0`. | `GetEntityPopulationType(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
 | `IsEntityDead` | `e, ignored?` | Boolean dead flag. | `IsEntityDead(e,false)` |
@@ -876,8 +893,11 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityMatrix` | `e` | Four vector3s: `forward`, `right`, `up`, `position`. | `GetEntityMatrix(e)` |
 | `HasEntityClearLosToEntity` | `a, b, flags?` | Boolean visibility, flags default 17. | `HasEntityClearLosToEntity(a,b,17)` |
 | `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
+| `IsEntityPositionFrozen` | `entity` | Client. True if `entity` is frozen by this resource (or via host `IsEntityPositionFrozen`). | `IsEntityPositionFrozen(PlayerPedId())` |
 | `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
 | `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
+| `SetPedToRagdoll` | `ped, time1, ...` | Client. Your own character only: `ped.ragdoll` with `time1` clamped to `250..10000` ms. Returns boolean; another ped is ignored (said once in the console). | `SetPedToRagdoll(PlayerPedId(), 1500, 1500, 0, false, false, false)` |
+| `SetPedToRagdollWithFall` | `ped, time, time2, type, x, y, z, ...` | Client. As `SetPedToRagdoll`, adding `opts.push = {x, y, z}` (clamped to 40 m/s total) when a non-zero finite vector is given (non-finite push is treated as no push). | `SetPedToRagdollWithFall(PlayerPedId(), 1500, 1500, 1, 0, 6, 2)` |
 
 #### Players and peds
 
@@ -890,6 +910,9 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsEntityAPed` | `e` | Boolean test for named entity type. | `IsEntityAPed(e)` |
 | `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
 | `IsPedDeadOrDying` | `ped, ignored?` | Client. Boolean: the game's dead-or-dying for a ped (false for anything else or a handle that is gone); where the mod does not give it, `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(), true)` |
+| `IsPedFatallyInjured` | `ped` | Client. Boolean: `IsPedDeadOrDying(ped, true)` (falls back to `IsEntityDead`). | `IsPedFatallyInjured(PlayerPedId())` |
+| `IsPedStopped` | `ped` | Client. Boolean: existing ped whose `GetEntitySpeed` is below `0.05` m/s. | `IsPedStopped(PlayerPedId())` |
+| `IsPedInModel` | `ped, model` | Client. Boolean: existing ped sitting in a vehicle whose `GetEntityModel` matches `model` (number or name via `GetHashKey`). False on foot. | `IsPedInModel(PlayerPedId(), GetHashKey("police"))` |
 | `IsPedRagdoll` | `ped` | Boolean: the ped is ragdolled (knocked over, falling). | `IsPedRagdoll(PlayerPedId())` |
 | `IsPedMale` | `ped` | Boolean: the game's male flag for a ped's model. | `IsPedMale(ped)` |
 | `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
@@ -924,6 +947,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedInAnyHeli` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a helicopter, as the game reads the model. False on foot. | `IsPedInAnyHeli(PlayerPedId())` |
 | `IsPedInAnyPlane` | `ped` | Client. The same for a plane. | `IsPedInAnyPlane(PlayerPedId())` |
 | `IsPedInAnyBoat` | `ped` | Client. The same for a boat; a jet ski counts. | `IsPedInAnyBoat(PlayerPedId())` |
+| `IsPedInFlyingVehicle` | `ped` | Client. Boolean: the ped's vehicle model is a helicopter or a plane. False on foot. | `IsPedInFlyingVehicle(PlayerPedId())` |
+| `IsPedInAnyCar` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a car, via `IsThisModelACar`. False on foot. | `IsPedInAnyCar(PlayerPedId())` |
 | `IsPedOnAnyBike` | `ped` | Client. Boolean: the ped's vehicle is of class 8 (motorcycles) or 13 (bicycles), as `GetVehicleClass` gives it. A model `GetVehicleClass` doesn't know is class 1, so not a bike. | `IsPedOnAnyBike(PlayerPedId())` |
 | `GetPedCauseOfDeath` | `ped` | Client. For `PlayerPedId()`, the weapon number of your last death (`own_died`'s `weapon`, 0 when unknown) until you are up again (`own_respawned`); 0 for any other ped and while alive. | `GetPedCauseOfDeath(PlayerPedId())` |
 | `GetPedSourceOfDeath` | `ped` | Client. For `PlayerPedId()`, the killer's character (`GetPlayerPed` of `own_died`'s `killer`) after your last death, until you are up again; 0 with no killer, for any other ped and while alive. | `GetPedSourceOfDeath(PlayerPedId())` |
@@ -931,6 +956,9 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
 | `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
+| `SetVehicleDirtLevel` | `veh, level` | Client. Does nothing in the game (said once in the console); only remembers `0.0..15.0` per resource for `GetVehicleDirtLevel`. | `SetVehicleDirtLevel(veh,0.0)` |
+| `GetVehicleDirtLevel` | `veh` | Client. Returns what `SetVehicleDirtLevel` stored in this resource (`0.0` if unset), not the game's dirt level. | `GetVehicleDirtLevel(veh)` |
+| `SetVehicleBodyHealth` | `veh, health` | Client. Void. Does nothing (said once in the console): `GetVehicleBodyHealth` is not changed; use `SetVehicleFixed` to repair. | `SetVehicleBodyHealth(veh, 1000.0)` |
 | `SetVehicleDoorOpen` | `veh, door, loose?, instantly?` | Client. `car.door` with FiveM's numbering, 0 front left, 1 front right, 2 rear left, 3 rear right, 4 hood, 5 boot: for the car you are in, or a shared car by its network ID (`VehToNet`), with `car.door`'s rules (yours to set). Another car is left, said once in the console. | `SetVehicleDoorOpen(veh, 5, false, false)` |
 | `SetVehicleDoorShut` | `veh, door, instantly?` | Client. As `SetVehicleDoorOpen`, shut. | `SetVehicleDoorShut(veh, 5, false)` |
 | `SetVehicleDoorsShut` | `veh, instantly?` | Client. Shuts all six, as `SetVehicleDoorShut`. | `SetVehicleDoorsShut(veh, true)` |
@@ -950,9 +978,35 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleClass` | `v` | List estimate, unknown model 1, no model 0. | `GetVehicleClass(v)` |
 | `GetVehicleNumberPlateText` | `v` | Fixed empty string. | `GetVehicleNumberPlateText(v)` |
 | `GetVehicleNumberPlateTextIndex` | `v` | Fixed 0. | `GetVehicleNumberPlateTextIndex(v)` |
+| `SetVehicleNumberPlateTextIndex` | `v, index` | Client. Void. Does nothing: plate index is not changed and `GetVehicleNumberPlateTextIndex` returns `0`. | `SetVehicleNumberPlateTextIndex(v, 1)` |
 | `GetVehicleFuelLevel` | `v` | Local resource value for a known car, starts at 100; returns 0 for an invalid handle. Not engine fuel. | `GetVehicleFuelLevel(v)` |
 | `SetVehicleFuelLevel` | `v, level` | Updates this resource's value, clamped to 0-100; no wire update or fuel consumption. | `SetVehicleFuelLevel(v, 42.5)` |
 | `IsVehiclePreviouslyOwnedByPlayer` | `v` | Fixed false. | `IsVehiclePreviouslyOwnedByPlayer(v)` |
+| `SetVehicleHasBeenOwnedByPlayer` | `v, owned` | Client. Void. Does nothing: `IsVehiclePreviouslyOwnedByPlayer` remains `false`. | `SetVehicleHasBeenOwnedByPlayer(v, true)` |
+| `SetVehicleColours` | `v, primary, secondary` | Client. Stores per-resource vehicle primary/secondary colour indices (`0` default); does not change game rendering or sync. | `SetVehicleColours(v, 12, 0)` |
+| `GetVehicleColours` | `v` | Client. Returns `primary, secondary` colour indices stored by this resource (`0, 0` if unset). | `GetVehicleColours(v)` |
+| `SetVehicleExtraColours` | `v, pearl, wheel` | Client. Stores per-resource pearlescent/wheel colour indices (`0` default); does not change game rendering or sync. | `SetVehicleExtraColours(v, 5, 112)` |
+| `GetVehicleExtraColours` | `v` | Client. Returns `pearl, wheel` colour indices stored by this resource (`0, 0` if unset). | `GetVehicleExtraColours(v)` |
+| `SetVehicleWindowTint` | `v, tint` | Client. Stores per-resource window tint (`0..6`); does not change game rendering or sync. | `SetVehicleWindowTint(v, 1)` |
+| `GetVehicleWindowTint` | `v` | Client. Returns window tint stored by this resource (`0` if unset). | `GetVehicleWindowTint(v)` |
+| `SetVehicleWheelType` | `v, wheelType` | Client. Stores per-resource wheel type (`0..12`); does not change game rendering or sync. | `SetVehicleWheelType(v, 7)` |
+| `GetVehicleWheelType` | `v` | Client. Returns wheel type stored by this resource (`0` if unset). | `GetVehicleWheelType(v)` |
+| `SetVehicleModKit` | `v, kit` | Client. Stores per-resource mod kit index; does not change game rendering or sync. | `SetVehicleModKit(v, 0)` |
+| `SetVehicleMod` | `v, modType, modIndex, customTires?` | Client. Stores per-resource mod index for `modType`; does not change game rendering or sync. | `SetVehicleMod(v, 11, 2, false)` |
+| `GetVehicleMod` | `v, modType` | Client. Returns mod index stored by this resource (`-1` if unset). | `GetVehicleMod(v, 11)` |
+| `GetNumVehicleMods` | `v, modType` | Client. Returns `0` (mod counts unavailable without game native). | `GetNumVehicleMods(v, 11)` |
+| `ToggleVehicleMod` | `v, modType, toggle` | Client. Stores per-resource toggle mod state (e.g. turbo `18`); does not change game rendering or sync. | `ToggleVehicleMod(v, 18, true)` |
+| `IsToggleModOn` | `v, modType` | Client. Returns whether toggle mod `modType` is enabled in this resource (`false` if unset). | `IsToggleModOn(v, 18)` |
+| `SetVehicleLivery` | `v, livery` | Client. Stores per-resource vehicle livery index (`-1` default); does not change game rendering or sync. | `SetVehicleLivery(v, 2)` |
+| `GetVehicleLivery` | `v` | Client. Returns livery index stored by this resource (`-1` if unset). | `GetVehicleLivery(v)` |
+| `SetVehicleNeonLightEnabled` | `v, index, toggle` | Client. Stores per-resource neon side state (`0..3`); does not change game rendering or sync. | `SetVehicleNeonLightEnabled(v, 0, true)` |
+| `IsVehicleNeonLightEnabled` | `v, index` | Client. Returns whether neon `index` (`0..3`) is enabled in this resource (`false` if unset). | `IsVehicleNeonLightEnabled(v, 0)` |
+| `SetVehicleNeonLightsColour` | `v, r, g, b` | Client. Stores per-resource neon RGB (`0..255`); does not change game rendering or sync. | `SetVehicleNeonLightsColour(v, 0, 255, 128)` |
+| `GetVehicleNeonLightsColour` | `v` | Client. Returns `r, g, b` neon colour stored by this resource (`255, 0, 255` if unset). | `GetVehicleNeonLightsColour(v)` |
+| `SetVehicleXenonLightsColor` | `v, colorIndex` | Client. Stores per-resource xenon colour index (`-1..255`); does not change game rendering or sync. | `SetVehicleXenonLightsColor(v, 8)` |
+| `GetVehicleXenonLightsColor` | `v` | Client. Returns xenon colour index stored by this resource (`255` if unset). | `GetVehicleXenonLightsColor(v)` |
+| `SetVehicleTyreSmokeColor` | `v, r, g, b` | Client. Stores per-resource tyre smoke RGB (`0..255`); does not change game rendering or sync. | `SetVehicleTyreSmokeColor(v, 255, 0, 0)` |
+| `GetVehicleTyreSmokeColor` | `v` | Client. Returns `r, g, b` tyre smoke colour stored by this resource (`255, 255, 255` if unset). | `GetVehicleTyreSmokeColor(v)` |
 | `FindFirstVehicle` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstVehicle()` |
 | `FindNextVehicle` | `h` | Boolean and next handle, false and 0 when exhausted. | `FindNextVehicle(h)` |
 | `EndFindVehicle` | `h` | Void. Discard cursor. | `EndFindVehicle(h)` |

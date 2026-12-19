@@ -687,6 +687,8 @@ struct Running {
     picks: BTreeMap<String, u64>,
     /// This running copy's number, for what it holds in [`Host::limits`].
     owner: u64,
+    /// Its scripts' time per second, for `resources`.
+    load: std::cell::Cell<sixm_script::Load>,
 }
 
 struct Host {
@@ -1426,6 +1428,9 @@ impl Host {
                 for e in r.vm.tick() {
                     (self.log)(format!("[{name}] error: {e}"));
                 }
+                let mut load = r.load.get();
+                load.sample(&r.vm);
+                r.load.set(load);
             }
             self.do_later();
             self.joins.borrow_mut().sweep();
@@ -1832,6 +1837,8 @@ impl Host {
                         "running": r.is_some(),
                         "version": r.map_or("", |r| r.manifest.version.as_str()),
                         "kib": r.map(|r| r.vm.memory() / 1024),
+                        // Script time per second, in microseconds: null until measured.
+                        "script_us_per_s": r.and_then(|r| r.load.get().per_second()).map(|d| d.as_micros() as u64),
                     })
                 }).collect();
                 serde_json::json!({"sixm_status": 1, "resources": resources}).to_string()
@@ -1842,10 +1849,11 @@ impl Host {
                     .iter()
                     .map(|(name, auto)| match self.running.get(name) {
                         Some(r) => format!(
-                            "  {name} {}: running{}, {} KiB{}, {}",
+                            "  {name} {}: running{}, {} KiB{}{}, {}",
                             r.manifest.version,
                             if r.has_client { ", sent to players" } else { "" },
                             r.vm.memory() / 1024,
+                            r.load.get().per_second().map_or(String::new(), |d| format!(", scripts {:.1} ms/s", d.as_secs_f64() * 1e3)),
                             if r.manifest.description.is_empty() { String::new() } else { format!(" ({})", r.manifest.description) },
                             r.lease.report()
                         ),
@@ -1947,6 +1955,7 @@ impl Host {
             let db = self.db.bind(&vm)?;
             let net = self.net.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
+            random_api(&vm)?;
             if name == "weapons" {
                 vm.set("weapon_list", read(&dir, "weapons.txt")?)?;
             }
@@ -1993,6 +2002,7 @@ impl Host {
                 db,
                 net,
                 lease,
+                load: std::cell::Cell::new(sixm_script::Load::new(&vm)),
                 vm: std::rc::Rc::new(vm),
                 manifest,
                 has_client,
@@ -2618,6 +2628,23 @@ fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
         crate::store::write(&file, text).map_err(|e| mlua::Error::runtime(format!("store.json: {e}")))
     };
     vm.function("store", "set", set)
+}
+
+/// `random.token(bytes?)`: that many bytes (1 to 64, 16 by default) from the
+/// system's secure random source, as lower-case hex. `math.random` can be
+/// guessed; this is for codes nobody should guess.
+fn random_api(vm: &Vm) -> Result<(), String> {
+    vm.function("random", "token", |_, bytes: Value| {
+        let n = match bytes {
+            Value::Nil => 16,
+            v => whole(&v)
+                .filter(|n| (1..=64).contains(n))
+                .ok_or_else(|| mlua::Error::runtime("random.token: give a whole number of bytes from 1 to 64"))?,
+        } as usize;
+        let mut buf = [0u8; 64];
+        getrandom::fill(&mut buf[..n]).map_err(|e| mlua::Error::runtime(format!("random.token: no random numbers ({e})")))?;
+        Ok(buf[..n].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    })
 }
 
 /// A shared object for `objects()`. The model is text: a Lua number can't
