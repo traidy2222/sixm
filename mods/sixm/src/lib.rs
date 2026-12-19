@@ -937,7 +937,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "players" => Ok(net::players()),
         "serverradio" => server_radio::command(m, w.next()),
         "sounds" => stream_sounds::command(m, &w.collect::<Vec<_>>()),
-        "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
+        "voice" if resources::voice_running() => voice::command(m, w.next(), w.next(), w.next()),
         "voice" => Err("This server isn't running the voice resource.".into()),
         "tp" => {
             let who = w.collect::<Vec<_>>().join(" ");

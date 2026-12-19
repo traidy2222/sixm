@@ -367,6 +367,7 @@ The functions down to `race.world` are limited to the named resources. The rest 
 | `voice.talking` | `id?` | Windows `voice` only. Boolean: that player (yourself without `id`) talked a moment ago; false for someone you muted or without voice. | `voice.talking(3)` |
 | `voice.mutes` | none | Windows `roster` and `voice` only. Sorted muted ID list, nil without voice. | `voice.mutes()` |
 | `voice.mute` | `id, muted` | Windows `roster` only. Boolean success; requires voice and a player in view. Session only. | `voice.mute(id, true)` |
+| `voice.volume` | `id, level?` | Windows `roster` only. How loud this player hears one other, for them alone: `level` 0 to 2 (1 as sent; raises outside, or on a non-number). With a level, boolean success as `voice.mute`; without, reads it (nil without voice or the player). Session only; a mute still wins. | `voice.volume(id, 0.3)` |
 | `chat.show_ids` | none | Only `chat`. Boolean: the player ticked Settings > Players > Show player IDs in chat. Read it each draw; older games lack it. | `chat.show_ids()` |
 | `chat.filter_swearing` | none | Only `chat`. Boolean: the player turned on Settings > Players > Filter swear words in chat (also in General, under Text chat). Read it each draw; older games lack it. | `chat.filter_swearing()` |
 | `chat.masked` | `text` | Only `chat`. String: `text` with swearing starred out but for its first letter (`f***`) and slurs starred out whole, whatever the setting. Only this player's screen should show it; older games lack it. | `chat.masked(line)` |
