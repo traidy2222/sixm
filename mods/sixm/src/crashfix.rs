@@ -9,6 +9,9 @@
 //! mod is reloaded; it is made only over the exact bytes it expects.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use larp_mod_api::Mod;
 use crate::native_guards as guards;
@@ -92,6 +95,194 @@ fn flip(call_at: usize, after: usize, stop: usize) -> Vec<u8> {
     v.extend_from_slice(&jump(call_at)); // to the title's call [rax]
     v.extend_from_slice(&jump(after)); // skip:
     v
+}
+
+/// A ped teardown helper (`title+0x20EAF0`, reached from `0x9487D0 -> 0x948820 ->
+/// 0xA8FAF0 -> 0xA8FBD0 -> ... -> 0x20E8C0` during task abort / `SET_ENTITY_COORDS`
+/// and ped/component destruction) writes a link pointer at `[owner+0x88]` via
+/// `0x50E0BE0` on entry and clears it via `0x50E0BD0` on exit, with no null check on
+/// `owner = [r14+0x20]` in either function. Observed 2026-12-19 on a remote NPC ped
+/// copy seated in a vehicle: AV writing `0x88` at `title+0x50E0BEB` with `rcx=0`
+/// during `SET_ENTITY_COORDS`; the host's SEH unwind stopped `0xA8F830` after
+/// `0xA8FBD0` installed the base vtable (`0x14647B528`, slot `+0x10 == 0`) and before
+/// `[ped_comp+0x6E70]` was cleared, so a worker thread jumped to `0x0` two seconds
+/// later (`4ECF990.2570D6E.47EE29`).
+///
+/// Site 1 (`0x20EAFE`, 16 bytes): `mov rcx,[rdx+20h]; mov rsi,rdx; lea rdx,[rdi+28h]; call 0x50E0BE0`.
+const TEARDOWN_SET_AT: usize = 0x20_EAFE;
+const TEARDOWN_SET_BYTES: [u8; 16] = [
+    0x48, 0x8B, 0x4A, 0x20, 0x48, 0x89, 0xD6, 0x48, 0x8D, 0x57, 0x28, 0xE8, 0xD2, 0x20, 0xED, 0x04,
+];
+const TEARDOWN_SET_HELPER: usize = 0x50E_0BE0;
+/// `lea rax,[rdx+8]; test rdx,rdx; cmove rax,rdx; mov [rcx+88h],rax; ret`.
+const TEARDOWN_SET_HELPER_BYTES: [u8; 19] = [
+    0x48, 0x8D, 0x42, 0x08, 0x48, 0x85, 0xD2, 0x48, 0x0F, 0x44, 0xC2,
+    0x48, 0x89, 0x81, 0x88, 0x00, 0x00, 0x00, 0xC3,
+];
+/// Site 2 (`0x20EB98`, 20 bytes, also targeted at its exact start by `je` at `0x20EBD7`):
+/// `mov rcx,[rsi+20h]; add rsp,20h; pop rbx; pop rdi; pop rsi; pop r14; pop r15; jmp 0x50E0BD0`.
+const TEARDOWN_CLEAR_AT: usize = 0x20_EB98;
+const TEARDOWN_CLEAR_BYTES: [u8; 20] = [
+    0x48, 0x8B, 0x4E, 0x20, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F,
+    0x5E, 0x41, 0x5E, 0x41, 0x5F, 0xE9, 0x24, 0x20, 0xED, 0x04,
+];
+const TEARDOWN_CLEAR_HELPER: usize = 0x50E_0BD0;
+/// `mov qword [rcx+88h],0; ret`.
+const TEARDOWN_CLEAR_HELPER_BYTES: [u8; 12] = [
+    0x48, 0xC7, 0x81, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC3,
+];
+/// Separate 64-byte cache lines in a process-lifetime RW page so stubs remain valid
+/// after mod reload and worker threads do not share a cache line on increment.
+const TEARDOWN_COUNTER_STRIDE: usize = 64;
+const TEARDOWN_LOG_EVERY: Duration = Duration::from_secs(1);
+
+static TEARDOWN_COUNTERS: AtomicUsize = AtomicUsize::new(0);
+static TEARDOWN_REPORTED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TEARDOWN_LOG_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Site 1 stub: saves `rsi = rdx`, loads `rcx = [rdx+20h]`, and calls `helper`
+/// (`0x50E0BE0`) with `rdx = [rdi+28h]` only when `rcx != 0`; otherwise atomically
+/// increments `null_count`. Both paths jump to `resume` (`0x20EB0E`).
+fn teardown_set(resume: usize, helper: usize, null_count: usize) -> Vec<u8> {
+    let mut v = vec![
+        0x48, 0x89, 0xD6, // mov rsi, rdx
+        0x48, 0x8B, 0x4A, 0x20, // mov rcx, [rdx+20h]
+        0x48, 0x85, 0xC9, // test rcx, rcx
+        0x74, 0, // jz null_path
+    ];
+    let jz = v.len() - 1;
+    v.extend_from_slice(&[0x48, 0x8D, 0x57, 0x28]); // lea rdx, [rdi+28h]
+    // Indirect call preserving the caller's 32-byte shadow space and stack alignment.
+    v.extend_from_slice(&[0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08]);
+    v.extend_from_slice(&(helper as u64).to_le_bytes());
+    v.extend_from_slice(&jump(resume));
+    let null_path = v.len();
+    v[jz] = u8::try_from(null_path - (jz + 1)).expect("short guard branch");
+    v.extend_from_slice(&[0x48, 0xB8]); // mov rax, null_count
+    v.extend_from_slice(&(null_count as u64).to_le_bytes());
+    v.extend_from_slice(&[0xF0, 0x48, 0xFF, 0x00]); // lock inc qword [rax]
+    v.extend_from_slice(&jump(resume));
+    v
+}
+
+/// Site 2 stub: runs the exact epilogue (`mov rcx,[rsi+20h]; add rsp,20h; pop ...`)
+/// and tail-jumps to `helper` (`0x50E0BD0`) only when `rcx != 0`; otherwise
+/// atomically increments `null_count` and returns.
+fn teardown_clear(helper: usize, null_count: usize) -> Vec<u8> {
+    let mut v = TEARDOWN_CLEAR_BYTES[..15].to_vec();
+    v.extend_from_slice(&[
+        0x48, 0x85, 0xC9, // test rcx, rcx
+        0x74, 0, // jz null_path
+    ]);
+    let jz = v.len() - 1;
+    v.extend_from_slice(&jump(helper));
+    let null_path = v.len();
+    v[jz] = u8::try_from(null_path - (jz + 1)).expect("short guard branch");
+    v.extend_from_slice(&[0x48, 0xB8]); // mov rax, null_count
+    v.extend_from_slice(&(null_count as u64).to_le_bytes());
+    v.extend_from_slice(&[0xF0, 0x48, 0xFF, 0x00]); // lock inc qword [rax]
+    v.push(0xC3); // ret
+    v
+}
+
+fn apply_teardown_link(m: &Mod, base: usize) {
+    let set_now = code(base + TEARDOWN_SET_AT, TEARDOWN_SET_BYTES.len());
+    let clear_now = code(base + TEARDOWN_CLEAR_AT, TEARDOWN_CLEAR_BYTES.len());
+    if set_now.is_empty() || clear_now.is_empty() {
+        return m.log("crashfix: ped teardown link: the code can't be read; no guard");
+    }
+    if set_now[..2] == [0xFF, 0x25] && clear_now[..2] == [0xFF, 0x25] {
+        return m.log("crashfix: ped teardown link: the guard is already in");
+    }
+    let set_helper = code(base + TEARDOWN_SET_HELPER, TEARDOWN_SET_HELPER_BYTES.len());
+    let clear_helper = code(base + TEARDOWN_CLEAR_HELPER, TEARDOWN_CLEAR_HELPER_BYTES.len());
+    if set_now != TEARDOWN_SET_BYTES
+        || clear_now != TEARDOWN_CLEAR_BYTES
+        || set_helper != TEARDOWN_SET_HELPER_BYTES
+        || clear_helper != TEARDOWN_CLEAR_HELPER_BYTES
+    {
+        return m.log("crashfix: ped teardown link: the code is not as expected; no guard");
+    }
+    // SAFETY: process-lifetime zeroed RW page for both stubs' atomic null counters.
+    let counters = unsafe { VirtualAlloc(std::ptr::null(), 4096, COMMIT_RESERVE, 4) } as usize;
+    if counters == 0 {
+        return m.log("crashfix: ped teardown link: no memory for counters; no guard");
+    }
+    let set_stub = teardown_set(
+        base + TEARDOWN_SET_AT + TEARDOWN_SET_BYTES.len(),
+        base + TEARDOWN_SET_HELPER,
+        counters,
+    );
+    let set_res = install(
+        "ped teardown link set",
+        base + TEARDOWN_SET_AT,
+        &TEARDOWN_SET_BYTES,
+        TEARDOWN_SET_BYTES.len(),
+        &set_stub,
+    );
+    m.log(&format!("crashfix: ped teardown link set: {set_res}"));
+    if set_res != "the guard is in" {
+        return;
+    }
+    let clear_stub = teardown_clear(base + TEARDOWN_CLEAR_HELPER, counters + TEARDOWN_COUNTER_STRIDE);
+    let clear_res = install(
+        "ped teardown link clear",
+        base + TEARDOWN_CLEAR_AT,
+        &TEARDOWN_CLEAR_BYTES,
+        TEARDOWN_CLEAR_BYTES.len(),
+        &clear_stub,
+    );
+    m.log(&format!("crashfix: ped teardown link clear: {clear_res}"));
+    TEARDOWN_COUNTERS.store(counters, Ordering::Release);
+}
+
+fn next_null_link_line(
+    counts: [u64; 2],
+    reported: &mut [u64; 2],
+    last_at: &mut Option<Instant>,
+    now: Instant,
+) -> Option<String> {
+    if last_at.is_some_and(|t| now.saturating_duration_since(t) < TEARDOWN_LOG_EVERY) {
+        return None;
+    }
+    for (idx, count) in counts.into_iter().enumerate() {
+        if count > reported[idx] {
+            reported[idx] = count;
+            *last_at = Some(now);
+            return Some(format!("ev=crashfix_null_link site={} n={count}", idx + 1));
+        }
+    }
+    None
+}
+
+/// Logs any new null-link hits caught by the ped teardown guard, at most once per second.
+pub(crate) fn tick(m: &Mod) {
+    let ptr = TEARDOWN_COUNTERS.load(Ordering::Acquire);
+    if ptr == 0 {
+        return;
+    }
+    // SAFETY: `ptr` points to a process-lifetime 4KB RW page written atomically by the stubs.
+    let counts = unsafe {
+        [
+            (*(ptr as *const AtomicU64)).load(Ordering::Acquire),
+            (*((ptr + TEARDOWN_COUNTER_STRIDE) as *const AtomicU64)).load(Ordering::Acquire),
+        ]
+    };
+    let mut reported = [
+        TEARDOWN_REPORTED[0].load(Ordering::Relaxed),
+        TEARDOWN_REPORTED[1].load(Ordering::Relaxed),
+    ];
+    if counts[0] <= reported[0] && counts[1] <= reported[1] {
+        return;
+    }
+    let mut last_at = TEARDOWN_LOG_AT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(line) = next_null_link_line(counts, &mut reported, &mut last_at, Instant::now()) {
+        TEARDOWN_REPORTED[0].store(reported[0], Ordering::Relaxed);
+        TEARDOWN_REPORTED[1].store(reported[1], Ordering::Relaxed);
+        drop(last_at);
+        m.log(&line);
+        crate::stats::event(line);
+    }
 }
 
 const EXECUTE_READWRITE: u32 = 0x40;
@@ -208,6 +399,7 @@ pub fn apply(m: &Mod) {
     patch(m, "world unload", base + guards::DESTROY_AT, &guards::DESTROY_BYTES, guards::DESTROY_BYTES.len(),
         &guards::destroy(base + guards::DESTROY_AT + guards::DESTROY_BYTES.len(), base + guards::REGISTERED));
     later_guards(base, &|what, at, bytes, stub| patch(m, what, at, bytes, bytes.len(), stub));
+    apply_teardown_link(m, base);
     // Keep the original missing-contact continuation: it writes the loop's
     // zero vector, then runs the normal per-part cleanup and next iteration.
     let empty_contact = code(base + guards::CONTACT_EMPTY, guards::CONTACT_EMPTY_BYTES.len());
@@ -442,6 +634,8 @@ pub(crate) fn install_with(
             "crash camera" => "guard_crashcam",
             "own models" => "guard_models",
             "frame flip" => "guard_flip",
+            "ped teardown link set" => "guard_linkset",
+            "ped teardown link clear" => "guard_linkclear",
             _ => "guard",
         };
         if let Err(fault)=crate::code_patch::replace(at,&original,&over) {
@@ -464,6 +658,143 @@ pub(crate) fn install_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_teardown_link_guard_matches_disassembly_and_runs_both_paths() {
+        // Verify patch room, relative targets, and helper bytes.
+        assert!(TEARDOWN_SET_BYTES.len() >= 14);
+        assert!(TEARDOWN_CLEAR_BYTES.len() >= 14);
+        let set_rel = i32::from_le_bytes(TEARDOWN_SET_BYTES[12..16].try_into().unwrap()) as isize;
+        assert_eq!((TEARDOWN_SET_AT + 16) as isize + set_rel, TEARDOWN_SET_HELPER as isize);
+        let clear_rel = i32::from_le_bytes(TEARDOWN_CLEAR_BYTES[16..20].try_into().unwrap()) as isize;
+        assert_eq!((TEARDOWN_CLEAR_AT + 20) as isize + clear_rel, TEARDOWN_CLEAR_HELPER as isize);
+
+        // Verify stub structure with sentinel targets.
+        let (resume, helper_set, helper_clear, cnt1, cnt2) = (
+            0x1111_2222_3333_4444usize,
+            0x5555_6666_7777_8888usize,
+            0x9999_AAAA_BBBB_CCCCusize,
+            0xDEAD_BEEF_0000_0001usize,
+            0xDEAD_BEEF_0000_0041usize,
+        );
+        let s1 = teardown_set(resume, helper_set, cnt1);
+        assert_eq!(s1.len(), 74);
+        assert_eq!(&s1[0..3], &[0x48, 0x89, 0xD6]); // mov rsi, rdx
+        assert_eq!(&s1[3..7], &TEARDOWN_SET_BYTES[0..4]); // mov rcx, [rdx+20h]
+        assert_eq!(&s1[7..10], &[0x48, 0x85, 0xC9]); // test rcx, rcx
+        assert_eq!((s1[10], 12 + s1[11] as usize), (0x74, 46)); // jz null_path
+        assert_eq!(&s1[12..16], &TEARDOWN_SET_BYTES[7..11]); // lea rdx, [rdi+28h]
+        assert_eq!(&s1[24..32], &helper_set.to_le_bytes());
+        assert_eq!(&s1[32..46], &jump(resume));
+        assert_eq!(&s1[46..48], &[0x48, 0xB8]);
+        assert_eq!(&s1[48..56], &cnt1.to_le_bytes());
+        assert_eq!(&s1[56..60], &[0xF0, 0x48, 0xFF, 0x00]);
+        assert_eq!(&s1[60..74], &jump(resume));
+
+        let s2 = teardown_clear(helper_clear, cnt2);
+        assert_eq!(s2.len(), 49);
+        assert_eq!(&s2[..15], &TEARDOWN_CLEAR_BYTES[..15]);
+        assert_eq!(&s2[15..18], &[0x48, 0x85, 0xC9]);
+        assert_eq!((s2[18], 20 + s2[19] as usize), (0x74, 34));
+        assert_eq!(&s2[20..34], &jump(helper_clear));
+        assert_eq!(&s2[34..36], &[0x48, 0xB8]);
+        assert_eq!(&s2[36..44], &cnt2.to_le_bytes());
+        assert_eq!(&s2[44..48], &[0xF0, 0x48, 0xFF, 0x00]);
+        assert_eq!(s2[48], 0xC3);
+
+        // Execute both stubs in-process across null and non-null owner pointers.
+        static HELPER_SET_CALLS: AtomicU64 = AtomicU64::new(0);
+        static HELPER_SET_ARGS: Mutex<(usize, usize)> = Mutex::new((0, 0));
+        static HELPER_CLEAR_CALLS: AtomicU64 = AtomicU64::new(0);
+        static HELPER_CLEAR_ARG: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn fake_set(rcx: usize, rdx: usize) {
+            HELPER_SET_CALLS.fetch_add(1, Ordering::SeqCst);
+            *HELPER_SET_ARGS.lock().unwrap() = (rcx, rdx);
+        }
+        extern "system" fn fake_clear(rcx: usize) {
+            HELPER_CLEAR_CALLS.fetch_add(1, Ordering::SeqCst);
+            HELPER_CLEAR_ARG.store(rcx, Ordering::SeqCst);
+        }
+        let c1 = AtomicU64::new(0);
+        let c2 = AtomicU64::new(0);
+        // SAFETY: self-contained executable harness matching the function prologue/epilogue.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, COMMIT_RESERVE, EXECUTE_READWRITE);
+            assert!(!page.is_null());
+            let set_stub = teardown_set(
+                page as usize + 0x100,
+                fake_set as *const () as usize,
+                &c1 as *const AtomicU64 as usize,
+            );
+            let clear_stub = teardown_clear(
+                fake_clear as *const () as usize,
+                &c2 as *const AtomicU64 as usize,
+            );
+            // Wrapper for site 1: prologue; mov rdi,rcx; stub1; resume: return rsi; epilogue.
+            let mut w1 = vec![
+                0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCF,
+            ];
+            w1.extend_from_slice(&set_stub);
+            page.copy_from_nonoverlapping(w1.as_ptr(), w1.len());
+            let resume1 = [0x48u8, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0x41, 0x5E, 0x41, 0x5F, 0xC3];
+            page.add(0x100).copy_from_nonoverlapping(resume1.as_ptr(), resume1.len());
+
+            // Wrapper for site 2: prologue; mov rsi,rdx; stub2 (does epilogue + tail-jmp/ret).
+            let mut w2 = vec![
+                0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6,
+            ];
+            w2.extend_from_slice(&clear_stub);
+            page.add(0x200).copy_from_nonoverlapping(w2.as_ptr(), w2.len());
+
+            let run1: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
+            let run2: extern "system" fn(usize, usize) = std::mem::transmute(page.add(0x200));
+
+            let obj = [0u64; 16];
+            let mut owner_null = [0u64; 8];
+            let mut owner_ok = [0u64; 8];
+            owner_ok[4] = 0x1234_5678_9ABC_DEF0; // +0x20
+
+            // Site 1 null case
+            assert_eq!(run1(obj.as_ptr() as usize, owner_null.as_mut_ptr() as usize), owner_null.as_ptr() as usize);
+            assert_eq!(c1.load(Ordering::SeqCst), 1);
+            assert_eq!(HELPER_SET_CALLS.load(Ordering::SeqCst), 0);
+            // Site 1 non-null case
+            assert_eq!(run1(obj.as_ptr() as usize, owner_ok.as_mut_ptr() as usize), owner_ok.as_ptr() as usize);
+            assert_eq!(c1.load(Ordering::SeqCst), 1);
+            assert_eq!(HELPER_SET_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(*HELPER_SET_ARGS.lock().unwrap(), (0x1234_5678_9ABC_DEF0, obj.as_ptr() as usize + 0x28));
+
+            // Site 2 null case
+            run2(obj.as_ptr() as usize, owner_null.as_mut_ptr() as usize);
+            assert_eq!(c2.load(Ordering::SeqCst), 1);
+            assert_eq!(HELPER_CLEAR_CALLS.load(Ordering::SeqCst), 0);
+            // Site 2 non-null case
+            run2(obj.as_ptr() as usize, owner_ok.as_mut_ptr() as usize);
+            assert_eq!(c2.load(Ordering::SeqCst), 1);
+            assert_eq!(HELPER_CLEAR_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(HELPER_CLEAR_ARG.load(Ordering::SeqCst), 0x1234_5678_9ABC_DEF0);
+
+            assert_ne!(VirtualFree(page, 0, 0x8000), 0);
+        }
+    }
+
+    #[test]
+    fn null_link_logging_is_throttled_and_keeps_both_sites() {
+        let mut reported = [0u64; 2];
+        let mut last = None;
+        let t0 = Instant::now();
+        assert_eq!(next_null_link_line([0, 0], &mut reported, &mut last, t0), None);
+        let l1 = next_null_link_line([1, 2], &mut reported, &mut last, t0).unwrap();
+        assert_eq!(l1, "ev=crashfix_null_link site=1 n=1");
+        assert!(l1.len() < 400);
+        assert_eq!(
+            next_null_link_line([3, 2], &mut reported, &mut last, t0 + Duration::from_millis(500)),
+            None
+        );
+        let l2 = next_null_link_line([1, 2], &mut reported, &mut last, t0 + Duration::from_secs(1)).unwrap();
+        assert_eq!(l2, "ev=crashfix_null_link site=2 n=2");
+        assert!(l2.len() < 400);
+    }
 
     #[test]
     fn the_flip_skips_a_torn_down_object_and_otherwise_uses_the_titles_own_call() {
