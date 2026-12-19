@@ -238,7 +238,15 @@ fn car_clear_for_eviction(
         *unreadable_streak = None;
         return EvictCheck::RefusedLocal;
     }
-    let seats_empty = world::all_seats_empty(m, g);
+    let seats_empty = match world::all_seats_empty(m, g) {
+        // Only other games' NPCs seated by link: they go with the car.
+        Some(false) if npc_riders_may_go(
+            || puppets::only_npc_copies_aboard(m, g),
+            || world::model_of(m, g).is_none_or(crate::vehicle_looks::is_police_model),
+            || is_siren_on(m, g),
+        ) => Some(true),
+        other => other,
+    };
     if seats_empty == Some(false) {
         *unreadable_streak = None;
         return EvictCheck::RefusedSeatsOccupied;
@@ -286,6 +294,28 @@ fn unreadable_fallback_eligible(
         && !entering_this
         && local_d.is_some_and(|d| d.is_finite() && d > crate::background_room::CORE)
         && net_d.is_some_and(|d| d.is_finite() && d > crate::background_room::CORE)
+}
+
+/// Whether a car copy whose taken seats hold only other games' NPCs (seated
+/// by link) may still be taken for room: never a police car, nor one whose
+/// siren is on or unread (a chase keeps its cars).
+fn npc_riders_may_go(
+    only_npcs: impl FnOnce() -> Option<bool>,
+    police: impl FnOnce() -> bool,
+    siren: impl FnOnce() -> Option<bool>,
+) -> bool {
+    only_npcs() == Some(true) && !police() && siren() == Some(false)
+}
+
+#[test]
+fn a_car_copy_with_only_npc_riders_may_make_room_unless_it_is_police() {
+    let go = |only, police, siren| npc_riders_may_go(|| only, || police, || siren);
+    assert!(go(Some(true), false, Some(false)));
+    assert!(!go(Some(false), false, Some(false)), "a player or a local ped aboard");
+    assert!(!go(None, false, Some(false)), "an unread seat");
+    assert!(!go(Some(true), true, Some(false)), "police keep their cars");
+    assert!(!go(Some(true), false, Some(true)), "a siren on keeps the car");
+    assert!(!go(Some(true), false, None), "an unread siren keeps the car");
 }
 
 /// Returns `Some(true)` if the siren is on, `Some(false)` if confirmed off, and
@@ -1798,7 +1828,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         let mut parked_original=None;
         if kept.is_none() && net.claims_local_parked(me,view.street_session) {
             let claimed = if net.is_traffic_vehicle() {
-                crate::traffic_vehicles::claim(m, net.tag, net.model, net.pos)
+                crate::traffic_vehicles::claim(m, net.tag, net.model, net.pos, crate::traffic_vehicles::seat_links(view))
             } else {
                 crate::parked::claim(m, net.tag, net.model, net.pos)
             };

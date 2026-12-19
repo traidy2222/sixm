@@ -1742,7 +1742,7 @@ pub fn tick(m: &Mod) {
     crate::timed(m, "net/vehtrace", crate::vehtrace::report);
     if view.id.is_some() {
         if !crate::story::active(m) {
-            hits.extend(crate::timed(m, "net/npc_clones", || puppets::tick_npcs(m, &view)));
+            hits.extend(crate::timed(m, "net/npc_clones", || puppets::tick_npcs(m, &view, &shared)));
         }
         if combat::still_alive(m, body) {
             for (actor, target) in throws {
