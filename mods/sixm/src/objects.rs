@@ -852,11 +852,30 @@ fn a_copy_goes_only_when_its_driver_is_known_to_be_far() {
 const ROOM_AT_ONCE: usize = 4;
 const ROOM_EVERY: Duration = Duration::from_secs(1);
 const ROOM_HOLD: Duration = Duration::from_secs(30);
+/// Distance (m) at or beyond which `make_room` prefers evicting empty cars
+/// before cars with a bound NPC copy (`FAR_FROM` = `RELEVANT - 100` = 300 m).
+/// Inside this distance, keep farthest-first order regardless of NPC binding
+/// so a near empty car is never popped while a farther car remains.
+const ROOM_PREFER_EMPTY_FROM: f32 = FAR_FROM;
 
-/// Which copies make room: empty cars before cars with a bound NPC copy,
-/// then farthest first, then id ascending, at most [`ROOM_AT_ONCE`].
+/// Which copies make room: beyond [`ROOM_PREFER_EMPTY_FROM`], empty cars go
+/// before cars with a bound NPC copy (each farthest first, id ascending);
+/// inside that distance, keep farthest-first order as before, taking at most
+/// [`ROOM_AT_ONCE`].
 fn room_order_prefer_empty(mut copies: Vec<(bool, f32, u32)>) -> Vec<u32> {
-    copies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let tier = |has_npc: bool, dist: f32| -> u8 {
+        if dist >= ROOM_PREFER_EMPTY_FROM {
+            u8::from(has_npc)
+        } else {
+            2
+        }
+    };
+    copies.sort_by(|a, b| {
+        tier(a.0, a.1)
+            .cmp(&tier(b.0, b.1))
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+    });
     copies.into_iter().take(ROOM_AT_ONCE).map(|(_, _, id)| id).collect()
 }
 
@@ -935,14 +954,35 @@ fn room_is_made_by_the_farthest_copies_first() {
         ]),
         vec![3, 2, 5, 4]
     );
+    // Beyond ROOM_PREFER_EMPTY_FROM (300 m), empty cars go before occupied cars.
     assert_eq!(
         room_order_prefer_empty(vec![
             (true, 900.0, 1),
-            (false, 20.0, 2),
+            (false, 320.0, 2),
             (true, 500.0, 3),
-            (false, 50.0, 4),
+            (false, 450.0, 4),
         ]),
         vec![4, 2, 1, 3]
+    );
+    // Near empty cars (inside 300 m) never jump ahead of far occupied cars.
+    assert_eq!(
+        room_order_prefer_empty(vec![
+            (false, 5.0, 1),
+            (true, 500.0, 2),
+            (false, 250.0, 3),
+            (true, 900.0, 4),
+        ]),
+        vec![4, 2, 3, 1]
+    );
+    // When every copy is inside 300 m, keep farthest-first order regardless of NPC binding.
+    assert_eq!(
+        room_order_prefer_empty(vec![
+            (false, 20.0, 1),
+            (true, 200.0, 2),
+            (false, 150.0, 3),
+            (true, 50.0, 4),
+        ]),
+        vec![2, 3, 4, 1]
     );
     assert_eq!(room_order_prefer_empty(vec![(true, 10.0, 1)]), vec![1]);
     assert!(room_order_prefer_empty(Vec::new()).is_empty());

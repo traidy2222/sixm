@@ -735,10 +735,11 @@ pub(crate) enum UnseatReason {
     NoCoords,
     LimpHeld,
     TeleportFailed,
+    SeatMismatch,
 }
 
 impl UnseatReason {
-    pub(crate) const COUNT: usize = 12;
+    pub(crate) const COUNT: usize = 13;
 
     pub(crate) const fn idx(self) -> usize {
         self as usize
@@ -758,6 +759,7 @@ impl UnseatReason {
             Self::NoCoords => "no_pos",
             Self::LimpHeld => "limp",
             Self::TeleportFailed => "tp_fail",
+            Self::SeatMismatch => "seat_mismatch",
         }
     }
 }
@@ -905,6 +907,7 @@ mod unseat_stats {
             UnseatReason::NoCoords,
             UnseatReason::LimpHeld,
             UnseatReason::TeleportFailed,
+            UnseatReason::SeatMismatch,
         ]
         .into_iter()
         .enumerate()
@@ -1904,11 +1907,28 @@ fn seat_check_upper(
                 return None;
             }
             match seats {
-                Some(n) if (0..=i32::from(MAX_SEATS)).contains(&n) => Some(MAX_PASSENGERS),
+                Some(0) => Some(MAX_PASSENGERS),
                 _ => None,
             }
         }
         _ => None,
+    }
+}
+
+/// Inside `empty_vehicle_checked`, `GET_PED_IN_VEHICLE_SEAT` already reported `ped`
+/// in `vehicle`. If the ped's own check says `NotSeated` or points at a different
+/// vehicle, treat that disagreement as a bounded refusal rather than skipping it
+/// and returning `Unseated` (which would hide an occupied car or loop `NeedGrace`).
+fn empty_vehicle_occupant_check(
+    vehicle: Guid,
+    probe_vehicle: Option<Guid>,
+    check: UnseatCheck,
+) -> Result<(), UnseatReason> {
+    match check {
+        UnseatCheck::NotSeated => Err(UnseatReason::SeatMismatch),
+        UnseatCheck::Allow if probe_vehicle != Some(vehicle) => Err(UnseatReason::SeatMismatch),
+        UnseatCheck::Allow => Ok(()),
+        UnseatCheck::Refuse(reason) => Err(reason),
     }
 }
 
@@ -1986,16 +2006,15 @@ pub(crate) fn empty_vehicle_checked(
     let mut refused = None;
     for ped in occupants {
         let probe = probe_unseat_for(m, ped, Some(vehicle), check_delete_pending, crate::puppets::retired);
-        match probe.check {
-            UnseatCheck::NotSeated => {}
-            UnseatCheck::Allow => match teleport_ped_held(m, ped, beside) {
+        match empty_vehicle_occupant_check(vehicle, probe.vehicle, probe.check) {
+            Ok(()) => match teleport_ped_held(m, ped, beside) {
                 Ok(()) => unseat_stats::note_unseated(),
                 Err(reason) => {
                     unseat_stats::note_refusal(reason);
                     refused = Some(reason);
                 }
             },
-            UnseatCheck::Refuse(reason) => {
+            Err(reason) => {
                 unseat_stats::note_refusal(reason);
                 refused = Some(reason);
             }

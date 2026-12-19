@@ -179,13 +179,13 @@ fn deletion_waits_after_detach_covers_rear_seats_and_consumes_each_request_once(
     assert_eq!(deletions(), 1);
     assert!(!HOST.with_borrow(|h| h.calls.iter().skip_while(|&&n| n != n::DELETE_PED).skip(1).any(|&n| n == n::DOES_ENTITY_EXIST)));
 
-    reset(Host { occupied_seat: Some(5), ..Host::default() });
+    reset(Host { vehicle: Some(entity), occupied_seat: Some(5), ..Host::default() });
     assert!(!delete(&m, entity, true)); // rear seat beyond the old -1..4 scan
     assert_eq!(deletions(), 0);
     assert!(delete(&m, entity, true));
     assert_eq!(deletions(), 1);
 
-    reset(Host { held_driver: true, occupied_seat: Some(5), ..Host::default() });
+    reset(Host { vehicle: Some(entity), held_driver: true, occupied_seat: Some(5), ..Host::default() });
     assert_eq!(try_delete(&m, entity, true), None); // not charged against the delete limit
     assert!(HOST.with_borrow(|h| h.occupied_seat.is_none())); // passenger still moved
     assert_eq!(try_delete(&m, entity, true), None);
@@ -240,6 +240,7 @@ fn unseat_guard_covers_every_precondition_and_bounds_retries() {
         UnseatReason::NoCoords,
         UnseatReason::LimpHeld,
         UnseatReason::TeleportFailed,
+        UnseatReason::SeatMismatch,
     ] {
         assert_eq!(unseat_ending(r, 0), UnseatEnding::Retry);
         assert_eq!(unseat_ending(r, MAX_UNSEAT_TRIES - 1), UnseatEnding::Retry);
@@ -361,7 +362,8 @@ fn zero_seat_models_scan_fixed_slots_and_fail_closed_when_unloaded_or_unreadable
     assert_eq!(seat_check_upper(Some(3), || unreachable!("should not query model")), Some(3));
     assert_eq!(seat_check_upper(Some(99), || unreachable!("should not query model")), Some(MAX_PASSENGERS));
     assert_eq!(seat_check_upper(Some(-1), || (true, Some(0))), Some(MAX_PASSENGERS));
-    assert_eq!(seat_check_upper(Some(-1), || (true, Some(i32::from(MAX_SEATS)))), Some(MAX_PASSENGERS));
+    assert_eq!(seat_check_upper(Some(-1), || (true, Some(1))), None);
+    assert_eq!(seat_check_upper(Some(-1), || (true, Some(i32::from(MAX_SEATS)))), None);
     assert_eq!(seat_check_upper(Some(-1), || (true, Some(i32::from(MAX_SEATS) + 1))), None);
     assert_eq!(seat_check_upper(Some(-1), || (false, Some(0))), None);
     assert_eq!(seat_check_upper(Some(-1), || (true, None)), None);
@@ -402,10 +404,30 @@ fn empty_vehicle_checked_guards_every_occupant_before_teleporting() {
     };
     let teleported = || HOST.with_borrow(|h| h.calls.contains(&n::SET_ENTITY_COORDS));
 
-    // Occupant reports not in any vehicle -> skip teleport, still wait one grace tick before deleting.
+    // Seat table reports an occupant while the ped says not in any vehicle:
+    // disagreement is a bounded SeatMismatch refusal, never Unseated.
     reset(Host { vehicle: Some(veh), occupied_seat: Some(5), occupant_in_vehicle: Some(false), ..Host::default() });
-    assert_eq!(empty_vehicle_checked(&m, veh, true), DetachOutcome::Unseated);
+    assert_eq!(empty_vehicle_checked(&m, veh, true), DetachOutcome::Refused(UnseatReason::SeatMismatch));
     assert!(!teleported());
+
+    // Seat table reports an occupant whose own check points at a different healthy vehicle:
+    // disagreement is a bounded SeatMismatch refusal without teleporting.
+    reset(Host {
+        vehicle: Some(veh),
+        occupied_seat: Some(5),
+        occupant_in_vehicle: Some(true),
+        occupant_vehicle: Some(Some(other)),
+        other_vehicle_exists: Some(true),
+        ..Host::default()
+    });
+    assert_eq!(empty_vehicle_checked(&m, veh, true), DetachOutcome::Refused(UnseatReason::SeatMismatch));
+    assert!(!teleported());
+
+    // Pure helper covers every branch.
+    assert_eq!(empty_vehicle_occupant_check(veh, None, UnseatCheck::NotSeated), Err(UnseatReason::SeatMismatch));
+    assert_eq!(empty_vehicle_occupant_check(veh, Some(other), UnseatCheck::Allow), Err(UnseatReason::SeatMismatch));
+    assert_eq!(empty_vehicle_occupant_check(veh, Some(veh), UnseatCheck::Allow), Ok(()));
+    assert_eq!(empty_vehicle_occupant_check(veh, Some(veh), UnseatCheck::Refuse(UnseatReason::VehicleGone)), Err(UnseatReason::VehicleGone));
 
     // Occupant reports a different vehicle that is gone -> refuse without teleporting.
     reset(Host {
