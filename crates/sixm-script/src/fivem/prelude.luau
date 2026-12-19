@@ -2586,181 +2586,186 @@ do
         function GetVehicleDirtLevel(veh)
             return dirt[veh] or 0.0
         end
+    end
+    -- Script-only vehicle appearance & tuning state: sixm does not expose
+    -- these on vehicles yet, so each setter says so once in the console and
+    -- remembers values per resource only.
+    local function script_only(what)
+        if not said[what] then
+            said[what] = true
+            sixm_print(`{what}: sixm does not expose this vehicle property; remembering per resource only`)
+        end
+    end
+    local function finite_int(v, fallback)
+        local n = tonumber(v)
+        if n == nil or n ~= n then return fallback end
+        return math.floor(n)
+    end
     if not game.SetVehicleNumberPlateTextIndex then
-        function SetVehicleNumberPlateTextIndex() end
+        function SetVehicleNumberPlateTextIndex() script_only("SetVehicleNumberPlateTextIndex") end
+    end
     if not game.SetVehicleHasBeenOwnedByPlayer then
-        function SetVehicleHasBeenOwnedByPlayer() end
-    do
+        function SetVehicleHasBeenOwnedByPlayer() script_only("SetVehicleHasBeenOwnedByPlayer") end
+    end
+    if not game.SetVehicleBodyHealth then
+        function SetVehicleBodyHealth()
+            if not said["SetVehicleBodyHealth"] then
+                said["SetVehicleBodyHealth"] = true
+                sixm_print("SetVehicleBodyHealth: sixm does not set vehicle body health; use SetVehicleFixed to repair")
+            end
+        end
+    end
+    if not game.SetVehicleColours and not game.GetVehicleColours then
         local colours = {}
-        if not game.SetVehicleColours then
-            function SetVehicleColours(veh, primary, secondary)
-                if veh ~= nil and veh ~= 0 then
-                    colours[veh] = { math.floor(tonumber(primary) or 0), math.floor(tonumber(secondary) or 0) }
-                end
+        function SetVehicleColours(veh, primary, secondary)
+            script_only("SetVehicleColours")
+            if veh ~= nil and veh ~= 0 then
+                colours[veh] = { finite_int(primary, 0), finite_int(secondary, 0) }
             end
         end
-        if not game.GetVehicleColours then
-            function GetVehicleColours(veh)
-                local c = colours[veh]
-    do
+        function GetVehicleColours(veh)
+            local c = colours[veh]
+            return if c then c[1] else 0, if c then c[2] else 0
+        end
+    end
+    if not game.SetVehicleExtraColours and not game.GetVehicleExtraColours then
         local extra_colours = {}
-        if not game.SetVehicleExtraColours then
-            function SetVehicleExtraColours(veh, pearl, wheel)
-                if veh ~= nil and veh ~= 0 then
-                    extra_colours[veh] = { math.floor(tonumber(pearl) or 0), math.floor(tonumber(wheel) or 0) }
-                end
+        function SetVehicleExtraColours(veh, pearl, wheel)
+            script_only("SetVehicleExtraColours")
+            if veh ~= nil and veh ~= 0 then
+                extra_colours[veh] = { finite_int(pearl, 0), finite_int(wheel, 0) }
             end
         end
-        if not game.GetVehicleExtraColours then
-            function GetVehicleExtraColours(veh)
-                local c = extra_colours[veh]
-                return if c then c[1] else 0, if c then c[2] else 0
-    do
+        function GetVehicleExtraColours(veh)
+            local c = extra_colours[veh]
+            return if c then c[1] else 0, if c then c[2] else 0
+        end
+    end
+    if not game.SetVehicleWindowTint and not game.GetVehicleWindowTint then
         local tints = {}
-        if not game.SetVehicleWindowTint then
-            function SetVehicleWindowTint(veh, tint)
-                if veh ~= nil and veh ~= 0 then
-                    tints[veh] = math.clamp(math.floor(tonumber(tint) or 0), 0, 6)
-                end
+        function SetVehicleWindowTint(veh, tint)
+            script_only("SetVehicleWindowTint")
+            if veh ~= nil and veh ~= 0 then
+                tints[veh] = math.clamp(finite_int(tint, 0), 0, 6)
             end
         end
-        if not game.GetVehicleWindowTint then
-            function GetVehicleWindowTint(veh)
-                return tints[veh] or 0
-    do
+        function GetVehicleWindowTint(veh)
+            return tints[veh] or 0
+        end
+    end
+    if not game.SetVehicleWheelType and not game.GetVehicleWheelType then
         local wheel_types = {}
-        if not game.SetVehicleWheelType then
-            function SetVehicleWheelType(veh, wheel_type)
-                if veh ~= nil and veh ~= 0 then
-                    wheel_types[veh] = math.clamp(math.floor(tonumber(wheel_type) or 0), 0, 12)
-                end
+        function SetVehicleWheelType(veh, wheel_type)
+            script_only("SetVehicleWheelType")
+            if veh ~= nil and veh ~= 0 then
+                wheel_types[veh] = math.clamp(finite_int(wheel_type, 0), 0, 12)
             end
         end
-        if not game.GetVehicleWheelType then
-            function GetVehicleWheelType(veh)
-                return wheel_types[veh] or 0
-            end
-    do
+        function GetVehicleWheelType(veh)
+            return wheel_types[veh] or 0
+        end
+    end
+    if not game.SetVehicleModKit and not game.SetVehicleMod and not game.GetVehicleMod and not game.GetNumVehicleMods then
         local kits, mods = {}, {}
-        if not game.SetVehicleModKit then
-            function SetVehicleModKit(veh, kit)
-                if veh ~= nil and veh ~= 0 then kits[veh] = math.floor(tonumber(kit) or 0) end
+        function SetVehicleModKit(veh, kit)
+            script_only("SetVehicleModKit")
+            if veh ~= nil and veh ~= 0 then kits[veh] = finite_int(kit, 0) end
+        end
+        function SetVehicleMod(veh, mod_type, mod_index)
+            script_only("SetVehicleMod")
+            if veh ~= nil and veh ~= 0 then
+                local slot = finite_int(mod_type, 0)
+                mods[veh] = mods[veh] or {}
+                mods[veh][slot] = finite_int(mod_index, -1)
             end
         end
-        if not game.SetVehicleMod then
-            function SetVehicleMod(veh, mod_type, mod_index)
-                if veh ~= nil and veh ~= 0 then
-                    local slot = math.floor(tonumber(mod_type) or 0)
-                    mods[veh] = mods[veh] or {}
-                    mods[veh][slot] = math.floor(tonumber(mod_index) or -1)
-                end
-            end
+        function GetVehicleMod(veh, mod_type)
+            local m = mods[veh]
+            local slot = finite_int(mod_type, 0)
+            return if m and m[slot] ~= nil then m[slot] else -1
         end
-        if not game.GetVehicleMod then
-            function GetVehicleMod(veh, mod_type)
-                local m = mods[veh]
-                local slot = math.floor(tonumber(mod_type) or 0)
-                return if m and m[slot] ~= nil then m[slot] else -1
-            end
-        end
-        if not game.GetNumVehicleMods then
-            function GetNumVehicleMods() return 0 end
-        end
-    do
+        function GetNumVehicleMods() return 0 end
+    end
+    if not game.ToggleVehicleMod and not game.IsToggleModOn then
         local toggles = {}
-        if not game.ToggleVehicleMod then
-            function ToggleVehicleMod(veh, mod_type, toggle)
-                if veh ~= nil and veh ~= 0 then
-                    local slot = math.floor(tonumber(mod_type) or 0)
-                    toggles[veh] = toggles[veh] or {}
-                    toggles[veh][slot] = (toggle == true or toggle == 1)
-                end
+        function ToggleVehicleMod(veh, mod_type, toggle)
+            script_only("ToggleVehicleMod")
+            if veh ~= nil and veh ~= 0 then
+                local slot = finite_int(mod_type, 0)
+                toggles[veh] = toggles[veh] or {}
+                toggles[veh][slot] = (toggle == true or toggle == 1)
             end
         end
-        if not game.IsToggleModOn then
-            function IsToggleModOn(veh, mod_type)
-                local t = toggles[veh]
-                local slot = math.floor(tonumber(mod_type) or 0)
-                return t ~= nil and t[slot] == true
-    do
+        function IsToggleModOn(veh, mod_type)
+            local t = toggles[veh]
+            local slot = finite_int(mod_type, 0)
+            return t ~= nil and t[slot] == true
+        end
+    end
+    if not game.SetVehicleLivery and not game.GetVehicleLivery then
         local liveries = {}
-        if not game.SetVehicleLivery then
-            function SetVehicleLivery(veh, livery)
-                if veh ~= nil and veh ~= 0 then
-                    liveries[veh] = math.floor(tonumber(livery) or -1)
-                end
+        function SetVehicleLivery(veh, livery)
+            script_only("SetVehicleLivery")
+            if veh ~= nil and veh ~= 0 then
+                liveries[veh] = finite_int(livery, -1)
             end
         end
-        if not game.GetVehicleLivery then
-            function GetVehicleLivery(veh)
-                return liveries[veh] or -1
-    do
+        function GetVehicleLivery(veh)
+            return liveries[veh] or -1
+        end
+    end
+    if not game.SetVehicleNeonLightEnabled and not game.IsVehicleNeonLightEnabled
+        and not game.SetVehicleNeonLightsColour and not game.GetVehicleNeonLightsColour then
         local neons, neon_rgb = {}, {}
-        if not game.SetVehicleNeonLightEnabled then
-            function SetVehicleNeonLightEnabled(veh, index, toggle)
-                if veh ~= nil and veh ~= 0 then
-                    local slot = math.clamp(math.floor(tonumber(index) or 0), 0, 3)
-                    neons[veh] = neons[veh] or {}
-                    neons[veh][slot] = (toggle == true or toggle == 1)
-                end
+        function SetVehicleNeonLightEnabled(veh, index, toggle)
+            script_only("SetVehicleNeonLightEnabled")
+            if veh ~= nil and veh ~= 0 then
+                local slot = math.clamp(finite_int(index, 0), 0, 3)
+                neons[veh] = neons[veh] or {}
+                neons[veh][slot] = (toggle == true or toggle == 1)
             end
         end
-        if not game.IsVehicleNeonLightEnabled then
-            function IsVehicleNeonLightEnabled(veh, index)
-                local n = neons[veh]
-                local slot = math.clamp(math.floor(tonumber(index) or 0), 0, 3)
-                return n ~= nil and n[slot] == true
+        function IsVehicleNeonLightEnabled(veh, index)
+            local n = neons[veh]
+            local slot = math.clamp(finite_int(index, 0), 0, 3)
+            return n ~= nil and n[slot] == true
+        end
+        function SetVehicleNeonLightsColour(veh, r, g, b)
+            script_only("SetVehicleNeonLightsColour")
+            if veh ~= nil and veh ~= 0 then
+                local clamp255 = function(v) return math.clamp(finite_int(v, 255), 0, 255) end
+                neon_rgb[veh] = { clamp255(r), clamp255(g), clamp255(b) }
             end
         end
-        if not game.SetVehicleNeonLightsColour then
-            function SetVehicleNeonLightsColour(veh, r, g, b)
-                if veh ~= nil and veh ~= 0 then
-                    local clamp255 = function(v) return math.clamp(math.floor(tonumber(v) or 255), 0, 255) end
-                    neon_rgb[veh] = { clamp255(r), clamp255(g), clamp255(b) }
-                end
-            end
+        function GetVehicleNeonLightsColour(veh)
+            local c = neon_rgb[veh]
+            return if c then c[1] else 255, if c then c[2] else 0, if c then c[3] else 255
         end
-        if not game.GetVehicleNeonLightsColour then
-            function GetVehicleNeonLightsColour(veh)
-                local c = neon_rgb[veh]
-                return if c then c[1] else 255, if c then c[2] else 0, if c then c[3] else 255
-    do
+    end
+    if not game.SetVehicleXenonLightsColor and not game.GetVehicleXenonLightsColor then
         local xenon = {}
-        if not game.SetVehicleXenonLightsColor then
-            function SetVehicleXenonLightsColor(veh, color_index)
-                if veh ~= nil and veh ~= 0 then
-                    xenon[veh] = math.clamp(math.floor(tonumber(color_index) or 255), -1, 255)
-                end
+        function SetVehicleXenonLightsColor(veh, color_index)
+            script_only("SetVehicleXenonLightsColor")
+            if veh ~= nil and veh ~= 0 then
+                xenon[veh] = math.clamp(finite_int(color_index, 255), -1, 255)
             end
         end
-        if not game.GetVehicleXenonLightsColor then
-            function GetVehicleXenonLightsColor(veh)
-                return if xenon[veh] ~= nil then xenon[veh] else 255
-    do
+        function GetVehicleXenonLightsColor(veh)
+            return if xenon[veh] ~= nil then xenon[veh] else 255
+        end
+    end
+    if not game.SetVehicleTyreSmokeColor and not game.GetVehicleTyreSmokeColor then
         local smoke = {}
-        if not game.SetVehicleTyreSmokeColor then
-            function SetVehicleTyreSmokeColor(veh, r, g, b)
-                if veh ~= nil and veh ~= 0 then
-                    local clamp255 = function(v) return math.clamp(math.floor(tonumber(v) or 255), 0, 255) end
-                    smoke[veh] = { clamp255(r), clamp255(g), clamp255(b) }
-                end
+        function SetVehicleTyreSmokeColor(veh, r, g, b)
+            script_only("SetVehicleTyreSmokeColor")
+            if veh ~= nil and veh ~= 0 then
+                local clamp255 = function(v) return math.clamp(finite_int(v, 255), 0, 255) end
+                smoke[veh] = { clamp255(r), clamp255(g), clamp255(b) }
             end
         end
-        if not game.GetVehicleTyreSmokeColor then
-            function GetVehicleTyreSmokeColor(veh)
-                local c = smoke[veh]
-                return if c then c[1] else 255, if c then c[2] else 255, if c then c[3] else 255
-            end
-        end
-    do
-        local noted = false
-        if not game.SetVehicleBodyHealth then
-            function SetVehicleBodyHealth()
-                if not noted then
-                    noted = true
-                    sixm_print("SetVehicleBodyHealth: sixm does not set vehicle body health; use SetVehicleFixed to repair")
-                end
-            end
+        function GetVehicleTyreSmokeColor(veh)
+            local c = smoke[veh]
+            return if c then c[1] else 255, if c then c[2] else 255, if c then c[3] else 255
         end
     end
 
