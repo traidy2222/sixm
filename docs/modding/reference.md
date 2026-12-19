@@ -915,6 +915,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
 | `SetVehicleDirtLevel` | `veh, level` | Client. Does nothing in the game (said once in the console); only remembers `0.0..15.0` per resource for `GetVehicleDirtLevel`. | `SetVehicleDirtLevel(veh,0.0)` |
 | `GetVehicleDirtLevel` | `veh` | Client. Returns what `SetVehicleDirtLevel` stored in this resource (`0.0` if unset), not the game's dirt level. | `GetVehicleDirtLevel(veh)` |
+| `SetVehicleBodyHealth` | `veh, health` | Client. Void. Does nothing (said once in the console): `GetVehicleBodyHealth` is not changed; use `SetVehicleFixed` to repair. | `SetVehicleBodyHealth(veh, 1000.0)` |
 | `SetVehicleDoorOpen` | `veh, door, loose?, instantly?` | Client. `car.door` with FiveM's numbering, 0 front left, 1 front right, 2 rear left, 3 rear right, 4 hood, 5 boot: for the car you are in, or a shared car by its network ID (`VehToNet`), with `car.door`'s rules (yours to set). Another car is left, said once in the console. | `SetVehicleDoorOpen(veh, 5, false, false)` |
 | `SetVehicleDoorShut` | `veh, door, instantly?` | Client. As `SetVehicleDoorOpen`, shut. | `SetVehicleDoorShut(veh, 5, false)` |
 | `SetVehicleDoorsShut` | `veh, instantly?` | Client. Shuts all six, as `SetVehicleDoorShut`. | `SetVehicleDoorsShut(veh, true)` |

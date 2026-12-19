@@ -2752,6 +2752,16 @@ do
                 return if c then c[1] else 255, if c then c[2] else 255, if c then c[3] else 255
             end
         end
+    do
+        local noted = false
+        if not game.SetVehicleBodyHealth then
+            function SetVehicleBodyHealth()
+                if not noted then
+                    noted = true
+                    sixm_print("SetVehicleBodyHealth: sixm does not set vehicle body health; use SetVehicleFixed to repair")
+                end
+            end
+        end
     end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
