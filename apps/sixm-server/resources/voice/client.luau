@@ -3,7 +3,7 @@
 local last_mutes = nil
 
 local function sync_mutes()
-    if type(voice) ~= "table" or type(voice.mutes) ~= "function" then return end
+    if type(voice) ~= "table" or type(voice.mutes) ~= "function" or type(emit_server) ~= "function" then return end
     local ids = voice.mutes()
     if type(ids) ~= "table" then return end
     local parts = {}
