@@ -2460,6 +2460,8 @@ if game.GetGameplayCamRot and game.PlayerPedId and game.GetEntityPitch then
         local ep = game.GetEntityPitch(game.PlayerPedId())
         return (tonumber(pitch) or 0) - (tonumber(ep) or 0)
     end
+if game.GetVehiclePedIsEntering then
+    function GetVehiclePedIsTryingToEnter(ped) return game.GetVehiclePedIsEntering(ped) end
 end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.

@@ -942,6 +942,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
+| `GetVehiclePedIsTryingToEnter` | `p` | Client. Same as `GetVehiclePedIsEntering`: vehicle being entered or 0. | `GetVehiclePedIsTryingToEnter(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |
 | `GetPedInVehicleSeat` | `v, seat` | Ped handle or 0. Driver −1; passengers from 0. | `GetPedInVehicleSeat(v,-1)` |
 | `IsVehicleSeatFree` | `v, seat` | Boolean; invalid seats false. | `IsVehicleSeatFree(v,0)` |
