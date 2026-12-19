@@ -129,6 +129,35 @@ pub fn joaat(name: &str) -> i32 {
     h.wrapping_add(h << 15) as i32
 }
 
+/// The bundled list of people's models (`category|name|model`), names from
+/// Kerosene's ped list (MIT, credited in the file).
+const PEDS: &str = include_str!("../../../apps/sixm-server/resources/peds/peds.txt");
+
+/// Each listed model by its name.
+fn listed_peds() -> impl Iterator<Item = (&'static str, u64)> {
+    PEDS.lines().filter(|l| !l.starts_with('#')).filter_map(|line| {
+        let mut parts = line.split('|');
+        let (_, name, model) = (parts.next()?, parts.next()?, parts.next()?);
+        Some((name, u64::from_str_radix(model.trim(), 16).ok()?))
+    })
+}
+
+/// A person's model as a script names it: up to 16 hex digits (`0x` allowed,
+/// not 0), or a name from the bundled ped list, in any case.
+pub fn ped_model(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return u64::from_str_radix(digits, 16).ok().filter(|m| *m != 0);
+    }
+    listed_peds().find(|(name, _)| name.eq_ignore_ascii_case(text)).map(|(_, m)| m)
+}
+
+/// The listed model whose name has FiveM's hash `hash` (`GetHashKey(name)`):
+/// FiveM's 32-bit model numbers, for the names this game has.
+pub fn ped_model_of_hash(hash: i32) -> Option<u64> {
+    listed_peds().find(|(name, _)| joaat(name) == hash).map(|(_, m)| m)
+}
+
 /// What a script calls by a plain name, and the plain names it makes.
 #[derive(Default)]
 pub(crate) struct Names {
@@ -292,6 +321,19 @@ impl Vm {
                     e.push(text);
                 }
                 Ok(())
+            })?)?;
+            // A FiveM model number (or text) as the 16 hex digits of the
+            // listed model it names, or nil.
+            host.raw_set("ped_model", lua.create_function(|_, v: Value| {
+                let model = match v {
+                    Value::Integer(n) => i32::try_from(n).ok().or_else(|| u32::try_from(n).ok().map(|u| u as i32)).and_then(ped_model_of_hash),
+                    Value::Number(n) if n.fract() == 0. && (f64::from(i32::MIN)..=f64::from(u32::MAX)).contains(&n) => {
+                        ped_model_of_hash(if n < 0. { n as i32 } else { n as u32 as i32 })
+                    }
+                    Value::String(s) => ped_model(&s.to_string_lossy()),
+                    _ => None,
+                };
+                Ok(model.map(|m| format!("{m:016x}")))
             })?)?;
             host.raw_set("string_methods", lua.create_function(|lua, methods: Table| {
                 let meta = lua.create_table()?;

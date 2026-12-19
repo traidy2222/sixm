@@ -4503,3 +4503,134 @@ fn a_server_resource_makes_a_random_token() {
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The kinds of the server's people's event among `events`: `"npc 1"`,
+/// `"npc_gone 1"`, `"reset"`.
+fn npcs_in(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Script { name, args } if name == "sixm:npcs" => match args.first().and_then(Json::as_str) {
+                Some("npc_reset") => Some("reset".to_owned()),
+                Some(kind @ ("npc" | "npc_gone")) => Some(format!("{kind} {}", args[1])),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// `npc.create` stands a person for every game in its zone that said
+/// `sixm:npcs:ok`, and for those who come to that zone later; a game that never
+/// said it is told nothing; a press from a game near it reaches the scripts as
+/// `npc_interact`, one from too far doesn't; scripts can't send the people's
+/// event; the resource's restart takes its people away.
+#[test]
+fn server_people_reach_the_games_of_their_zone_and_their_presses_the_scripts() {
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-npcs-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    let dir = root.join("shop");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        on("npc_interact", function(p, id) print("pressed", p, id) end)
+        register_command("n", function(_, a)
+            if a[1] == "make" then
+                local id, why = npc.create({ model = "0c612b03bf8bde40", x = 1, y = 2, z = 3, heading = 90,
+                    interact = "Talk", zone = tonumber(a[2]), scenario = "03f4c5c7", name = "Clerk" })
+                print("made", id, why)
+            elseif a[1] == "zone" then
+                set_zone(tonumber(a[2]), tonumber(a[3]))
+            elseif a[1] == "get" then
+                local n = npc.get(tonumber(a[2]))
+                print("got", n.model, n.zone, n.scenario, n.resource, n.name, #npc.list(), #npc.list(7))
+            elseif a[1] == "bad" then
+                print("bad", pcall(npc.create, { model = "nobody", x = 0, y = 0, z = 0 }))
+            elseif a[1] == "forge" then
+                print("forged", pcall(net.emit, -1, "sixm:npcs", "npc_reset"))
+            end
+        end, {restricted = true})
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    // Carol's game is from before the server's people: it never says so.
+    let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    wait(&b, 10);
+    wait(&c, 10);
+    a.emit("sixm:npcs:ok", Vec::new());
+    b.emit("sixm:npcs:ok", Vec::new());
+    wait(&a, 200);
+    let (ia, ib) = (a.view().id.unwrap(), b.view().id.unwrap());
+    let said = |line: &str| lines.lock().unwrap().iter().any(|l| l.contains(line));
+    r.console("n make 0");
+    assert!(said("made 1 nil"), "{:?}", lines.lock().unwrap());
+    let seen = wait(&a, 300);
+    assert_eq!(npcs_in(&seen), ["npc 1"], "the zone's games are told");
+    let told = seen.iter().find_map(|e| match e {
+        Event::Script { name, args } if name == "sixm:npcs" && args[0] == "npc" => Some(args.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        told,
+        Some(vec![
+            json!("npc"),
+            json!(1),
+            json!("0c612b03bf8bde40"),
+            json!([1.0, 2.0, 3.0]),
+            json!(90.0),
+            json!({"scenario": "03f4c5c7", "invincible": true, "frozen": true, "interact": "Talk"}),
+        ])
+    );
+    assert_eq!(npcs_in(&wait(&b, 10)), ["npc 1"]);
+    assert!(npcs_in(&wait(&c, 10)).is_empty(), "a game that never said it takes them");
+    r.console("n make 7");
+    assert!(said("made 2 nil"));
+    assert!(npcs_in(&wait(&a, 200)).is_empty() && npcs_in(&wait(&b, 10)).is_empty(), "nobody in zone 7");
+    r.console("n get 1");
+    assert!(said("got 0c612b03bf8bde40 0 03f4c5c7 shop Clerk 2 1"), "{:?}", lines.lock().unwrap());
+    r.console("n bad");
+    assert!(said("bad false"), "{:?}", lines.lock().unwrap());
+    r.console("n forge");
+    assert!(said("forged false"), "{:?}", lines.lock().unwrap());
+    assert!(npcs_in(&wait(&a, 100)).is_empty(), "nothing forged reaches a game");
+    // Bob goes to zone 7: he forgets zone 0's people and meets zone 7's.
+    r.console(&format!("n zone {ib} 7"));
+    assert_eq!(npcs_in(&wait(&b, 300)), ["reset", "npc 2"]);
+    // Alice presses the clerk from where she stands: the scripts hear it.
+    a.send_state(PlayerState { seq: 1, pos: [1.5, 2.0, 3.0], ..PlayerState::default() });
+    wait(&a, 200);
+    a.emit("sixm:npc", vec![json!(1)]);
+    wait(&a, 200);
+    assert!(said(&format!("pressed {ia} 1")), "{:?}", lines.lock().unwrap());
+    // From too far, or on another zone's person, nothing.
+    a.emit("sixm:npc", vec![json!(2)]);
+    a.send_state(PlayerState { seq: 2, pos: [40.0, 2.0, 3.0], ..PlayerState::default() });
+    wait(&a, 300);
+    a.emit("sixm:npc", vec![json!(1)]);
+    wait(&a, 200);
+    assert_eq!(lines.lock().unwrap().iter().filter(|l| l.contains("pressed")).count(), 1, "{:?}", lines.lock().unwrap());
+    // The resource starts again: its people go from every game.
+    assert!(r.console("restart shop").contains("restarted"));
+    assert_eq!(npcs_in(&wait(&a, 300)), ["npc_gone 1"]);
+    assert_eq!(npcs_in(&wait(&b, 10)), ["npc_gone 2"]);
+    assert!(npcs_in(&wait(&c, 10)).is_empty());
+}

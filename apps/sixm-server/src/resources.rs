@@ -92,6 +92,7 @@ mod projection;
 mod doors;
 mod player_data;
 mod event_limits;
+mod npcs;
 mod connecting;
 
 #[derive(Deserialize, Default)]
@@ -724,6 +725,8 @@ struct Host {
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
     /// The scripts' limits on players' events (`net.limit`).
     limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// People the scripts stand for everyone (`npc.create`).
+    npcs: std::rc::Rc<std::cell::RefCell<npcs::Npcs>>,
     /// Players joining, until the resources let them in or refuse them.
     joins: std::rc::Rc<std::cell::RefCell<connecting::Joins>>,
     /// The last number given to a running copy of a resource.
@@ -1290,6 +1293,7 @@ impl Host {
             refusal_log: Default::default(),
             player_data: Default::default(),
             limits: Default::default(),
+            npcs: Default::default(),
             joins: Default::default(),
             last_owner: 0,
         }
@@ -1437,6 +1441,7 @@ impl Host {
             self.send_player_data();
             self.sample_places();
             self.sample_seats();
+            self.sample_npcs();
             self.sample_objects();
             self.projection.tick(&self.handle,&self.world);
             self.doors.borrow_mut().send(&self.handle, None);
@@ -1485,6 +1490,7 @@ impl Host {
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
                 self.limits.borrow_mut().left(p.id);
+                self.npcs.borrow_mut().left(p.id);
                 self.seats.left(p.id);
             }
             In::Died { player, killer, weapon } => {
@@ -1598,6 +1604,20 @@ impl Host {
                         }),
                     ],
                 );
+            }
+            In::Event { from, name, args, .. } if name == npcs::READY && args.is_empty() => {
+                // This game takes the server's people: told at the next pass.
+                self.npcs.borrow_mut().ready(from);
+            }
+            In::Event { from, name, args, .. } if name == npcs::PRESS => {
+                // A game's press on a person: checked, then the scripts hear it.
+                if let Some(id) = args.first().and_then(Json::as_u64) {
+                    let (zone, at) = (self.handle.zone(from), self.handle.player(from).and_then(|(_, at)| at));
+                    let heard = zone.is_some_and(|zone| self.npcs.borrow_mut().press(from, id, zone, at, Instant::now()).is_ok());
+                    if heard {
+                        self.fire_all("npc_interact", &[Json::from(from), Json::from(id)]);
+                    }
+                }
             }
             In::Event { from, name, args, .. } => {
                 // Dropped before any resource hears it; not a kick.
@@ -1783,6 +1803,34 @@ impl Host {
         self.joins.borrow_mut().asked(n, refused);
     }
 
+    /// Brings each game up to the people of its zone, and sends what the
+    /// scripts changed.
+    fn sample_npcs(&mut self) {
+        if self.npcs.borrow().idle() {
+            return;
+        }
+        let seen: Vec<npcs::Seen> = self
+            .handle
+            .players()
+            .iter()
+            .filter_map(|p| {
+                Some(npcs::Seen {
+                    id: p.id,
+                    zone: self.handle.zone(p.id)?,
+                    takes: self.npcs.borrow().takes(p.id),
+                })
+            })
+            .collect();
+        let out = {
+            let mut n = self.npcs.borrow_mut();
+            n.sync(&seen);
+            n.take()
+        };
+        for o in out {
+            self.handle.emit(Target::Player(o.to), npcs::EVENT, o.args);
+        }
+    }
+
     fn fire_all(&self, event: &str, args: &[Json]) {
         for (name, r) in &self.running {
             for e in r.vm.fire(event, args) {
@@ -1894,6 +1942,7 @@ impl Host {
                 r.vm.fire("resource_stopping", &[]);
                 // After its last callback, which may still set a limit.
                 self.limits.borrow_mut().stopped(r.owner);
+                self.npcs.borrow_mut().stopped(r.owner);
                 // Nobody waits on a resource that is gone.
                 self.joins.borrow_mut().stopped(name);
                 r.db.stop();
@@ -2021,6 +2070,7 @@ impl Host {
                     old.vm.fire("resource_stopping", &[]);
                     // After its last callback, which may still set a limit.
                     self.limits.borrow_mut().stopped(old.owner);
+                    self.npcs.borrow_mut().stopped(old.owner);
                     old.db.stop();
                     old.net.stop();
                 }
@@ -2053,6 +2103,7 @@ impl Host {
             Err(e) => {
                 // What its scripts set before they failed goes with them.
                 self.limits.borrow_mut().stopped(owner);
+                self.npcs.borrow_mut().stopped(owner);
                 format!("{name} not started: {e}")
             }
         }
@@ -2118,6 +2169,9 @@ impl Host {
             if name == player_data::EVENT {
                 return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use player_data.set)", player_data::EVENT)));
             }
+            if name == npcs::EVENT {
+                return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use npc.create)", npcs::EVENT)));
+            }
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
             h.emit(to, &name, to_json(lua, args)?);
             Ok(())
@@ -2154,6 +2208,7 @@ impl Host {
         })?;
         let data = self.player_data.clone();
         vm.function("player_data", "is_private", move |_, (id, key): (u32, String)| Ok(data.borrow().is_private(id, &key)))?;
+        npc_api(vm, &self.npcs, owner)?;
         let limits = self.limits.clone();
         vm.function("net", "limit", move |_, (name, count, ms): (Value, Value, Value)| {
             let fail = |why: &str| mlua::Error::runtime(format!("net.limit: {why}"));
@@ -2662,6 +2717,159 @@ fn object_json(o: &larp_net::server::ObjectView) -> Json {
         j["quiet"] = serde_json::json!(quiet);
     }
     j
+}
+
+/// A person's fields as a script gives them (`npc.create`, `npc.set`): each
+/// one there, checked. `false` takes an optional one away.
+fn npc_change(t: &mlua::Table) -> mlua::Result<npcs::Change> {
+    let fail = |why: String| mlua::Error::runtime(why);
+    let number = |k: &str| -> mlua::Result<Option<f32>> {
+        match t.raw_get::<Value>(k)? {
+            Value::Nil => Ok(None),
+            Value::Integer(n) => Ok(Some(n as f32)),
+            Value::Number(n) if n.is_finite() => Ok(Some(n as f32)),
+            _ => Err(fail(format!("{k} is a number"))),
+        }
+    };
+    let flag = |k: &str| -> mlua::Result<Option<bool>> {
+        match t.raw_get::<Value>(k)? {
+            Value::Nil => Ok(None),
+            Value::Boolean(b) => Ok(Some(b)),
+            _ => Err(fail(format!("{k} is true or false"))),
+        }
+    };
+    let words = |k: &str| -> mlua::Result<Option<Option<String>>> {
+        match t.raw_get::<Value>(k)? {
+            Value::Nil => Ok(None),
+            Value::Boolean(false) => Ok(Some(None)),
+            Value::String(s) => Ok(Some(Some(s.to_str()?.to_owned()))),
+            _ => Err(fail(format!("{k} is text, or false for none"))),
+        }
+    };
+    let model = match t.raw_get::<Value>("model")? {
+        Value::Nil => None,
+        Value::String(s) => Some(
+            sixm_script::fivem::ped_model(&s.to_string_lossy())
+                .ok_or_else(|| fail(format!("model {} is not 1 to 16 hex digits nor a name from the peds list", s.to_string_lossy())))?,
+        ),
+        _ => return Err(fail("a model is text: its hex, or a name from the peds list".into())),
+    };
+    let preset = match t.raw_get::<Value>("preset")? {
+        Value::Nil => None,
+        Value::Boolean(false) => Some(None),
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            let key = (text.len() == 8).then(|| u32::from_str_radix(&text, 16).ok()).flatten();
+            Some(Some(key.ok_or_else(|| fail(format!("preset {text} is not 8 hex digits, as skin.preset gives it")))?))
+        }
+        _ => return Err(fail("a preset is 8 hex digits, or false for none".into())),
+    };
+    let scenario = match t.raw_get::<Value>("scenario")? {
+        Value::Nil => None,
+        Value::Boolean(false) => Some(None),
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            let hex = text.strip_prefix("0x").unwrap_or(&text);
+            let hash = (!hex.is_empty() && hex.len() <= 8).then(|| u32::from_str_radix(hex, 16).ok()).flatten().filter(|h| *h != 0);
+            Some(Some(hash.ok_or_else(|| fail(format!("scenario {text} is not a hash of 1 to 8 hex digits")))?))
+        }
+        v @ (Value::Integer(_) | Value::Number(_)) => {
+            let hash = whole(&v).and_then(|n| u32::try_from(n).ok()).filter(|h| *h != 0);
+            Some(Some(hash.ok_or_else(|| fail("a scenario's hash is a whole number from 1 to 0xFFFFFFFF".into()))?))
+        }
+        _ => return Err(fail("a scenario is its hash, or false for none".into())),
+    };
+    let zone = match (t.raw_get::<Value>("zone")?, t.raw_get::<Value>("bucket")?) {
+        (Value::Nil, Value::Nil) => None,
+        (v, Value::Nil) | (Value::Nil, v) => {
+            Some(whole(&v).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| fail("a zone is a whole number from 0".into()))?)
+        }
+        _ => return Err(fail("a zone, or a bucket: not both".into())),
+    };
+    Ok(npcs::Change {
+        model,
+        pos: [number("x")?, number("y")?, number("z")?],
+        heading: number("heading")?,
+        zone,
+        preset,
+        scenario,
+        invincible: flag("invincible")?,
+        frozen: flag("frozen")?,
+        name: words("name")?,
+        interact: words("interact")?,
+    })
+}
+
+/// A person as scripts read it (`npc.get`, `npc.list`).
+fn npc_json(id: u64, resource: &str, n: &npcs::Npc) -> Json {
+    let mut o = serde_json::json!({
+        "id": id,
+        "resource": resource,
+        "model": format!("{:016x}", n.model),
+        "x": n.pos[0], "y": n.pos[1], "z": n.pos[2],
+        "heading": n.heading,
+        "zone": n.zone,
+        "invincible": n.invincible,
+        "frozen": n.frozen,
+    });
+    if let Some(p) = n.preset {
+        o["preset"] = Json::from(format!("{p:08x}"));
+    }
+    if let Some(s) = n.scenario {
+        o["scenario"] = Json::from(format!("{s:08x}"));
+    }
+    if let Some(name) = &n.name {
+        o["name"] = Json::from(name.as_str());
+    }
+    if let Some(w) = &n.interact {
+        o["interact"] = Json::from(w.as_str());
+    }
+    o
+}
+
+/// `npc.create`, `npc.set`, `npc.remove`, `npc.get` and `npc.list` for
+/// resource copy `owner`. What changes is sent at the host's next pass.
+fn npc_api(vm: &Vm, all: &std::rc::Rc<std::cell::RefCell<npcs::Npcs>>, owner: u64) -> Result<(), String> {
+    let (state, resource) = (all.clone(), vm.name().to_owned());
+    vm.function("npc", "create", move |_, t: mlua::Table| {
+        let c = npc_change(&t).map_err(|e| mlua::Error::runtime(format!("npc.create: {e}")))?;
+        let (Some(model), [Some(x), Some(y), Some(z)]) = (c.model, c.pos) else {
+            return Err(mlua::Error::runtime("npc.create: a model and x, y, z are needed"));
+        };
+        let mut n = npcs::Npc::new(model, [x, y, z]);
+        let c = npcs::Change { model: None, pos: [None; 3], ..c };
+        c.apply_to(&mut n);
+        Ok(match state.borrow_mut().create(owner, &resource, n, Instant::now()) {
+            Ok(id) => (Some(id), None),
+            Err(why) => (None, Some(why)),
+        })
+    })?;
+    let state = all.clone();
+    vm.function("npc", "set", move |_, (id, t): (u64, mlua::Table)| {
+        let c = npc_change(&t).map_err(|e| mlua::Error::runtime(format!("npc.set: {e}")))?;
+        Ok(match state.borrow_mut().set(owner, id, &c, Instant::now()) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        })
+    })?;
+    let state = all.clone();
+    vm.function("npc", "remove", move |_, id: u64| Ok(state.borrow_mut().remove(owner, id)))?;
+    let state = all.clone();
+    vm.function("npc", "get", move |lua, id: u64| match state.borrow().get(id) {
+        Some((resource, n)) => sixm_script::to_lua(lua, &npc_json(id, resource, n)),
+        None => Ok(Value::Nil),
+    })?;
+    let state = all.clone();
+    vm.function("npc", "list", move |lua, zone: Option<u32>| {
+        let list: Vec<Json> = state
+            .borrow()
+            .all()
+            .filter(|(_, _, n)| zone.is_none_or(|z| n.zone == z))
+            .map(|(id, resource, n)| npc_json(id, resource, n))
+            .collect();
+        sixm_script::to_lua(lua, &Json::from(list))
+    })?;
+    Ok(())
 }
 
 /// A player as scripts see them. `car`, when known: the shared car they are
