@@ -890,6 +890,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityCollisionDisabled` | `e` | Client. Returns whether collision was disabled for `e` by this resource (`false` if unset). | `GetEntityCollisionDisabled(e)` |
 | `SetEntityAsMissionEntity` | `e, toggle?, unk?` | Client. Marks `e` as a mission entity in this resource (`false`/`0` clears); does not change game persistence or sync. | `SetEntityAsMissionEntity(e, true, true)` |
 | `IsEntityAMissionEntity` | `e` | Client. Returns whether `e` is marked as a mission entity in this resource (`false` if unset). | `IsEntityAMissionEntity(e)` |
+| `NetworkHasControlOfEntity` | `e` | Client. Returns `DoesEntityExist(e)` (or `e ~= 0` when unavailable); does not transfer network ownership. | `NetworkHasControlOfEntity(e)` |
+| `NetworkRequestControlOfEntity` | `e` | Client. Returns `DoesEntityExist(e)` (or `e ~= 0` when unavailable) so wait loops do not hang; does not transfer network ownership. | `NetworkRequestControlOfEntity(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |

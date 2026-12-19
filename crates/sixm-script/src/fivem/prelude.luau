@@ -2468,6 +2468,14 @@ if game.DeleteEntity then
         function IsEntityAMissionEntity(e)
             return mission[e] == true
         end
+    local function exists(e)
+        return e ~= nil and e ~= 0 and (if host.env.DoesEntityExist then host.env.DoesEntityExist(e) == true else true)
+    end
+    if not game.NetworkHasControlOfEntity then
+        function NetworkHasControlOfEntity(e) return exists(e) end
+    end
+    if not game.NetworkRequestControlOfEntity then
+        function NetworkRequestControlOfEntity(e) return exists(e) end
     end
 end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
