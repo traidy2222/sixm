@@ -2666,6 +2666,9 @@ fn get_closest_ped_finds_nearest_ped() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, 20, false, 0]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
