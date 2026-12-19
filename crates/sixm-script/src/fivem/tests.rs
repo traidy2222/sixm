@@ -2727,33 +2727,6 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
-fn set_interval_repeats_and_clears_cleanly() {
-    let (vm, _) = vm_with("iv", true, &Info::default(), None, |_, _| {});
-    vm.load_fivem(
-        "iv.lua",
-        r#"
-        COUNT_A, COUNT_B = 0, 0
-        local id_a
-        id_a = SetInterval(function(step)
-            COUNT_A = COUNT_A + step
-            if COUNT_A >= 6 then ClearInterval(id_a) end
-        end, 5, 2)
-        local id_b = Citizen.SetInterval(5, function()
-            COUNT_B = COUNT_B + 1
-        end)
-        Citizen.ClearInterval(id_b)
-        "#,
-    )
-    .unwrap();
-    for _ in 0..8 {
-        std::thread::sleep(std::time::Duration::from_millis(8));
-        assert_eq!(vm.tick(), Vec::<String>::new());
-    }
-    assert_eq!(vm.eval("return { COUNT_A, COUNT_B }").unwrap(), json!([6, 0]));
-
-}
-
-#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
@@ -2782,10 +2755,206 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
 }
 
 #[test]
+fn set_interval_repeats_and_clears_cleanly() {
+    let (vm, _) = vm_with("iv", true, &Info::default(), None, |_, _| {});
+    vm.load_fivem(
+        "iv.lua",
+        r#"
+        COUNT_A, COUNT_B = 0, 0
+        local id_a
+        id_a = SetInterval(function(step)
+            COUNT_A = COUNT_A + step
+            if COUNT_A >= 6 then ClearInterval(id_a) end
+        end, 5, 2)
+        local id_b = Citizen.SetInterval(5, function()
+            COUNT_B = COUNT_B + 1
+        end)
+        Citizen.ClearInterval(id_b)
+        "#,
+    )
+    .unwrap();
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        assert_eq!(vm.tick(), Vec::<String>::new());
+    }
+    assert_eq!(vm.eval("return { COUNT_A, COUNT_B }").unwrap(), json!([6, 0]));
+
+}
+
+#[test]
+fn table_wipe_and_string_strsplit() {
+    let (vm, _) = vm_with("wipe", true, &Info::default(), None, |_, _| {});
+    vm.load_fivem(
+        "wipe.lua",
+        r#"
+        local t = { 1, 2, a = 3 }
+        local same = table.wipe(t)
+        assert(same == t and next(t) == nil)
+        local a, b, c = string.strsplit(",", "x,,z")
+        local p, q = string.strsplit(":", "one:two:three", 2)
+        local c1, c2, c3 = string.strsplit("", "abc")
+        GOT = { a, b, c, p, q, c1, c2, c3 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(["x", "", "z", "one", "two:three", "a", "b", "c"]));
+
+}
+
+#[test]
+fn is_vehicle_seat_free_checks_ped_in_seat() {
+    let (vm, _) = vm_with("seat", true, &Info::default(), None, |vm, _| {
+        vm.load(
+            "objs",
+            r#"
+            object = function(id) return id == 10 and { id = 10, kind = 'vehicle', owner = 1 } or nil end
+            players = function() return { { id = 1, name = 'a', car = { object = 10, driver = true } } } end
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem("seat.lua", "GOT = { IsVehicleSeatFree(0x40000000 + 10, -1), IsVehicleSeatFree(0x40000000 + 10, 0) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true]));
+
+}
+
+#[test]
+fn vehicle_plate_text_set_and_get() {
+    let (vm, _) = vm_with("plt", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetVehicleNumberPlateText = function() return '' end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "plt.lua",
+        r#"
+        local a = GetVehicleNumberPlateText(66)
+        SetVehicleNumberPlateText(66, "FASTERMP99")
+        local b = GetVehicleNumberPlateText(66)
+        GOT = { a, b }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(["", ""]));
+
+}
+
+#[test]
+fn vehicle_dashboard_speed_forwards_entity_speed() {
+    let (vm, _) = vm_with("dspd", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetEntitySpeed = function(v) return v == 44 and 22.5 or 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("dspd.lua", "GOT = { GetVehicleDashboardSpeed(44), GetVehicleDashboardSpeed(99) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([22.5, 0]));
+
+}
+
+#[test]
 fn get_number_of_players_counts_visible_players() {
     let (vm, _) = vm_with("count", false, &Info::default(), None, |vm, _| {
         vm.load("mocks", "function players() return { { id = 1 }, { id = 2 } } end").unwrap();
     });
     vm.load_fivem("count.lua", "GOT = GetNumberOfPlayers()").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!(2));
+}
+
+#[test]
+fn gameplay_cam_relative_heading_and_pitch_compute_signed_deltas() {
+    let (vm, _) = vm_with("camrel", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 1 end,
+                GetGameplayCamRot = function() return 15.0, 0.0, 10.0 end,
+                GetEntityHeading = function() return 350.0 end,
+                GetEntityPitch = function() return 5.0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem("camrel.lua", "GOT = { GetGameplayCamRelativeHeading(), GetGameplayCamRelativePitch() }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([20, 10]));
+}
+
+#[test]
+fn get_vehicle_ped_is_trying_to_enter_delegates_to_entering() {
+    let (vm, _) = vm_with("enter", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { GetVehiclePedIsEntering = function(p) return if p == 1 then 42 else 0 end }")
+            .unwrap();
+    });
+    vm.load_fivem("enter.lua", "GOT = { GetVehiclePedIsTryingToEnter(1), GetVehiclePedIsTryingToEnter(2) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([42, 0]));
+}
+
+#[test]
+fn is_vehicle_model_compares_entity_model_hash() {
+    let (vm, _) = vm_with("vehmodel", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { DoesEntityExist = function(e) return e == 10 end, GetEntityModel = function(e) return if e == 10 then 0x5678 else 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "vehmodel.lua",
+        "GOT = { IsVehicleModel(10, 0x5678), IsVehicleModel(10, 0x1111), IsVehicleModel(99, 0x5678) }",
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, false]));
+}
+
+#[test]
+fn get_vehicle_number_of_passengers_counts_occupied_passenger_seats() {
+    let (vm, _) = vm_with("passengers", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            local seats = { [-1] = 10, [0] = 0, [1] = 20, [2] = 30 }
+            __fivem.game = {
+                DoesEntityExist = function(v) return v == 5 end,
+                GetVehicleMaxNumberOfPassengers = function() return 3 end,
+                GetPedInVehicleSeat = function(_, s) return seats[s] or 0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "passengers.lua",
+        "GOT = { GetVehicleNumberOfPassengers(5), GetVehicleNumberOfPassengers(99) }",
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([2, 0]));
+}
+
+#[test]
+fn get_seat_ped_is_using_finds_driver_and_passenger_seats() {
+    let (vm, _) = vm_with("seat", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            local veh_of = { [1] = 10, [2] = 10 }
+            local seats = { [-1] = 1, [1] = 2 }
+            __fivem.game = {
+                GetVehiclePedIsIn = function(p) return veh_of[p] or 0 end,
+                GetVehicleMaxNumberOfPassengers = function() return 3 end,
+                GetPedInVehicleSeat = function(_, s) return seats[s] or 0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem("seat.lua", "GOT = { GetSeatPedIsUsing(1), GetSeatPedIsUsing(2), GetSeatPedIsUsing(3) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([-1, 1, -2]));
 }

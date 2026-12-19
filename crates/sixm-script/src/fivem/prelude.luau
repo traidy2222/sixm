@@ -2460,6 +2460,7 @@ if game.GetGameplayCamRot and game.PlayerPedId and game.GetEntityPitch then
         local ep = game.GetEntityPitch(game.PlayerPedId())
         return (tonumber(pitch) or 0) - (tonumber(ep) or 0)
     end
+end
 if game.GetVehiclePedIsEntering then
     function GetVehiclePedIsTryingToEnter(ped) return game.GetVehiclePedIsEntering(ped) end
 end
@@ -2468,6 +2469,8 @@ if game.GetEntityModel and game.DoesEntityExist then
         if game.DoesEntityExist(veh) ~= true then return false end
         local h = if raw_type(model) == "number" then model else GetHashKey(model)
         return game.GetEntityModel(veh) == h
+    end
+end
 if game.GetVehicleMaxNumberOfPassengers and game.GetPedInVehicleSeat then
     function GetVehicleNumberOfPassengers(veh)
         if game.DoesEntityExist and game.DoesEntityExist(veh) ~= true then return 0 end
@@ -2478,6 +2481,8 @@ if game.GetVehicleMaxNumberOfPassengers and game.GetPedInVehicleSeat then
             if p and p ~= 0 then count += 1 end
         end
         return count
+    end
+end
 if game.GetVehiclePedIsIn and game.GetVehicleMaxNumberOfPassengers and game.GetPedInVehicleSeat then
     function GetSeatPedIsUsing(ped)
         local veh = game.GetVehiclePedIsIn(ped, false)
@@ -2687,6 +2692,7 @@ do
     end
     if not game.SetVehicleNumberPlateText then
         function SetVehicleNumberPlateText() end
+    end
     if not game.GetVehicleDashboardSpeed then
         function GetVehicleDashboardSpeed(veh)
             return if host.env.GetEntitySpeed then host.env.GetEntitySpeed(veh) else 0.0
