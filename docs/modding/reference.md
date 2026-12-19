@@ -886,6 +886,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsEntityVisible` | `e` | Client. Returns whether `e` is marked visible in this resource (`true` if unset), not the game's drawing state. | `IsEntityVisible(e)` |
 | `SetEntityMaxSpeed` | `e, speed` | Client. No effect in the game yet (said once in the console): only remembers the value for this resource (clamped `>= 0`). | `SetEntityMaxSpeed(e, 30.0)` |
 | `GetEntityMaxSpeed` | `e` | Client. The value this resource last set, else `0.0`, not the model's top speed. | `GetEntityMaxSpeed(e)` |
+| `SetEntityCollision` | `e, toggle, keepPhysics?` | Client. Stores per-resource entity collision state (`false`/`0` disables); does not change game physics or sync. | `SetEntityCollision(e, false, true)` |
+| `GetEntityCollisionDisabled` | `e` | Client. Returns whether collision was disabled for `e` by this resource (`false` if unset). | `GetEntityCollisionDisabled(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |

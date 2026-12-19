@@ -2445,6 +2445,17 @@ if game.DeleteEntity then
         end
         function GetEntityMaxSpeed(e)
             return max_speeds[e] or 0.0
+    local no_collision = {}
+    if not game.SetEntityCollision then
+        function SetEntityCollision(e, toggle)
+            if e ~= nil and e ~= 0 then
+                no_collision[e] = (toggle == false or toggle == 0) or nil
+            end
+        end
+    end
+    if not game.GetEntityCollisionDisabled then
+        function GetEntityCollisionDisabled(e)
+            return no_collision[e] == true
         end
     end
 end
