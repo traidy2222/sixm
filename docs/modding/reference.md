@@ -956,6 +956,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleMod` | `v, modType, modIndex, customTires?` | Client. Stores per-resource mod index for `modType`; does not change game rendering or sync. | `SetVehicleMod(v, 11, 2, false)` |
 | `GetVehicleMod` | `v, modType` | Client. Returns mod index stored by this resource (`-1` if unset). | `GetVehicleMod(v, 11)` |
 | `GetNumVehicleMods` | `v, modType` | Client. Returns `0` (mod counts unavailable without game native). | `GetNumVehicleMods(v, 11)` |
+| `ToggleVehicleMod` | `v, modType, toggle` | Client. Stores per-resource toggle mod state (e.g. turbo `18`); does not change game rendering or sync. | `ToggleVehicleMod(v, 18, true)` |
+| `IsToggleModOn` | `v, modType` | Client. Returns whether toggle mod `modType` is enabled in this resource (`false` if unset). | `IsToggleModOn(v, 18)` |
 | `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
 | `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
 | `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |
