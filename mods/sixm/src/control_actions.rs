@@ -23,6 +23,32 @@ const ACTIONS: &[(&str, &str, bool)] = &[
 /// `DISABLE_CONTROL_ACTION`. Seen working in the game with aim and jump.
 pub(crate) const PLAYER: i32 = 0;
 
+/// What noclip keeps from the game while it holds the player on foot: the
+/// walking trio (seen in the game to stop walking only together), sprint,
+/// jump, getting into a car and the attacks. Pressing the walk key on the
+/// held body crashed the game (#562) and blocking walking ended that.
+pub(crate) const STILL_ON_FOOT: &[&str] = &[
+    "input_move_ud", "input_move_lr", "input_move_up_only", "input_sprint",
+    "jump", "enter", "attack", "aim", "punch", "grapple",
+];
+/// The same in the car it holds: driving it and getting out. Not yet seen
+/// working in the game; a name the game has no action for changes nothing.
+pub(crate) const STILL_IN_CAR: &[&str] = &[
+    "input_veh_accelerate", "input_veh_brake", "input_veh_move_lr", "input_veh_handbrake",
+    "input_veh_exit", "enter", "attack", "aim",
+];
+
+/// Keeps `names` from the game for this frame (`DISABLE_CONTROL_ACTION`,
+/// group [`PLAYER`]); the game forgets it at the end of the frame.
+pub(crate) fn keep(m: &larp_mod_api::Mod, names: &[&str]) {
+    for name in names {
+        if let Some(id) = action(name) {
+            let args = larp_mod_api::Args::new().int(PLAYER).int(id as i32).bool(false);
+            m.call(larp_mod_api::natives::DISABLE_CONTROL_ACTION, &args);
+        }
+    }
+}
+
 /// The action a script name stands for; the name is not case sensitive.
 pub(crate) fn action(name: &str) -> Option<u32> {
     if name.len() > 96 { return None; }
@@ -86,6 +112,20 @@ mod tests {
         for (name, id) in pinned {
             assert_eq!(action(name), Some(id), "{name}");
         }
+    }
+
+    /// The walking trio is what keeps a player from walking (seen in the
+    /// game, docs/modding/reference.md `input.block`): noclip must hold all
+    /// three, and every name it keeps must be one the game has an id for.
+    #[test]
+    fn noclip_keeps_the_walking_controls_and_only_names_with_ids() {
+        for walk in ["input_move_ud", "input_move_lr", "input_move_up_only"] {
+            assert!(STILL_ON_FOOT.contains(&walk), "{walk}");
+        }
+        for name in STILL_ON_FOOT.iter().chain(STILL_IN_CAR) {
+            assert!(action(name).is_some(), "{name}");
+        }
+        assert!(STILL_IN_CAR.contains(&"enter") && STILL_ON_FOOT.contains(&"jump"));
     }
 
     #[test]

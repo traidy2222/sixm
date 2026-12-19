@@ -543,10 +543,10 @@ const STICK_MOVES: f32 = 0.35;
 /// Where W, A, S and D are on a US keyboard (scan codes), and those letters.
 /// The walking keys are in these places on every keyboard: Z, Q, S and D on a
 /// French one, where W does something else.
-const WASD: [(u32, u32); 4] = [(0x11, 0x57), (0x1E, 0x41), (0x1F, 0x53), (0x20, 0x44)];
+pub(crate) const WASD: [(u32, u32); 4] = [(0x11, 0x57), (0x1E, 0x41), (0x1F, 0x53), (0x20, 0x44)];
 
 /// The key in that place, or the letter where the system can't tell.
-fn key_at((place, letter): (u32, u32), vk_at: impl Fn(u32) -> u32) -> u32 {
+pub(crate) fn key_at((place, letter): (u32, u32), vk_at: impl Fn(u32) -> u32) -> u32 {
     match vk_at(place) {
         0 => letter,
         key => key,
@@ -554,7 +554,7 @@ fn key_at((place, letter): (u32, u32), vk_at: impl Fn(u32) -> u32) -> u32 {
 }
 
 /// The virtual key in a place of the keyboard, in the player's layout.
-fn vk_at(scan: u32) -> u32 {
+pub(crate) fn vk_at(scan: u32) -> u32 {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyW};
