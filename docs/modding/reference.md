@@ -877,6 +877,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityRotation` | `e, ignored?` | Degree vector3, fixed rotation order 2. | `GetEntityRotation(e,2)` |
 | `GetGameplayCamCoord` | none | World position vector3 of the gameplay camera, or `0,0,0` before the game answers. | `GetGameplayCamCoord()` |
 | `GetGameplayCamRot` | `ignored?` | Degree vector3 (pitch, roll, yaw) of the gameplay camera, fixed rotation order 2. | `GetGameplayCamRot(2)` |
+| `GetGameplayCamRelativeHeading` | none | Client. Signed gameplay camera yaw relative to `PlayerPedId()` heading, in `[-180, 180)`. | `GetGameplayCamRelativeHeading()` |
+| `GetGameplayCamRelativePitch` | none | Client. Gameplay camera pitch relative to `PlayerPedId()` pitch, in degrees. | `GetGameplayCamRelativePitch()` |
 | `GetGameplayCamFov` | none | Field of view in degrees of the gameplay camera. | `GetGameplayCamFov()` |
 | `GetFinalRenderedCamCoord` | none | World position vector3 of the camera the player sees through (the gameplay camera, or a scripted one). | `GetFinalRenderedCamCoord()` |
 | `GetFinalRenderedCamRot` | `ignored?` | Degree vector3 (pitch, roll, yaw) of the rendered camera, fixed rotation order 2. | `GetFinalRenderedCamRot(2)` |
