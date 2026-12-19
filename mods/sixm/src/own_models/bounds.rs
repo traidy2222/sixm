@@ -601,6 +601,9 @@ fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted, from: Option<Box<Pr
 }
 
 #[cfg(test)]
+pub(super) use tests::walk_loaded;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -861,6 +864,42 @@ mod tests {
         }).collect();
         Model { info, d, buffers }
     }
+    /// A loaded model with one part per `loaded` shape, each part's corner buffer holding that
+    /// shape's bytes (as a slot that stayed loaded holds them), walked whole for `wanted` as
+    /// placement's fit walks it.
+    pub(in crate::own_models) fn walk_loaded(loaded: &[Shape], keyed: bool, wanted: &Wanted) -> Fitted {
+        let mut f = Fake(Vec::new());
+        let unit = ([-0.5; 3], [0.5; 3]);
+        let (info, d) = (f.block(0x60), f.block(0x80));
+        for at in [info, d] {
+            Fake::put(at + 0x20, [0f32, 0., 0., 0.9]);
+            Fake::boxed(at + 0x30, unit.0, unit.1);
+        }
+        let (list, array, m) = (f.block(0x10), f.block(8), f.block(0x40));
+        let slots = f.block(8 * loaded.len().max(1));
+        Fake::put(d + 0x50, list);
+        Fake::put(list, array);
+        Fake::put(list + 8, 1u16);
+        Fake::put(array, m);
+        Fake::put(m + 8, slots);
+        Fake::put(m + 0x36, loaded.len() as u16);
+        for (j, s) in loaded.iter().enumerate() {
+            let bytes = f.block(s.head.len());
+            for (k, b) in s.head.iter().enumerate() { Fake::put(bytes + k, *b); }
+            let (part, buffer) = (f.block(0x10), f.block(0x70));
+            Fake::put(slots + 8 * j, part);
+            Fake::put(part + 8, buffer);
+            // Stride 1: its count is its length.
+            Fake::put(buffer + 8, s.len as u32);
+            Fake::put(buffer + 12, 0xF001u16);
+            Fake::put(buffer + 0x18, bytes);
+            Fake::boxed(buffer + 0x50, unit.0, unit.1);
+        }
+        let current = || true;
+        done(fit_walk(Binding { index: 1, stream: 2, info, drawable: d, lods: get(d + 0x50).unwrap() }, keyed, wanted, None,
+            Ctx { current: &current, touch: Touch::Write(&mut super::super::hook::writable), spent: &|| false }))
+    }
+
     fn bound(m: &Model) -> Binding {
         Binding { index: 1, stream: 2, info: m.info, drawable: m.d, lods: get(m.d + 0x50).unwrap() }
     }

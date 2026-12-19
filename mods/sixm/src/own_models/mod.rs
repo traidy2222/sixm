@@ -221,10 +221,20 @@ fn keep(kept: &mut Kept, grown: Vec<(u64, u64, bounds::Shape)>) {
 /// `key`'s shapes for its parts now (`digests`): those just seen (`fresh`, kept from now on),
 /// else those kept for the same part. Shapes of parts it no longer has go.
 fn kept_shapes(kept: &mut Kept, key: u64, digests: &[u64], fresh: Vec<(u64, bounds::Shape)>) -> Vec<bounds::Shape> {
+    kept_shapes_if(kept, key, digests, fresh, true)
+}
+
+/// [`kept_shapes`]; `forget`: whether the shapes of parts not in `digests` go. Only a finder that
+/// knows all of `key`'s parts may say which ones it no longer has: a finder without the key (another
+/// pack's, while this one is stopped) or one whose parts aren't routed yet lists none or only some.
+fn kept_shapes_if(kept: &mut Kept, key: u64, digests: &[u64], fresh: Vec<(u64, bounds::Shape)>, forget: bool)
+    -> Vec<bounds::Shape> {
     keep(kept, fresh.into_iter().map(|(d, s)| (key, d, s)).collect());
     let Some(row) = kept.get_mut(&key) else { return Vec::new() };
-    row.retain(|(d, _)| digests.contains(d));
-    let shapes = row.iter().map(|(_, s)| s.clone()).collect();
+    if forget {
+        row.retain(|(d, _)| digests.contains(d));
+    }
+    let shapes = row.iter().filter(|(d, _)| digests.contains(d)).map(|(_, s)| s.clone()).collect();
     if row.is_empty() {
         kept.remove(&key);
     }
@@ -236,13 +246,21 @@ fn kept_shapes(kept: &mut Kept, key: u64, digests: &[u64], fresh: Vec<(u64, boun
 /// ([`kept_shapes`]), and how many of its parts are still to come (not routed yet, or not seen
 /// loading with no shape kept for them).
 fn wanted(a: &dyn Live, key: u64) -> bounds::Wanted {
+    wanted_in(&mut KEPT.lock().unwrap_or_else(|e| e.into_inner()), a, key)
+}
+
+/// [`wanted`] with these kept shapes. Asked for every placed model every sweep, whatever finder is
+/// on: kept shapes go only when a finder holding every part of the key, all routed, no longer has
+/// them. A restart's stop leaves another finder on (or one not routed yet) for a while, and the
+/// sweep asking then must not drop what the next start needs (it never sees the model load).
+fn wanted_in(kept: &mut Kept, a: &dyn Live, key: u64) -> bounds::Wanted {
     if !is_keyed(key) {
         return bounds::Wanted { shapes: a.shapes(), pending: 0 };
     }
     let fresh = a.keyed_grown(Some(key)).into_iter().map(|(_, d, s)| (d, s)).collect();
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    let shapes = kept_shapes(&mut kept, key, &a.keyed_digests(key), fresh);
+    let digests = a.keyed_digests(key);
     let (unrouted, waiting) = a.keyed_waiting(key);
+    let shapes = kept_shapes_if(kept, key, &digests, fresh, unrouted == 0 && !digests.is_empty());
     let known = |d: &u64| kept.get(&key).is_some_and(|row| row.iter().any(|(k, _)| k == d));
     let pending = unrouted + waiting.iter().filter(|d| !known(d)).count();
     bounds::Wanted { shapes, pending }
