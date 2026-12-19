@@ -2649,6 +2649,9 @@ fn get_entity_model_reads_shared_car_and_falls_back_to_zero() {
     vm.load_fivem("mdl.lua", "GOT = { GetEntityModel(0x40000000 + 5), GetEntityModel(999) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([123456, 0]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
