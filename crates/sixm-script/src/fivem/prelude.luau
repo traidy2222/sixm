@@ -2476,6 +2476,33 @@ if game.DeleteEntity then
     end
     if not game.NetworkRequestControlOfEntity then
         function NetworkRequestControlOfEntity(e) return exists(e) end
+    local comps = {}
+    if not game.SetPedComponentVariation then
+        function SetPedComponentVariation(ped, comp, drawable, texture, palette)
+            if ped ~= nil and ped ~= 0 then
+                local slot = math.clamp(math.floor(tonumber(comp) or 0), 0, 11)
+                comps[ped] = comps[ped] or {}
+                comps[ped][slot] = {
+                    math.max(0, math.floor(tonumber(drawable) or 0)),
+                    math.max(0, math.floor(tonumber(texture) or 0)),
+                    math.clamp(math.floor(tonumber(palette) or 0), 0, 3),
+                }
+            end
+        end
+    end
+    local function get_comp(ped, comp, idx)
+        local c = comps[ped]
+        local slot = math.clamp(math.floor(tonumber(comp) or 0), 0, 11)
+        return if c and c[slot] then c[slot][idx] else 0
+    end
+    if not game.GetPedDrawableVariation then
+        function GetPedDrawableVariation(ped, comp) return get_comp(ped, comp, 1) end
+    end
+    if not game.GetPedTextureVariation then
+        function GetPedTextureVariation(ped, comp) return get_comp(ped, comp, 2) end
+    end
+    if not game.GetPedPaletteVariation then
+        function GetPedPaletteVariation(ped, comp) return get_comp(ped, comp, 3) end
     end
 end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
