@@ -2655,6 +2655,9 @@ fn table_wipe_and_string_strsplit() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!(["x", "", "z", "one", "two:three", "a", "b", "c"]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
