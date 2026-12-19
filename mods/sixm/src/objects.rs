@@ -947,7 +947,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.owner == me) {
-                crate::puppets::retire_car_fade(m, g, None);
+                if !l.parked_native && l.owner != me && view.players.contains_key(&l.owner) {
+                    crate::puppets::retire_car_fade(m, g);
+                } else {
+                    crate::puppets::retire_car(m, g);
+                }
             }
         }
     }
@@ -1111,7 +1115,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 && puppets::car_is_clear(m, g)
             {
                 l.copied.stop_horn_and_reset_lights(m, g);
-                puppets::retire_car_fade(m, g, None);
+                if l.street_native || l.parked_native {
+                    puppets::retire_car(m, g);
+                } else {
+                    puppets::retire_car_fade(m, g);
+                }
                 l.slot = Slot::None;
                 // The next one is a new car, made for us: nothing is on it yet.
                 l.copied = Default::default();

@@ -620,12 +620,12 @@ fn protect_story(m: &Mod) {
         local.made.retain(|s| s.kind != Kind::Vehicle);
     }
     if changed {
+        copy_fade::clear_and_reset(m);
         scene::reset();
         far_cars::forget_session();
         ride::forget_session();
         objects::forget_session();
         puppets::forget_session();
-        copy_fade::forget_session();
     }
 }
 
