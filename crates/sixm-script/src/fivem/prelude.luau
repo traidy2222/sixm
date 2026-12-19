@@ -2463,6 +2463,13 @@ if game.GetGameplayCamRot and game.PlayerPedId and game.GetEntityPitch then
 if game.GetVehiclePedIsEntering then
     function GetVehiclePedIsTryingToEnter(ped) return game.GetVehiclePedIsEntering(ped) end
 end
+if game.GetEntityModel and game.DoesEntityExist then
+    function IsVehicleModel(veh, model)
+        if game.DoesEntityExist(veh) ~= true then return false end
+        local h = if raw_type(model) == "number" then model else GetHashKey(model)
+        return game.GetEntityModel(veh) == h
+    end
+end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.
     function IsPlayerPlaying(player)
