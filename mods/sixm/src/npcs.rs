@@ -2087,7 +2087,9 @@ fn share_seated(m: &Mod, client: &Client, player: Guid, kept: &[(u32, Guid)], se
                 s.shared += 1;
                 s.next_tag
             });
-            client.share_seated(ObjectKind::Ped, model, [at.x, at.y, at.z], heading, tag, Some(link));
+            // Which of the model's people this is, as for people on foot.
+            let preset = crate::outfit::preset_of(ped).flatten().filter(|&k| k != 0);
+            client.share_person_seated(ObjectKind::Ped, model, [at.x, at.y, at.z], heading, tag, preset, Some(link));
             added += 1;
         }
     }
