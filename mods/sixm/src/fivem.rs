@@ -731,6 +731,7 @@ mod tests {
             paint: None,
             owner_epoch: 0,
             looks: None,
+            seat: None,
         }
     }
 
