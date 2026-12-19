@@ -1,25 +1,8 @@
 //! Optional features. Never infer support from a build number.
 //!
-//! # Capability fields (`mod_v1`, `mod_v2`)
-//!
-//! **`mod_v1` is FULL.** Do NOT add new features to `mod_v1` or renumber its
-//! existing constants (bits 0–16, 18, 19, 21–29 are used, 20 and 30 are in
-//! `CLAIMED`, and 17 and 31 are spoken for by unmerged work).
-//!
-//! New optional features go in **`mod_v2`**:
-//! - Write every bit as `1 << N` (never decimal).
-//! - Reserve a bit in `CLAIMED_V2` while work is unmerged so parallel PRs do
-//!   not collide.
-//! - Add the constant to `FEATURES_V2`, and to `ENABLED_V2` when ready to
-//!   negotiate; the compile-time check verifies one bit per feature, no
-//!   duplicates, nothing missing, and no overlap with `CLAIMED_V2`.
-//! - Put any prerequisite rule (including across `mod_v1` and `mod_v2`) in
-//!   `DEPS`.
-//!
-//! When `mod_v2` fills up, add `mod_v3` mechanically following the same
-//! pattern (one field in [`Caps`], `CLAIMED_V3`/`ENABLED_V3`/`FEATURES_V3`,
-//! one `check_features` call, one `CapBit::V3` variant, and `mod_v3` on
-//! `Hello`/`Welcome`).
+//! All `mod_v1` bits are assigned or reserved. Define new capabilities in
+//! `mod_v2` with `1 << N` and add them to `FEATURES_V2`. Enable a bit in
+//! `ENABLED_V2` once both endpoints implement it.
 use serde::{Deserialize, Serialize};
 pub const MAP: u32 = 1;
 pub const SHOVE: u32 = 2;
@@ -218,72 +201,12 @@ pub fn rescue_driver(model: u64, vehicle: u64) -> bool {
     crew(model).is_some_and(|service| fleet(vehicle) == Some(service))
 }
 pub fn responder_model(model: u64) -> bool { dispatch_model(model) || rescue_model(model) }
-/// Bits in `mod_v2` that work not yet on main has taken, so no feature here takes one too.
-/// - `1 << 0`: area population (step 4 of the traffic sync plan), not yet used.
-const CLAIMED_V2: u32 = 1 << 0;
-
-/// Enabled `mod_v2` features. Empty until the first real `mod_v2` feature lands.
+/// Reserved for server leases that select a population source in each area.
+pub const AREA_POPULATION: u32 = 1 << 0;
 const ENABLED_V2: u32 = 0;
+const FEATURES_V2: &[u32] = &[AREA_POPULATION];
 
-/// Every `mod_v2` feature (enabled or reserved). A new one goes here as well.
-const FEATURES_V2: &[u32] = &[];
-
-/// Negotiated or offered feature bits across all capability words (`mod_v1`, `mod_v2`, ...).
-/// Keeping all words together prevents mixing up fields and allows prerequisite rules
-/// across words. Adding `mod_v3` later means adding one field here.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Caps {
-    pub v1: u32,
-    pub v2: u32,
-}
-
-impl Caps {
-    pub const EMPTY: Self = Self { v1: 0, v2: 0 };
-
-    pub const fn new(v1: u32, v2: u32) -> Self {
-        Self { v1, v2 }
-    }
-
-    pub const fn from_wire(v1: Option<u32>, v2: Option<u32>) -> Self {
-        Self {
-            v1: match v1 { Some(b) => b, None => 0 },
-            v2: match v2 { Some(b) => b, None => 0 },
-        }
-    }
-
-    pub const fn v1_wire(self) -> Option<u32> {
-        if self.v1 != 0 { Some(self.v1) } else { None }
-    }
-
-    pub const fn v2_wire(self) -> Option<u32> {
-        if self.v2 != 0 { Some(self.v2) } else { None }
-    }
-
-    pub const fn has_v1(self, bit: u32) -> bool {
-        self.v1 & bit != 0
-    }
-
-    pub const fn has_v2(self, bit: u32) -> bool {
-        self.v2 & bit != 0
-    }
-
-    pub const fn without(self, withheld: Self) -> Self {
-        Self {
-            v1: self.v1 & !withheld.v1,
-            v2: self.v2 & !withheld.v2,
-        }
-    }
-
-    pub const fn intersect(self, other: Self) -> Self {
-        Self {
-            v1: self.v1 & other.v1,
-            v2: self.v2 & other.v2,
-        }
-    }
-}
-
-/// Each feature is a bit of its own: none is two bits, two never share one, none is left out,
-/// and none sits on a bit reserved in `claimed`.
+// Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const fn check_features(features: &[u32], expected: u32, claimed: u32) {
     let (mut i, mut all) = (0, 0);
     while i < features.len() {
@@ -292,114 +215,50 @@ const fn check_features(features: &[u32], expected: u32, claimed: u32) {
         all |= features[i];
         i += 1;
     }
-    assert!(all == expected, "a feature missing from FEATURES");
+    assert!(all == expected, "a feature missing from the feature list");
     assert!(all & claimed == 0, "a feature on a bit other work has taken");
 }
-
-const _: () = check_features(
-    &FEATURES,
-    MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES,
-    CLAIMED,
-);
-const _: () = check_features(FEATURES_V2, ENABLED_V2, CLAIMED_V2);
-
-#[derive(Clone, Copy)]
-enum CapBit {
-    V1(u32),
-    #[cfg_attr(not(test), allow(dead_code))]
-    V2(u32),
-}
-
-impl CapBit {
-    const fn is_set(self, caps: Caps) -> bool {
-        match self {
-            Self::V1(b) => caps.v1 & b != 0,
-            Self::V2(b) => caps.v2 & b != 0,
-        }
-    }
-
-    const fn clear(self, caps: &mut Caps) {
-        match self {
-            Self::V1(b) => caps.v1 &= !b,
-            Self::V2(b) => caps.v2 &= !b,
-        }
-    }
-}
-
-/// A prerequisite rule: `dependent` stays set only when `requires` is negotiated too.
-/// Either side may live in `mod_v1` or `mod_v2`.
-#[derive(Clone, Copy)]
-struct Dep {
-    requires: CapBit,
-    dependent: CapBit,
-}
-
-const DEPS: &[Dep] = &[
-    Dep { requires: CapBit::V1(BIG_BUNDLES), dependent: CapBit::V1(LARGE_MODEL_PACKS) },
-    Dep { requires: CapBit::V1(GESTURES), dependent: CapBit::V1(GESTURE_READY) },
-    Dep { requires: CapBit::V1(GRAPPLE), dependent: CapBit::V1(GRAPPLE_RENEW) },
-];
-
-fn negotiate_caps_with(local: Caps, peer: Caps, known: Caps, deps: &[Dep]) -> Caps {
-    let mut caps = local.intersect(peer).intersect(known);
-    // Fixed-point loop so multi-hop dependencies across fields strip cleanly in any order.
-    loop {
-        let before = caps;
-        for dep in deps {
-            if !dep.requires.is_set(caps) {
-                dep.dependent.clear(&mut caps);
-            }
-        }
-        if caps == before {
-            return caps;
-        }
-    }
-}
-
-fn negotiate_caps(local: Caps, peer: Caps) -> Caps {
-    negotiate_caps_with(local, peer, Caps::new(MAP | ENABLED, ENABLED_V2), DEPS)
-}
-
-#[cfg(test)]
+const _: () = check_features(&FEATURES, MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, CLAIMED);
+const _: () = check_features(FEATURES_V2, ENABLED_V2 | AREA_POPULATION, 0);
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
-    negotiate_caps(Caps::new(local, 0), Caps::from_wire(peer, None)).v1_wire()
-}
-pub fn offer_caps() -> Caps {
-    let all = Caps::new(ENABLED, ENABLED_V2);
-    negotiate_caps(all, all)
-}
-pub fn offer_caps_without(withheld: Caps) -> Caps {
-    let all = Caps::new(ENABLED, ENABLED_V2);
-    negotiate_caps(all.without(withheld), all)
-}
-pub fn accepted_caps(peer: Caps) -> Caps {
-    negotiate_caps(Caps::new(ENABLED, ENABLED_V2), peer)
+    let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
+    if bits & BIG_BUNDLES == 0 { bits &= !LARGE_MODEL_PACKS; }
+    if bits & GESTURES == 0 { bits &= !GESTURE_READY; }
+    if bits & GRAPPLE == 0 { bits &= !GRAPPLE_RENEW; }
+    (bits != 0).then_some(bits)
 }
 pub fn offer() -> Option<u32> {
-    offer_caps().v1_wire()
+    negotiate(ENABLED, Some(ENABLED))
 }
-/// What a client offers in `mod_v1`: everything but the `withheld` bits, such as [`CAR_LOOKS`] for a game
+/// What a client offers: everything but the `withheld` bits, such as [`CAR_LOOKS`] for a game
 /// that does not bring its cars to a script's looks, or [`STREAM_FILES`] for one that keeps no downloaded files.
 pub fn offer_without(withheld: u32) -> Option<u32> {
-    offer_caps_without(Caps::new(withheld, 0)).v1_wire()
+    negotiate(ENABLED & !withheld, Some(ENABLED))
 }
 pub fn accepted(peer: Option<u32>) -> Option<u32> {
-    accepted_caps(Caps::from_wire(peer, None)).v1_wire()
+    negotiate(ENABLED, peer)
 }
-/// What this build offers in `mod_v2` (`None` when no `mod_v2` feature is enabled).
+
+fn negotiate_v2(local: u32, peer: Option<u32>) -> Option<u32> {
+    let bits = local & peer.unwrap_or(0);
+    (bits != 0).then_some(bits)
+}
+
+/// What this build offers in mod_v2.
 pub fn offer_v2() -> Option<u32> {
-    offer_caps().v2_wire()
+    offer_v2_without(0)
 }
-/// What a client offers in `mod_v2`: everything enabled in `mod_v2` except `withheld`.
+
+/// What this build offers in mod_v2 with the given bits withheld.
 pub fn offer_v2_without(withheld: u32) -> Option<u32> {
-    offer_caps_without(Caps::new(0, withheld)).v2_wire()
+    negotiate_v2(ENABLED_V2, Some(!withheld))
 }
-/// Accepted `mod_v2` bits when only `mod_v2` is supplied.
-/// Prefer [`accepted_caps`] during handshake negotiation so cross-field prerequisites
-/// referencing `mod_v1` are evaluated against the peer's full offer.
+
+/// The bits in a peer's mod_v2 offer that this build also supports.
 pub fn accepted_v2(peer: Option<u32>) -> Option<u32> {
-    accepted_caps(Caps::from_wire(None, peer)).v2_wire()
+    negotiate_v2(ENABLED_V2, peer)
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Place {
@@ -735,61 +594,27 @@ mod tests {
         assert_eq!(negotiate(before, Some(GESTURES | GESTURE_READY)), None);
     }
     #[test]
-    fn mod_v2_starts_empty_ignores_unknown_and_supports_cross_field_deps() {
-        // Test-only `mod_v2` feature bits (no real `mod_v2` feature is defined in this PR).
-        const TEST_V2_A: u32 = 1 << 1;
-        const TEST_V2_B: u32 = 1 << 2;
-        const TEST_V2_FEATURES: &[u32] = &[TEST_V2_A, TEST_V2_B];
-        // Same compile-time validator as `mod_v1` and `mod_v2`.
-        const _: () = check_features(TEST_V2_FEATURES, TEST_V2_A | TEST_V2_B, CLAIMED_V2);
+    fn mod_v2_requires_both_offers() {
+        let a = 1 << 1;
+        let b = 1 << 2;
+        let unknown = 1 << 31;
+        assert_eq!(negotiate_v2(a | b, Some(a | unknown)), Some(a));
+        assert_eq!(negotiate_v2(a | unknown, Some(a | b)), Some(a));
+        assert_eq!(negotiate_v2(a, Some(b)), None);
+        assert_eq!(negotiate_v2(a, None), None);
+    }
 
-        // With no real `mod_v2` features enabled, offers and accepted sets are empty,
-        // and any unknown or claimed bit sent by a peer is ignored.
-        assert_eq!(CLAIMED_V2, 1 << 0);
+    #[test]
+    fn mod_v2_reserves_area_population_and_starts_empty() {
+        assert_eq!(AREA_POPULATION, 1 << 0);
         assert_eq!(offer_v2(), None);
         assert_eq!(offer_v2_without(u32::MAX), None);
-        assert_eq!(accepted_v2(None), None);
-        assert_eq!(accepted_v2(Some(0)), None);
-        assert_eq!(accepted_v2(Some(CLAIMED_V2)), None);
-        assert_eq!(accepted_v2(Some(u32::MAX)), None);
-        assert_eq!(accepted_caps(Caps::new(SHOVE, u32::MAX)), Caps::new(SHOVE, 0));
-        assert_eq!(Caps::from_wire(None, None), Caps::EMPTY);
-        assert_eq!(Caps::from_wire(Some(0), Some(0)).v1_wire(), None);
-        assert_eq!(Caps::from_wire(Some(0), Some(0)).v2_wire(), None);
-
-        // New-with-new intersection and unknown bit stripping on a test-only `mod_v2` set.
-        let known = Caps::new(MAP | ENABLED, TEST_V2_A | TEST_V2_B);
-        let deps = [
-            // Listed out of order to prove the fixed-point loop handles chains across fields.
-            Dep { requires: CapBit::V2(TEST_V2_A), dependent: CapBit::V2(TEST_V2_B) },
-            Dep { requires: CapBit::V1(GRAPPLE), dependent: CapBit::V2(TEST_V2_A) },
-        ];
-        let both = Caps::new(GRAPPLE, TEST_V2_A | TEST_V2_B);
-        assert_eq!(
-            negotiate_caps_with(both, Caps::new(GRAPPLE, TEST_V2_A | CLAIMED_V2 | (1 << 31)), known, &deps),
-            Caps::new(GRAPPLE, TEST_V2_A),
-        );
-        // Missing the `mod_v1` prerequisite strips the `mod_v2` dependent AND its chained child.
-        assert_eq!(
-            negotiate_caps_with(both, Caps::new(0, TEST_V2_A | TEST_V2_B), known, &deps),
-            Caps::EMPTY,
-        );
-        assert_eq!(
-            negotiate_caps_with(Caps::new(0, TEST_V2_A | TEST_V2_B), both, known, &deps),
-            Caps::EMPTY,
-        );
-        // Reverse direction: a `mod_v1` feature requiring a `mod_v2` bit.
-        let rev_deps = [Dep { requires: CapBit::V2(TEST_V2_A), dependent: CapBit::V1(GRAPPLE_RENEW) }];
-        assert_eq!(
-            negotiate_caps_with(
-                Caps::new(GRAPPLE | GRAPPLE_RENEW, TEST_V2_A),
-                Caps::new(GRAPPLE | GRAPPLE_RENEW, 0),
-                known,
-                &rev_deps,
-            ),
-            Caps::new(GRAPPLE, 0),
-        );
+        for peer in [None, Some(0), Some(AREA_POPULATION), Some(u32::MAX)] {
+            assert_eq!(accepted_v2(peer), None);
+        }
+        assert_eq!(accepted(Some(AREA_POPULATION)), None); // mod_v1 bit 0 is still MAP.
     }
+
     #[test]
     fn snapshot_checks() {
         let mut p = Page {

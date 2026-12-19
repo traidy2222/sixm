@@ -3331,55 +3331,45 @@ mod vehicle_paint_tests {
     #[test]
     fn mod_v2_is_omitted_when_absent_or_zero_and_byte_identical_to_before() {
         let hello_old = r#"{"t":"hello","name":"a","key":"b","version":11,"mod_v1":3}"#;
-        let hello_parsed: ClientMsg = serde_json::from_str(hello_old).unwrap();
-        assert!(matches!(hello_parsed, ClientMsg::Hello { mod_v1: Some(3), mod_v2: None, .. }));
-        assert_eq!(serde_json::to_string(&hello_parsed).unwrap(), hello_old);
-
-        let ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer, client, .. } = hello_parsed else { unreachable!() };
-        let hello_zero = ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, mod_v2: Some(0), things, fluxer, client };
-        assert_eq!(serde_json::to_string(&hello_zero).unwrap(), hello_old);
-
-        let hello_v2 = ClientMsg::Hello {
-            name: "a".into(), key: "b".into(), version: VERSION, build: None,
-            outfits: None, street: None, mod_v1: Some(3), mod_v2: Some(1 << 1),
-            things: None, fluxer: None, client: None,
-        };
-        let hello_v2_json = serde_json::to_string(&hello_v2).unwrap();
-        assert_eq!(hello_v2_json, r#"{"t":"hello","name":"a","key":"b","version":11,"mod_v1":3,"mod_v2":2}"#);
-        assert_eq!(serde_json::from_str::<ClientMsg>(&hello_v2_json).unwrap(), hello_v2);
+        let mut hello: ClientMsg = serde_json::from_str(hello_old).unwrap();
+        assert_eq!(serde_json::to_string(&hello).unwrap(), hello_old);
+        let ClientMsg::Hello { mod_v2, .. } = &mut hello else { unreachable!() };
+        assert_eq!(*mod_v2, None);
+        *mod_v2 = Some(0);
+        assert_eq!(serde_json::to_string(&hello).unwrap(), hello_old);
+        let ClientMsg::Hello { mod_v2, .. } = &mut hello else { unreachable!() };
+        *mod_v2 = Some(1 << 1);
+        let hello_json = serde_json::to_string(&hello).unwrap();
+        assert_eq!(hello_json, r#"{"t":"hello","name":"a","key":"b","version":11,"mod_v1":3,"mod_v2":2}"#);
+        assert_eq!(serde_json::from_str::<ClientMsg>(&hello_json).unwrap(), hello);
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
-        enum OldClientHello { Hello { name: String, key: String, version: u32, mod_v1: Option<u32> } }
-        let OldClientHello::Hello { mod_v1: old_v1, .. } = serde_json::from_str(&hello_v2_json).unwrap();
-        assert_eq!(old_v1, Some(3));
+        enum OldServerMsg {
+            Hello { version: u32, mod_v1: Option<u32> },
+        }
+        let OldServerMsg::Hello { version, mod_v1 } = serde_json::from_str(&hello_json).unwrap();
+        assert_eq!((version, mod_v1), (VERSION, Some(3)));
 
         let welcome_old = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true},"objects":[],"resources":[],"mod_v1":3}"#;
-        let welcome_parsed: ServerMsg = serde_json::from_str(welcome_old).unwrap();
-        assert!(matches!(welcome_parsed, ServerMsg::Welcome { mod_v1: Some(3), mod_v2: None, .. }));
-        assert_eq!(serde_json::to_string(&welcome_parsed).unwrap(), welcome_old);
-
-        let welcome_zero = ServerMsg::Welcome {
-            console: None, id: 1, players: Vec::new(), world: World::default(),
-            objects: Vec::new(), resources: Vec::new(), street_session: None,
-            vehicle_looks: None, mod_v1: Some(3), mod_v2: Some(0),
-            things: None, same_build: None, discord: None,
-        };
-        assert_eq!(serde_json::to_string(&welcome_zero).unwrap(), welcome_old);
-
-        let welcome_v2 = ServerMsg::Welcome {
-            console: None, id: 1, players: Vec::new(), world: World::default(),
-            objects: Vec::new(), resources: Vec::new(), street_session: None,
-            vehicle_looks: None, mod_v1: Some(3), mod_v2: Some(1 << 1),
-            things: None, same_build: None, discord: None,
-        };
-        let welcome_v2_json = serde_json::to_string(&welcome_v2).unwrap();
-        assert_eq!(welcome_v2_json, r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true},"objects":[],"resources":[],"mod_v1":3,"mod_v2":2}"#);
-        assert_eq!(serde_json::from_str::<ServerMsg>(&welcome_v2_json).unwrap(), welcome_v2);
+        let mut welcome: ServerMsg = serde_json::from_str(welcome_old).unwrap();
+        assert_eq!(serde_json::to_string(&welcome).unwrap(), welcome_old);
+        let ServerMsg::Welcome { mod_v2, .. } = &mut welcome else { unreachable!() };
+        assert_eq!(*mod_v2, None);
+        *mod_v2 = Some(0);
+        assert_eq!(serde_json::to_string(&welcome).unwrap(), welcome_old);
+        let ServerMsg::Welcome { mod_v2, .. } = &mut welcome else { unreachable!() };
+        *mod_v2 = Some(1 << 1);
+        let welcome_json = serde_json::to_string(&welcome).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&welcome_json).unwrap();
+        assert_eq!(value["mod_v2"], 2);
+        assert_eq!(serde_json::from_str::<ServerMsg>(&welcome_json).unwrap(), welcome);
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
-        enum OldServerWelcome { Welcome { id: u32, mod_v1: Option<u32> } }
-        let OldServerWelcome::Welcome { id, mod_v1: old_w_v1 } = serde_json::from_str(&welcome_v2_json).unwrap();
-        assert_eq!((id, old_w_v1), (1, Some(3)));
+        enum OldClientMsg {
+            Welcome { id: u32, mod_v1: Option<u32> },
+        }
+        let OldClientMsg::Welcome { id, mod_v1 } = serde_json::from_str(&welcome_json).unwrap();
+        assert_eq!((id, mod_v1), (1, Some(3)));
     }
 
     #[test]

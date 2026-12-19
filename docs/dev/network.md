@@ -14,12 +14,13 @@ At `04cd9e74`, [proto.rs](../../crates/larp-net/src/proto.rs) defines **protocol
 
 ## Capabilities
 
-Optional features are negotiated without changing the protocol version via two 32-bit bitfields in `Hello` and `Welcome`, defined in [world.rs](../../crates/larp-net/src/world.rs):
+`Hello` and `Welcome` carry two optional 32-bit capability fields. See
+[world.rs](../../crates/larp-net/src/world.rs) for the bit assignments. The protocol version is still 11.
 
-- `mod_v1` is **full**: do not add new features or renumber existing constants.
-- `mod_v2` carries new optional features. It is omitted from the JSON when absent or zero, and absent is treated as zero, so peers that offer no `mod_v2` features exchange the same handshake bytes as before.
-- Write every new bit as `1 << N`, reserve bits for unmerged work in `CLAIMED_V2` (currently `1 << 0` for area population, not yet used), add the constant to `FEATURES_V2` (and `ENABLED_V2` when ready), and put any prerequisite rule—including across `mod_v1` and `mod_v2`—in `DEPS`.
-- Compile-time checks validate both fields identically: one bit per feature, no duplicates, none missing, and none overlapping the claimed set.
+- All `mod_v1` bits are assigned or reserved. New capabilities go in `mod_v2`.
+- A peer omits `mod_v2` when it is absent or zero. Older peers ignore the field, and newer peers treat an absent field as zero.
+- The server accepts only bits both endpoints offer and leaves unknown bits out of `Welcome`. The client also checks the reply against its own offer.
+- Bit 0 of `mod_v2` is reserved as `AREA_POPULATION`. Neither endpoint offers it yet.
 
 ## Two delivery paths
 

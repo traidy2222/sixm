@@ -145,7 +145,7 @@ pub struct View {
     /// Negotiated `mod_v1` capability bits.
     pub mod_bits:u32,
     /// Negotiated `mod_v2` capability bits.
-    pub mod_bits_v2:u32,
+    pub mod_bits_v2: u32,
     /// Shared car, other occupant, stars, receipt time. Expires on the client.
     pub shared_wanted: Option<(u32, u32, u8, Instant)>,
     pub shove_poses: HashMap<u32,(u32,u32)>,
@@ -231,17 +231,7 @@ pub struct View {
 }
 
 impl View {
-    /// Negotiated capability bits across all capability words.
-    pub fn caps(&self) -> crate::world::Caps {
-        crate::world::Caps::new(self.mod_bits, self.mod_bits_v2)
-    }
-
-    /// Whether `bit` was negotiated in `mod_v1`.
-    pub fn has_mod_v1(&self, bit: u32) -> bool {
-        self.mod_bits & bit != 0
-    }
-
-    /// Whether `bit` was negotiated in `mod_v2`.
+    /// Whether the given mod_v2 capability was negotiated.
     pub fn has_mod_v2(&self, bit: u32) -> bool {
         self.mod_bits_v2 & bit != 0
     }
@@ -712,7 +702,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::STREAM_SOUNDS),
-                mod_v2: None,
+                mod_v2: crate::world::offer_v2(),
             },
             Ways::usual(),
             Some(crate::streams::Downloads::new(cache)),
@@ -1545,7 +1535,6 @@ async fn run(
         .mod_v1
         .map(|bits| if downloads.is_some() { bits } else { bits & !streams })
         .filter(|&bits| bits != 0);
-    let offered = crate::world::Caps::from_wire(offered_mod_v1, offer.mod_v2);
     write_msg(
         &mut send,
         &ClientMsg::Hello {
@@ -1556,8 +1545,8 @@ async fn run(
             outfits: offer.outfits,
             street: offer.street.then_some(true),
             things: offer.things.then_some(true),
-            mod_v1: offered.v1_wire(),
-            mod_v2: offered.v2_wire(),
+            mod_v1: offered_mod_v1,
+            mod_v2: offer.mod_v2,
             fluxer: None,
             client: crate::CLIENT.get().cloned(),
         },
@@ -1597,11 +1586,14 @@ async fn run(
             v.discord = discord;
             v.things_enabled = offer.things && things == Some(true);
             v.street_session = street_session.filter(|_| offer.street);
-            let accepted = crate::world::accepted_caps(
-                offered.intersect(crate::world::Caps::from_wire(mod_v1, mod_v2)),
-            );
-            v.mod_bits = accepted.v1;
-            v.mod_bits_v2 = accepted.v2;
+            v.mod_bits = crate::world::accepted(
+                mod_v1.map(|bits| bits & offered_mod_v1.unwrap_or(0)),
+            )
+            .unwrap_or(0);
+            v.mod_bits_v2 = crate::world::accepted_v2(
+                mod_v2.map(|bits| bits & offer.mod_v2.unwrap_or(0)),
+            )
+            .unwrap_or(0);
             let shove = v.mod_bits & crate::world::SHOVE != 0;
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();

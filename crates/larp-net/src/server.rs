@@ -539,7 +539,7 @@ struct Peer {
     /// What their last state said besides where they were.
     said: Option<Said>,
     mod_bits: u32,
-    /// Negotiated `mod_v2` capability bits (unused until the first real `mod_v2` feature).
+    // Negotiated for this connection, ready for the first mod_v2 feature.
     #[allow(dead_code)]
     mod_bits_v2: u32,
     /// The FasterMP build the game said it is (none: one older than that hello field).
@@ -714,24 +714,6 @@ impl RadioTell {
 }
 
 impl Peer {
-    /// Negotiated capability bits across all capability words.
-    #[allow(dead_code)]
-    fn caps(&self) -> crate::world::Caps {
-        crate::world::Caps::new(self.mod_bits, self.mod_bits_v2)
-    }
-
-    /// Whether this peer negotiated `bit` in `mod_v1`.
-    #[allow(dead_code)]
-    fn has_mod_v1(&self, bit: u32) -> bool {
-        self.mod_bits & bit != 0
-    }
-
-    /// Whether this peer negotiated `bit` in `mod_v2`.
-    #[allow(dead_code)]
-    fn has_mod_v2(&self, bit: u32) -> bool {
-        self.mod_bits_v2 & bit != 0
-    }
-
     /// Tells a player who takes radio voice frames ([`crate::world::RADIO_VOICE`],
     /// [`crate::world::RADIO2_VOICE`]) whether they are on a radio channel for each
     /// key now, if they are not told so yet. A game from before the second key reads
@@ -4718,13 +4700,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut n).map_err(|_| Error::Key("no randomness".into()))?;
         n
     };
+    let accepted_mod_v2 = crate::world::accepted_v2(mod_v2);
     let required = hub(&shared).fluxer.clone().filter(|o| o.required);
-    let offered_caps = crate::world::Caps::from_wire(mod_v1, mod_v2);
-    let pre_caps = crate::world::accepted_caps(offered_caps);
     // Files are offered only to a game that offered to take them.
-    let streams = pre_caps.has_v1(crate::world::STREAM_FILES);
+    let streams = crate::world::accepted(mod_v1).is_some_and(|b| b & crate::world::STREAM_FILES != 0);
     // FasterMP's own sounds only to a game that said it uses them.
-    let takes = crate::streams::Takes::of(pre_caps.v1);
+    let takes = crate::streams::Takes::of(crate::world::accepted(mod_v1).unwrap_or(0));
     let store = hub(&shared).streams.clone();
     let offer = store.offer(streams, takes);
     let catalogue = offer.as_ref().map(|o| o.json.clone());
@@ -4843,11 +4824,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         let count = others.len() + 1;
         let zone_world = h.world_for_zone(zone, h.world_now());
-        let caps = welcome_caps(offered_caps, zone_world.effective_wanted(), h.compact_voice);
-        let bits = caps.v1_wire();
-        let resources = h.resources.keys().filter_map(|n| bundle_for(&h, n, caps.v1)).map(Bundle::reference).collect::<Vec<_>>();
+        let bits = welcome_bits(mod_v1, zone_world.effective_wanted(), h.compact_voice);
+        let resources = h.resources.keys().filter_map(|n| bundle_for(&h, n, bits.unwrap_or(0))).map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
-        let pack_notices = if !caps.has_v1(crate::world::LARGE_MODEL_PACKS) {
+        let pack_notices = if bits.unwrap_or(0) & crate::world::LARGE_MODEL_PACKS == 0 {
             h.needs_large_model_packs.iter().map(|name| pack_notice(name)).collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -4855,8 +4835,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
-            id: next_id, players: others, world: world_for_peer(zone_world, caps.v1),
-            objects: Vec::new(), resources, street_session, things, mod_v1: bits, mod_v2: caps.v2_wire(), vehicle_looks: Some(true),
+            id: next_id, players: others, world: world_for_peer(zone_world, bits.unwrap_or(0)),
+            objects: Vec::new(), resources, street_session, things, mod_v1: bits, mod_v2: accepted_mod_v2, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
             discord: h.discord,
         };
@@ -4947,8 +4927,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
             said: None,
-            mod_bits: caps.v1,
-            mod_bits_v2: caps.v2,
+            mod_bits: bits.unwrap_or(0),
+            mod_bits_v2: accepted_mod_v2.unwrap_or(0),
             build,
             shove_due: None,
             mod_view: 1,
@@ -6012,20 +5992,15 @@ fn carries(bits: u32) -> bool {
     bits & crate::world::CARRIED_WEAPONS != 0
 }
 
-fn welcome_caps(offered: crate::world::Caps, wanted: bool, compact_voice: bool) -> crate::world::Caps {
-    let mut caps = crate::world::accepted_caps(offered);
-    if !wanted && !caps.has_v1(crate::world::WANTED) {
-        caps.v1 &= !crate::world::SHARED_WANTED;
-    }
-    if !compact_voice {
-        caps.v1 &= !crate::world::COMPACT_VOICE;
-    }
-    caps
-}
-
-#[cfg(test)]
 fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
-    welcome_caps(crate::world::Caps::from_wire(offered, None), wanted, compact_voice).v1_wire()
+    let bits = crate::world::accepted(offered)?;
+    let bits = if wanted || bits & crate::world::WANTED != 0 {
+        bits
+    } else {
+        bits & !crate::world::SHARED_WANTED
+    };
+    let bits = if compact_voice { bits } else { bits & !crate::world::COMPACT_VOICE };
+    (bits != 0).then_some(bits)
 }
 
 /// The zone a connection starts in: the one a still-held connection with the
@@ -6145,23 +6120,6 @@ fn a_server_without_compact_voice_leaves_it_out() {
     );
     assert_eq!(welcome_bits(Some(COMPACT_VOICE), true, false), None, "nothing left: as an old server");
     assert!(ServerOptions::default().compact_voice, "on by default");
-}
-
-#[test]
-fn welcome_caps_ignores_unknown_mod_v2_and_keeps_old_clients_empty() {
-    use crate::world::Caps;
-    let old_client = Caps::from_wire(crate::world::offer(), None);
-    let old_out = welcome_caps(old_client, true, true);
-    assert_eq!(old_out.v1_wire(), crate::world::offer());
-    assert_eq!(old_out.v2_wire(), None);
-
-    let zero_client = Caps::from_wire(crate::world::offer(), Some(0));
-    assert_eq!(welcome_caps(zero_client, true, true).v2_wire(), None);
-
-    let unknown_client = Caps::from_wire(crate::world::offer(), Some(u32::MAX));
-    let unknown_out = welcome_caps(unknown_client, true, true);
-    assert_eq!(unknown_out.v1_wire(), crate::world::offer());
-    assert_eq!(unknown_out.v2_wire(), None);
 }
 
 #[test]
