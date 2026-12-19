@@ -337,7 +337,9 @@ fn voice_resource_reports_mutes_to_target_and_voicemutes() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
-    let _host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let host = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
     let join = |name| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         until("joined", || c.view().id.is_some());
@@ -346,18 +348,19 @@ fn voice_resource_reports_mutes_to_target_and_voicemutes() {
     };
     let (a, b) = (join("alice"), join("bob"));
     let (a_id, b_id) = (a.view().id.unwrap(), b.view().id.unwrap());
-    a.emit("voice:mutes", vec![json!([b_id, a_id, 999999])]);
+    a.emit("voice:mutes", vec![json!([b_id, a_id, 999999, 1_000_000_000_000.0])]);
     let b_events = wait(&b, 350);
     assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
     b.command(&format!("voicemutes {b_id}"));
     let b_list = wait(&b, 350);
-    assert!(b_list.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("is muted by: alice"))));
+    assert!(b_list.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("Only admins can use /voicemutes."))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
     a.emit("voice:mutes", vec![json!([])]);
     let b_events = wait(&b, 350);
     assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("unmuted you"))));
-    b.command("voicemutes");
-    let b_list = wait(&b, 350);
-    assert!(b_list.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("No active voice mutes."))));
+    let _ = host.console("voicemutes");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("No active voice mutes.")));
 }
 
 /// Another resource puts players on a voice channel by event; a player's

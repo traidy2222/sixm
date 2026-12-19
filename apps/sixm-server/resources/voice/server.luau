@@ -25,6 +25,8 @@ end, {help = "proximity voice distance: /voicerange whisper | normal | shout", u
 -- staff (/voicemutes) can see it; muting itself stays on the listener's side.
 local mutes_by_player = {}
 
+net.limit("voice:mutes", 2, 2000)
+
 local function player_label(id)
     local p = player(id)
     if p and p.name then return string.format("%s (%d)", p.name, id) end
@@ -37,7 +39,7 @@ net.on("voice:mutes", function(src, ids)
     local count = 0
     for _, raw in ids do
         local id = tonumber(raw)
-        if id and id > 0 and id == math.floor(id) and id ~= src and player(id) ~= nil then
+        if id and id > 0 and id <= 4294967295 and id == math.floor(id) and id ~= src and player(id) ~= nil then
             if not next_set[id] then
                 next_set[id] = true
                 count = count + 1
@@ -69,6 +71,10 @@ on("player_left", function(p)
 end)
 
 register_command("voicemutes", function(src, args)
+    if src ~= 0 and not is_admin(src) then
+        notice(src, "Only admins can use /voicemutes.")
+        return
+    end
     local reply = if src == 0 then print else function(msg) notice(src, msg) end
     local target = tonumber(args[1])
     local lines = {}
