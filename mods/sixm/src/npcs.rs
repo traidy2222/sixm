@@ -2088,11 +2088,29 @@ fn share_seated(m: &Mod, client: &Client, player: Guid, kept: &[(u32, Guid)], se
                 s.next_tag
             });
             // Which of the model's people this is, as for people on foot.
-            let preset = crate::outfit::preset_of(ped).flatten().filter(|&k| k != 0);
+            let preset = person_preset(ped);
             client.share_person_seated(ObjectKind::Ped, model, [at.x, at.y, at.z], heading, tag, preset, Some(link));
             added += 1;
         }
     }
+}
+
+/// The preset key a shared person carries, on foot or seated: which of the
+/// model's people it is. None when it can't be read or the game has none.
+fn person_preset(ped: Guid) -> Option<u32> {
+    share_preset(crate::outfit::preset_of(ped))
+}
+
+fn share_preset(read: Option<Option<u32>>) -> Option<u32> {
+    read.flatten().filter(|&k| k != 0)
+}
+
+#[test]
+fn seated_and_on_foot_people_carry_the_same_preset() {
+    assert_eq!(share_preset(Some(Some(0xdc7e_739b))), Some(0xdc7e_739b));
+    assert_eq!(share_preset(Some(Some(0))), None);
+    assert_eq!(share_preset(Some(None)), None);
+    assert_eq!(share_preset(None), None);
 }
 
 fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
@@ -2103,7 +2121,7 @@ fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: In
         s.next_tag
     });
     // Which of the model's people this is, so the others see the same person.
-    let preset = crate::outfit::preset_of(g).flatten().filter(|&k| k != 0);
+    let preset = person_preset(g);
     client.share_person(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag, preset);
 }
 
