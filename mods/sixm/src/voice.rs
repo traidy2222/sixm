@@ -1681,13 +1681,65 @@ mod tests {
 
     #[test]
     fn new_connection_does_not_mute_previous_sessions_number() {
+        let _serial = SESSION_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         set_muted(7, true);
         set_muted(3, true);
         assert_eq!(mutes(), [3, 7]);
         set_muted(3, false);
         assert_eq!(mutes(), [7]);
+        // Levels given to talkers go with the session as well.
+        set_volume(7, 0.3);
+        set_volume(8, 1.5);
+        set_volume(8, 1.0);
+        assert_eq!((volume(7), volume(8), volume(9)), (0.3, 1.0, 1.0));
+        assert_eq!(VOLUMES.lock().unwrap().as_ref().map(HashMap::len), Some(1), "1 is not kept");
         new_session();
         assert!(mutes().is_empty());
+        assert_eq!(volume(7), 1.0);
+    }
+
+    #[test]
+    fn a_talker_can_be_heard_from_silent_to_twice_as_loud() {
+        for ok in [0.0, 0.3, 1.0, 2.0] {
+            assert_eq!(volume_level(ok), Some(ok));
+        }
+        for bad in [-0.1, 2.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(volume_level(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn turning_a_talker_slides_across_one_frame() {
+        let mut pcm = [0.5_f32; 4];
+        turned(&mut pcm, 1.0, 1.0);
+        assert_eq!(pcm, [0.5; 4]);
+        turned(&mut pcm, 0.5, 0.5);
+        assert_eq!(pcm, [0.25; 4]);
+        let mut pcm = [1.0_f32; 4];
+        turned(&mut pcm, 1.0, 0.0);
+        assert_eq!(pcm, [0.75, 0.5, 0.25, 0.0]);
+    }
+
+    #[test]
+    fn a_turned_talker_keeps_their_radio_sound_at_their_level() {
+        let now = Instant::now();
+        let voice: Pcm = std::array::from_fn(|i| 0.2 * (i as f32 * 0.05).sin());
+        let samples = |m: &Mixer| m.0[&1].samples.iter().copied().collect::<Vec<f32>>();
+        for effect in [None, Some(VoiceEffect::Radio), Some(VoiceEffect::Phone)] {
+            let (mut as_sent, mut quiet) = (Mixer::default(), Mixer::default());
+            as_sent.push_pcm(1, 1, now, voice, now, effect, 1.0);
+            quiet.push_pcm(1, 1, now, voice, now, effect, 0.3);
+            let scaled: Vec<f32> = samples(&as_sent).iter().map(|x| x * 0.3).collect();
+            for (a, b) in samples(&quiet).iter().zip(&scaled) {
+                assert!((a - b).abs() < 1e-6, "{effect:?}: {a} vs {b}");
+            }
+            // Turned back up, the next frame slides to 1 and ends there.
+            quiet.push_pcm(1, 2, now, voice, now, effect, 1.0);
+            as_sent.push_pcm(1, 2, now, voice, now, effect, 1.0);
+            let (q, s) = (samples(&quiet), samples(&as_sent));
+            assert!((q[q.len() - 1] - s[s.len() - 1]).abs() < 1e-6);
+            assert!(q[SAMPLES..].iter().zip(&s[SAMPLES..]).all(|(a, b)| a.abs() <= b.abs() + 1e-6));
+        }
     }
 
     #[test]
@@ -1712,12 +1764,12 @@ mod tests {
         let now = Instant::now();
         let voice: Pcm = std::array::from_fn(|i| 0.2 * (i as f32 * 0.05).sin());
         let (mut plain, mut radio) = (Mixer::default(), Mixer::default());
-        plain.push_pcm(1, 1, now, voice, now, None);
-        radio.push_pcm(1, 1, now, voice, now, Some(VoiceEffect::Radio));
+        plain.push_pcm(1, 1, now, voice, now, None, 1.0);
+        radio.push_pcm(1, 1, now, voice, now, Some(VoiceEffect::Radio), 1.0);
         let samples = |m: &Mixer| m.0[&1].samples.iter().copied().collect::<Vec<f32>>();
         assert_ne!(samples(&plain), samples(&radio));
         // Plain is only leveled; the same talker going plain again starts clean.
-        radio.push_pcm(1, 2, now, voice, now, None);
+        radio.push_pcm(1, 2, now, voice, now, None, 1.0);
         assert_eq!(samples(&radio)[SAMPLES..], samples(&plain)[..]);
     }
 

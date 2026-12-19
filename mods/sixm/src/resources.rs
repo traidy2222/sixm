@@ -7606,6 +7606,37 @@ mod input_tests {
         "#).unwrap();
     }
 
+    /// `voice.volume` sets and reads one talker's level for this player, and
+    /// raises on a level outside 0 to 2 before anything else.
+    #[cfg(windows)]
+    #[test]
+    fn a_talker_volume_is_checked_set_and_read() {
+        let _serial = crate::voice::SESSION_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = Vm::new("roster", Limits::CLIENT, |_| {}).unwrap();
+        super::volume_api(&vm, |id| id == 4100, || true).unwrap();
+        vm.load("volume", r#"
+            assert(voice.volume(4100) == 1, "as sent until turned")
+            assert(voice.volume(4100, 0.3) == true)
+            assert(voice.volume(4100) == 0.3)
+            assert(voice.volume(4100, 2) == true and voice.volume(4100) == 2)
+            assert(voice.volume(4100, 1) == true and voice.volume(4100) == 1)
+            assert(voice.volume(4101, 0.5) == false, "nobody by that ID here")
+            assert(voice.volume(4101) == nil)
+            for _, bad in {-0.1, 2.5, 0/0, math.huge, "1", true} do
+                assert(not pcall(voice.volume, 4100, bad), tostring(bad))
+            end
+            assert(not pcall(voice.volume, 1.5, 1), "an ID is a whole number")
+            assert(not pcall(voice.volume), "an ID is needed")
+        "#).unwrap();
+        let off = Vm::new("roster", Limits::CLIENT, |_| {}).unwrap();
+        super::volume_api(&off, |_| true, || false).unwrap();
+        off.load("off", r#"
+            assert(voice.volume(4100) == nil, "no voice: nothing to read")
+            assert(voice.volume(4100, 0.5) == false)
+            assert(not pcall(voice.volume, 4100, 3), "still checked")
+        "#).unwrap();
+    }
+
     /// `voice.radio_held` is a client function for any resource, not only
     /// `voice`, and reads false while nothing is on the radio.
     #[cfg(windows)]
