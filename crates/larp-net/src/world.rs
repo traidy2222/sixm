@@ -58,6 +58,8 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 pub const BIG_BUNDLES: u32 = 1 << 27;
 /// The client accepts models with a dedicated key and template.
 pub const KEYED_MODELS: u32 = 1 << 28;
+/// The model declaration reader accepts city-sized packs, not just a larger wire bundle.
+pub const LARGE_MODEL_PACKS: u32 = 1 << 29;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -67,8 +69,10 @@ pub const WANTED: u32 = 1 << 24;
 /// Voice frames a server marks with how the listener hears them, over a radio or a phone
 /// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
 pub const VOICE_EFFECTS: u32 = 1 << 25;
-/// Wanted-follower police dispatch sharing allowance (bit 28 is reserved for another change).
-pub const POLICE_DISPATCH: u32 = 1 << 29;
+/// Wanted-follower police dispatch sharing allowance.
+/// Provisional bit (`1 << 31`): needs maintainer confirmation before merge.
+/// (`1 << 28` is `KEYED_MODELS`, `1 << 29` is `LARGE_MODEL_PACKS`.)
+pub const POLICE_DISPATCH: u32 = 1 << 31;
 /// Bits that work not yet on main has taken, so no feature here takes one too.
 /// `1 << 20` stream models (branch feat/stream-models), `1 << 30` law tags (#505).
 const CLAIMED: u32 = 1 << 20 | 1 << 30;
@@ -114,13 +118,15 @@ const ENABLED: u32 = SHOVE
     | VOICE_EFFECTS
     | BIG_BUNDLES
     | KEYED_MODELS
+    | LARGE_MODEL_PACKS
     | CARRIED_WEAPONS
     | POLICE_DISPATCH; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 28] = [
+const FEATURES: [u32; 29] = [
     CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
+    LARGE_MODEL_PACKS,
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -299,6 +305,7 @@ const _: () = {
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
+    if bits & BIG_BUNDLES == 0 { bits &= !LARGE_MODEL_PACKS; }
     if bits & GESTURES == 0 { bits &= !GESTURE_READY; }
     if bits & GRAPPLE == 0 { bits &= !GRAPPLE_RENEW; }
     (bits != 0).then_some(bits)
@@ -393,7 +400,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | POLICE_DISPATCH
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | POLICE_DISPATCH
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -476,7 +483,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | POLICE_DISPATCH
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | POLICE_DISPATCH
             )
         );
     }
@@ -559,9 +566,9 @@ mod tests {
         }
     }
     #[test]
-    fn police_dispatch_bit_needs_both_sides_and_avoids_reserved_bit_28() {
-        assert_eq!(POLICE_DISPATCH, 1 << 29);
-        assert_eq!(POLICE_DISPATCH & (1 << 28), 0);
+    fn police_dispatch_bit_needs_both_sides_and_avoids_other_bits() {
+        assert_eq!(POLICE_DISPATCH, 1 << 31);
+        assert_eq!(POLICE_DISPATCH & (KEYED_MODELS | LARGE_MODEL_PACKS | CLAIMED), 0);
         let before = ENABLED & !POLICE_DISPATCH;
         assert_eq!(accepted(Some(before)), Some(before));
         assert_eq!(negotiate(before, offer()), Some(before));
