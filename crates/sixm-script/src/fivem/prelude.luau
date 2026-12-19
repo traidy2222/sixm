@@ -2602,6 +2602,18 @@ do
         if not game.GetVehicleColours then
             function GetVehicleColours(veh)
                 local c = colours[veh]
+    do
+        local extra_colours = {}
+        if not game.SetVehicleExtraColours then
+            function SetVehicleExtraColours(veh, pearl, wheel)
+                if veh ~= nil and veh ~= 0 then
+                    extra_colours[veh] = { math.floor(tonumber(pearl) or 0), math.floor(tonumber(wheel) or 0) }
+                end
+            end
+        end
+        if not game.GetVehicleExtraColours then
+            function GetVehicleExtraColours(veh)
+                local c = extra_colours[veh]
                 return if c then c[1] else 0, if c then c[2] else 0
             end
         end

@@ -946,6 +946,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleHasBeenOwnedByPlayer` | `v, owned` | Client. Void. Does nothing: `IsVehiclePreviouslyOwnedByPlayer` remains `false`. | `SetVehicleHasBeenOwnedByPlayer(v, true)` |
 | `SetVehicleColours` | `v, primary, secondary` | Client. Stores per-resource vehicle primary/secondary colour indices (`0` default); does not change game rendering or sync. | `SetVehicleColours(v, 12, 0)` |
 | `GetVehicleColours` | `v` | Client. Returns `primary, secondary` colour indices stored by this resource (`0, 0` if unset). | `GetVehicleColours(v)` |
+| `SetVehicleExtraColours` | `v, pearl, wheel` | Client. Stores per-resource pearlescent/wheel colour indices (`0` default); does not change game rendering or sync. | `SetVehicleExtraColours(v, 5, 112)` |
+| `GetVehicleExtraColours` | `v` | Client. Returns `pearl, wheel` colour indices stored by this resource (`0, 0` if unset). | `GetVehicleExtraColours(v)` |
 | `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
 | `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
 | `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |
