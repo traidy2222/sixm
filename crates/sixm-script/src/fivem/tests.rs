@@ -2727,6 +2727,34 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn flush_resource_kvp_is_callable_after_nosync_writes() {
+    let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
+    let s1 = store.clone();
+    let s2 = store.clone();
+    let (vm, _) = vm_with("kvp", true, &Info::default(), None, move |vm, _| {
+        let s1 = s1.clone();
+        let s2 = s2.clone();
+        vm.function("__fivem", "kvp_set", move |_, (k, v): (String, Option<String>)| {
+            if let Some(v) = v { s1.borrow_mut().insert(k, v); } else { s1.borrow_mut().remove(&k); }
+            Ok(())
+        }).unwrap();
+        vm.function("__fivem", "kvp_get", move |_, k: String| {
+            Ok(s2.borrow().get(&k).cloned())
+        }).unwrap();
+    });
+    vm.load_fivem(
+        "kvp.lua",
+        r#"
+        SetResourceKvpNoSync("k", "v")
+        FlushResourceKvp()
+        GOT = GetResourceKvpString("k")
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
+}
+
+#[test]
 fn entity_alpha_set_get_and_reset() {
     let (vm, _) = vm_with("alpha", false, &Info::default(), None, |vm, _| {
         vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 9 end }").unwrap();
@@ -2754,29 +2782,315 @@ fn entity_alpha_set_get_and_reset() {
 }
 
 #[test]
-fn flush_resource_kvp_is_callable_after_nosync_writes() {
-    let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
-    let s1 = store.clone();
-    let s2 = store.clone();
-    let (vm, _) = vm_with("kvp", true, &Info::default(), None, move |vm, _| {
-        let s1 = s1.clone();
-        let s2 = s2.clone();
-        vm.function("__fivem", "kvp_set", move |_, (k, v): (String, Option<String>)| {
-            if let Some(v) = v { s1.borrow_mut().insert(k, v); } else { s1.borrow_mut().remove(&k); }
-            Ok(())
-        }).unwrap();
-        vm.function("__fivem", "kvp_get", move |_, k: String| {
-            Ok(s2.borrow().get(&k).cloned())
-        }).unwrap();
+fn entity_visible_set_and_get() {
+    let (vm, _) = vm_with("vis", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 11 end }").unwrap();
     });
     vm.load_fivem(
-        "kvp.lua",
+        "vis.lua",
         r#"
-        SetResourceKvpNoSync("k", "v")
-        FlushResourceKvp()
-        GOT = GetResourceKvpString("k")
+        local a = IsEntityVisible(11)
+        SetEntityVisible(11, false, false)
+        local b = IsEntityVisible(11)
+        SetEntityVisible(11, true, false)
+        local c = IsEntityVisible(11)
+        GOT = { a, b, c }
         "#,
     )
     .unwrap();
-    assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, true]));
+
+}
+
+#[test]
+fn vehicle_door_lock_status_set_and_get() {
+    let (vm, _) = vm_with("lock", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "lock.lua",
+        r#"
+        local a = GetVehicleDoorLockStatus(44)
+        SetVehicleDoorsLocked(44, 2)
+        local b = GetVehicleDoorLockStatus(44)
+        SetVehicleDoorsLocked(44, 1)
+        local c = GetVehicleDoorLockStatus(44)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([1, 2, 1]));
+
+}
+
+#[test]
+fn vehicle_engine_health_set_and_get() {
+    let (vm, _) = vm_with("eng", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "eng.lua",
+        r#"
+        local a = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(55, 250.5)
+        local b = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(55, -5000)
+        local c = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(55, "nan")
+        local d = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(0, 100)
+        SetVehicleEngineHealth(nil, 100)
+        local e = GetVehicleEngineHealth(0)
+        GOT = { a, b, c, d, e }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([1000, 250.5, -4000, 1000, 1000]));
+
+}
+
+#[test]
+fn delete_vehicle_and_delete_ped_forward_cleanly() {
+    let (vm, _) = vm_with("del", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "DEL = {}; __fivem.game = { PlayerPedId = function() return 1 end, DeleteEntity = function(e) table.insert(DEL, e) end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("del.lua", "DeleteVehicle(101); DeletePed(202)").unwrap();
+    assert_eq!(vm.eval("return DEL").unwrap(), json!([101, 202]));
+
+}
+
+#[test]
+fn get_player_max_health_reads_host_entity_max_health() {
+    let (vm, _) = vm_with("mhp", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 77 end,
+                PlayerId = function() return 0 end,
+                GetEntityMaxHealth = function(e) return e == 77 and 200 or 0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "mhp.lua",
+        r#"
+        local a = GetPlayerMaxHealth(PlayerId())
+        SetEntityMaxHealth(PlayerPedId(), 350)
+        local b = GetEntityMaxHealth(PlayerPedId())
+        local c = GetPlayerMaxHealth(PlayerId())
+        local d = GetPlayerMaxHealth(PlayerId() + 1)
+        GOT = { a, b, c, d }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([200, 200, 200, 200]));
+
+}
+
+#[test]
+fn ped_armour_and_max_armour_set_and_get() {
+    let (vm, _) = vm_with("arm", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 77 end, PlayerId = function() return 0 end }").unwrap();
+    });
+    vm.load_fivem(
+        "arm.lua",
+        r#"
+        local a = GetPlayerMaxArmour(PlayerId())
+        SetPlayerMaxArmour(PlayerId(), 150)
+        SetPedArmour(PlayerPedId(), 125)
+        local b = GetPedArmour(PlayerPedId())
+        SetPedArmour(PlayerPedId(), 300)
+        local c = GetPedArmour(PlayerPedId())
+        SetPlayerMaxArmour(PlayerId(), 0 / 0)
+        SetPedArmour(PlayerPedId(), 0 / 0)
+        local d = GetPlayerMaxArmour(PlayerId())
+        local e = GetPedArmour(PlayerPedId())
+        GOT = { a, b, c, d, e }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([100, 125, 150, 100, 0]));
+
+}
+
+#[test]
+fn entity_max_speed_set_and_get() {
+    let (vm, _) = vm_with("mspd", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "mspd.lua",
+        r#"
+        local a = GetEntityMaxSpeed(12)
+        SetEntityMaxSpeed(12, 45.5)
+        local b = GetEntityMaxSpeed(12)
+        SetEntityMaxSpeed(12, -5)
+        local c = GetEntityMaxSpeed(12)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 45.5, 0]));
+
+}
+
+#[test]
+fn entity_collision_set_and_get_disabled_round_trip() {
+    let (vm, _) = vm_with("ecol", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "ecol.lua",
+        r#"
+        local a = GetEntityCollisionDisabled(15)
+        SetEntityCollision(15, false, true)
+        local b = GetEntityCollisionDisabled(15)
+        SetEntityCollision(15, true, true)
+        local c = GetEntityCollisionDisabled(15)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+
+}
+
+#[test]
+fn entity_mission_flag_round_trip() {
+    let (vm, _) = vm_with("miss", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "miss.lua",
+        r#"
+        local a = IsEntityAMissionEntity(15)
+        SetEntityAsMissionEntity(15, true, true)
+        local b = IsEntityAMissionEntity(15)
+        SetEntityAsMissionEntity(15, false, true)
+        local c = IsEntityAMissionEntity(15)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+
+}
+
+#[test]
+fn network_control_of_entity_checks_existence() {
+    let (vm, _) = vm_with("nctl", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, DoesEntityExist = function(e) return e == 15 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "nctl.lua",
+        r#"
+        GOT = {
+            NetworkHasControlOfEntity(15),
+            NetworkRequestControlOfEntity(15),
+            NetworkHasControlOfEntity(99),
+            NetworkRequestControlOfEntity(0),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, false]));
+
+}
+
+#[test]
+fn ped_component_variation_round_trip() {
+    let (vm, _) = vm_with("pcomp", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end }").unwrap();
+    });
+    vm.load_fivem(
+        "pcomp.lua",
+        r#"
+        local d0 = GetPedDrawableVariation(7, 11)
+        SetPedComponentVariation(7, 11, 15, 2, 1)
+        GOT = {
+            d0,
+            GetPedDrawableVariation(7, 11),
+            GetPedTextureVariation(7, 11),
+            GetPedPaletteVariation(7, 11),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 15, 2, 1]));
+
+}
+
+#[test]
+fn ped_prop_index_set_clear_and_get_round_trip() {
+    let (vm, _) = vm_with("pprop", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end }").unwrap();
+    });
+    vm.load_fivem(
+        "pprop.lua",
+        r#"
+        local p0 = GetPedPropIndex(7, 0)
+        SetPedPropIndex(7, 0, 12, 3, true)
+        local p1, t1 = GetPedPropIndex(7, 0), GetPedPropTextureIndex(7, 0)
+        ClearPedProp(7, 0)
+        local p2, t2 = GetPedPropIndex(7, 0), GetPedPropTextureIndex(7, 0)
+        GOT = { p0, p1, t1, p2, t2 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([-1, 12, 3, -1, -1]));
+
+}
+
+#[test]
+fn relationship_groups_add_set_get_and_remove_round_trip() {
+    let (vm, _) = vm_with("rel", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "rel.lua",
+        r#"
+        local ok1, g1 = AddRelationshipGroup("GANG_A")
+        local ok2, g2 = AddRelationshipGroup("GANG_B")
+        local r0 = GetRelationshipBetweenGroups(g1, g2)
+        SetRelationshipBetweenGroups(5, g1, g2)
+        local r1 = GetRelationshipBetweenGroups(g1, g2)
+        RemoveRelationshipGroup(g1)
+        local r2 = GetRelationshipBetweenGroups(g1, g2)
+        GOT = { ok1, ok2, g1 == GetHashKey("GANG_A"), r0, r1, r2 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, true, 255, 5, 255]));
+
+}
+
+#[test]
+fn ped_relationship_group_hash_round_trip() {
+    let (vm, _) = vm_with("prel", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end }").unwrap();
+    });
+    vm.load_fivem(
+        "prel.lua",
+        r#"
+        local g0 = GetPedRelationshipGroupHash(7)
+        local h = GetHashKey("COP")
+        SetPedRelationshipGroupHash(7, h)
+        local g1 = GetPedRelationshipGroupHash(7)
+        GOT = { g0, g1 == h }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, true]));
+
 }

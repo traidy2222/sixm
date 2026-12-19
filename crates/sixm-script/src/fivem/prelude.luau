@@ -2411,6 +2411,9 @@ do
         function ResetEntityAlpha(e)
             note_once()
             if e ~= nil then alphas[e] = nil end
+        end
+    end
+end
     local hidden, noted = {}, false
     if not game.SetEntityVisible and not game.IsEntityVisible then
         function SetEntityVisible(e, toggle)
@@ -2429,6 +2432,8 @@ do
 if game.DeleteEntity then
     if not game.DeleteVehicle then DeleteVehicle = game.DeleteEntity end
     if not game.DeletePed then DeletePed = game.DeleteEntity end
+end
+do
     -- Per-resource fallback when the host has no max-speed bindings; does not limit speed in the game.
     local max_speeds, noted = {}, false
     if not game.SetEntityMaxSpeed and not game.GetEntityMaxSpeed then
@@ -2445,29 +2450,44 @@ if game.DeleteEntity then
         end
         function GetEntityMaxSpeed(e)
             return max_speeds[e] or 0.0
-    local no_collision = {}
-    if not game.SetEntityCollision then
+        end
+    end
+    local function finite_int(v, fallback)
+        local n = tonumber(v)
+        if n == nil or n ~= n then return fallback end
+        return math.floor(n)
+    end
+    local said = {}
+    local function script_only(what)
+        if not said[what] then
+            said[what] = true
+            sixm_print(`{what}: sixm remembers this per resource only; nothing changes in the game`)
+        end
+    end
+    if not game.SetEntityCollision and not game.GetEntityCollisionDisabled then
+        local no_collision = {}
         function SetEntityCollision(e, toggle)
+            script_only("SetEntityCollision")
             if e ~= nil and e ~= 0 then
                 no_collision[e] = (toggle == false or toggle == 0) or nil
             end
         end
-    end
-    if not game.GetEntityCollisionDisabled then
         function GetEntityCollisionDisabled(e)
             return no_collision[e] == true
-    local mission = {}
-    if not game.SetEntityAsMissionEntity then
+        end
+    end
+    if not game.SetEntityAsMissionEntity and not game.IsEntityAMissionEntity then
+        local mission = {}
         function SetEntityAsMissionEntity(e, value)
+            script_only("SetEntityAsMissionEntity")
             if e ~= nil and e ~= 0 then
                 mission[e] = (value ~= false and value ~= 0) or nil
             end
         end
-    end
-    if not game.IsEntityAMissionEntity then
         function IsEntityAMissionEntity(e)
             return mission[e] == true
         end
+    end
     local function exists(e)
         return e ~= nil and e ~= 0 and (if host.env.DoesEntityExist then host.env.DoesEntityExist(e) == true else true)
     end
@@ -2476,95 +2496,91 @@ if game.DeleteEntity then
     end
     if not game.NetworkRequestControlOfEntity then
         function NetworkRequestControlOfEntity(e) return exists(e) end
-    local comps = {}
-    if not game.SetPedComponentVariation then
+    end
+    if not game.SetPedComponentVariation and not game.GetPedDrawableVariation
+        and not game.GetPedTextureVariation and not game.GetPedPaletteVariation then
+        local comps = {}
         function SetPedComponentVariation(ped, comp, drawable, texture, palette)
+            script_only("SetPedComponentVariation")
             if ped ~= nil and ped ~= 0 then
-                local slot = math.clamp(math.floor(tonumber(comp) or 0), 0, 11)
+                local slot = math.clamp(finite_int(comp, 0), 0, 11)
                 comps[ped] = comps[ped] or {}
                 comps[ped][slot] = {
-                    math.max(0, math.floor(tonumber(drawable) or 0)),
-                    math.max(0, math.floor(tonumber(texture) or 0)),
-                    math.clamp(math.floor(tonumber(palette) or 0), 0, 3),
-    local props = {}
-    if not game.SetPedPropIndex then
-        function SetPedPropIndex(ped, prop_id, drawable, texture)
-            if ped ~= nil and ped ~= 0 then
-                local slot = math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)
-                props[ped] = props[ped] or {}
-                props[ped][slot] = {
-                    math.max(0, math.floor(tonumber(drawable) or 0)),
-                    math.max(0, math.floor(tonumber(texture) or 0)),
+                    math.max(0, finite_int(drawable, 0)),
+                    math.max(0, finite_int(texture, 0)),
+                    math.clamp(finite_int(palette, 0), 0, 3),
                 }
             end
         end
-    end
-    local function get_comp(ped, comp, idx)
-        local c = comps[ped]
-        local slot = math.clamp(math.floor(tonumber(comp) or 0), 0, 11)
-        return if c and c[slot] then c[slot][idx] else 0
-    end
-    if not game.GetPedDrawableVariation then
+        local function get_comp(ped, comp, idx)
+            local c = comps[ped]
+            local slot = math.clamp(finite_int(comp, 0), 0, 11)
+            return if c and c[slot] then c[slot][idx] else 0
+        end
         function GetPedDrawableVariation(ped, comp) return get_comp(ped, comp, 1) end
-    end
-    if not game.GetPedTextureVariation then
         function GetPedTextureVariation(ped, comp) return get_comp(ped, comp, 2) end
-    end
-    if not game.GetPedPaletteVariation then
         function GetPedPaletteVariation(ped, comp) return get_comp(ped, comp, 3) end
-    if not game.ClearPedProp then
-        function ClearPedProp(ped, prop_id)
-            if props[ped] then
-                props[ped][math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)] = nil
+    end
+    if not game.SetPedPropIndex and not game.ClearPedProp
+        and not game.GetPedPropIndex and not game.GetPedPropTextureIndex then
+        local props = {}
+        function SetPedPropIndex(ped, prop_id, drawable, texture)
+            script_only("SetPedPropIndex")
+            if ped ~= nil and ped ~= 0 then
+                local slot = math.clamp(finite_int(prop_id, 0), 0, 7)
+                props[ped] = props[ped] or {}
+                props[ped][slot] = {
+                    math.max(0, finite_int(drawable, 0)),
+                    math.max(0, finite_int(texture, 0)),
+                }
             end
         end
-    end
-    if not game.GetPedPropIndex then
+        function ClearPedProp(ped, prop_id)
+            if props[ped] then
+                props[ped][math.clamp(finite_int(prop_id, 0), 0, 7)] = nil
+            end
+        end
         function GetPedPropIndex(ped, prop_id)
             local p = props[ped]
-            local slot = math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)
+            local slot = math.clamp(finite_int(prop_id, 0), 0, 7)
             return if p and p[slot] then p[slot][1] else -1
         end
-    end
-    if not game.GetPedPropTextureIndex then
         function GetPedPropTextureIndex(ped, prop_id)
             local p = props[ped]
-            local slot = math.clamp(math.floor(tonumber(prop_id) or 0), 0, 7)
+            local slot = math.clamp(finite_int(prop_id, 0), 0, 7)
             return if p and p[slot] then p[slot][2] else -1
-    local groups, rels = {}, {}
-    local function hash_of(g) return if raw_type(g) == "string" then GetHashKey(g) else (tonumber(g) or 0) end
-    if not game.AddRelationshipGroup then
+        end
+    end
+    if not game.AddRelationshipGroup and not game.RemoveRelationshipGroup
+        and not game.SetRelationshipBetweenGroups and not game.GetRelationshipBetweenGroups then
+        local groups, rels = {}, {}
+        local function hash_of(g) return if raw_type(g) == "string" then GetHashKey(g) else finite_int(g, 0) end
         function AddRelationshipGroup(name)
+            script_only("AddRelationshipGroup")
             local h = hash_of(name)
             groups[h] = true
             return true, h
         end
-    end
-    if not game.RemoveRelationshipGroup then
         function RemoveRelationshipGroup(group)
             local h = hash_of(group)
             groups[h] = nil
             rels[h] = nil
         end
-    end
-    if not game.SetRelationshipBetweenGroups then
         function SetRelationshipBetweenGroups(rel, g1, g2)
+            script_only("SetRelationshipBetweenGroups")
             local a, b = hash_of(g1), hash_of(g2)
             rels[a] = rels[a] or {}
-            rels[a][b] = math.clamp(math.floor(tonumber(rel) or 255), 0, 255)
+            rels[a][b] = math.clamp(finite_int(rel, 255), 0, 255)
         end
-    end
-    if not game.GetRelationshipBetweenGroups then
         function GetRelationshipBetweenGroups(g1, g2)
             local r = rels[hash_of(g1)]
             return if r and r[hash_of(g2)] ~= nil then r[hash_of(g2)] else 255
-    local ped_groups, noted = {}, false
+        end
+    end
     if not game.SetPedRelationshipGroupHash and not game.GetPedRelationshipGroupHash then
+        local ped_groups = {}
         function SetPedRelationshipGroupHash(ped, group_hash)
-            if not noted then
-                noted = true
-                sixm_print("SetPedRelationshipGroupHash: sixm remembers this per resource only; nothing changes in the game")
-            end
+            script_only("SetPedRelationshipGroupHash")
             if ped ~= nil and ped ~= 0 then
                 local h = if raw_type(group_hash) == "string" then GetHashKey(group_hash) else tonumber(group_hash)
                 ped_groups[ped] = if h and h == h then math.floor(h) else 0
@@ -2669,6 +2685,8 @@ do
                 return host.env.GetEntityMaxHealth(player_ped())
             end
             return 200
+        end
+    end
     do
         local armour, max_armour, noted = {}, {}, false
         local function note_once()
@@ -2817,6 +2835,10 @@ do
             end
             function GetVehicleDoorLockStatus(veh)
                 return locks[veh] or 1
+            end
+        end
+    end
+    do
         local engine_hp, noted = {}, false
         if not game.SetVehicleEngineHealth and not game.GetVehicleEngineHealth then
             function SetVehicleEngineHealth(veh, health)
