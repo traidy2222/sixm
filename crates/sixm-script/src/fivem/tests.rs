@@ -2753,3 +2753,20 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn entity_forward_xy_reads_forward_vector_components() {
+    let (vm, _) = vm_with("fwd", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { GetEntityForwardVector = function(e) if e == 5 then return 0.6, -0.8, 0.0 else return 0, 0, 0 end end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "fwd.lua",
+        "GOT = { GetEntityForwardX(5), GetEntityForwardY(5), GetEntityForwardX(0), GetEntityForwardY(0) }",
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0.6, -0.8, 0, 0]));
+}

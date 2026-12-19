@@ -2373,6 +2373,16 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
         end
     end
 end
+if game.GetEntityForwardVector then
+    function GetEntityForwardX(e)
+        local x = game.GetEntityForwardVector(e)
+        return tonumber(x) or 0.0
+    end
+    function GetEntityForwardY(e)
+        local _, y = game.GetEntityForwardVector(e)
+        return tonumber(y) or 0.0
+    end
+end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.
     function IsPlayerPlaying(player)
