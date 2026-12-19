@@ -69,6 +69,14 @@ pub const WANTED: u32 = 1 << 24;
 /// Voice frames a server marks with how the listener hears them, over a radio or a phone
 /// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
 pub const VOICE_EFFECTS: u32 = 1 << 25;
+/// The event a server tells a spectator's game in ([`crate::server::Handle::spectate`]):
+/// `("spectate", target)` and `("spectate_end", back)`, `back` the `[x, y, z]` it stood at,
+/// or null. Sent only to a game that said [`SPECTATE_READY`]; server scripts may not send it.
+pub const SPECTATE_EVENT: &str = "sixm:spectate";
+/// Argument-free, from a game that takes [`SPECTATE_EVENT`]: said once a connection is up,
+/// as `sixm:voice:wideband` is. An event and not a feature bit, as every bit of the
+/// capability word is taken or claimed. An older server passes it to its scripts.
+pub const SPECTATE_READY: &str = "sixm:spectate:ok";
 /// Bits that work not yet on main has taken, so no feature here takes one too.
 /// `1 << 20` stream models (branch feat/stream-models), `1 << 30` law tags (#505).
 const CLAIMED: u32 = 1 << 20 | 1 << 30;

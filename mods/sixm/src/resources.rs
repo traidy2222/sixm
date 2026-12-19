@@ -1886,6 +1886,9 @@ fn ped_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
         crate::ped_hide::ask(&owner, on);
         Ok(())
     })?;
+    // `spectating()`: whom the server has this player spectate, nil for no
+    // one (FiveM's `NetworkIsInSpectatorMode`).
+    vm.function("", "spectating", |_, ()| Ok(crate::spectate::watching()))?;
     camera_calls(vm, m)?;
     let m = m.clone();
     vm.function(

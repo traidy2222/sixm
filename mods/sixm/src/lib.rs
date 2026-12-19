@@ -227,6 +227,7 @@ mod tailor;
 mod takeoff;
 mod things;
 mod held;
+mod spectate;
 mod titlecrash;
 mod scene;
 #[cfg(windows)]
@@ -571,6 +572,7 @@ fn main(m: Mod, provider: *const ()) {
         timed(&ticker, "resources", || net::tick_resources(&ticker));
         low_fps::part(frame, "things", || things::tick(&ticker));
         timed(&ticker, "held", || held::tick(&ticker));
+        timed(&ticker, "spectate", || spectate::tick(&ticker));
         timed(&ticker, "anim", || anim::tick_own(&ticker));
         timed(&ticker, "car lights", || car_lights::tick(&ticker));
         timed(&ticker, "car keys", || car_keys::tick(&ticker));
@@ -622,6 +624,7 @@ fn main(m: Mod, provider: *const ()) {
         pad_keys::release();
         things::stop();
         held::stop(&unloader);
+        spectate::stop(&unloader);
         tp::stop(&unloader);
         sky_cam::stop(&unloader);
         killer_cam::stop(&unloader);

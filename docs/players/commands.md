@@ -48,6 +48,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/roster` | none | Toggle the session player list. |
 | `/goto` | `#id` | **Admin:** visit a non-admin in main Free Roam. |
 | `/bring` | `#id` | **Admin:** invite a non-admin over. Use only on trusted hosts: scripts can accept for you. |
+| `/spectate` | `[#id]` | **Admin:** watch a player unseen: nobody sees or hears you, and your camera follows them however far. `/spectate` alone stops and puts you back where you stood. Also on the F3 Admin page. |
 | `/god` | `[on/off]` | **Admin:** god mode for yourself: your character can't be hurt, and switching it on heals you to full health. `/god` alone switches it; chat says whether it is on. It goes off when you leave or stop being an admin. |
 | `/kill` | `[player/@s/@a/@p/@r]` | Kills your own character (not in story mode or during a race). **Admins** may name others: a name, the start of one, or `#id`; `@s` is you, `@a` everyone, `@p` the nearest other player, `@r` anyone at random. When an admin kills someone else, chat tells everyone in yellow: "An admin has killed Ann with magic." |
 | `/clearwanted` | none | **Admin:** clears your own wanted level, as a respawn does: police leave you for a few seconds so the chase ends. Free roam only. (Clearing heat too is off for now.) |

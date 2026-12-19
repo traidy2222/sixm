@@ -92,6 +92,7 @@ mod projection;
 mod doors;
 mod player_data;
 mod event_limits;
+mod spectate;
 mod connecting;
 
 #[derive(Deserialize, Default)]
@@ -724,6 +725,8 @@ struct Host {
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
     /// The scripts' limits on players' events (`net.limit`).
     limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// Staff spectating players (`spectate`).
+    watches: std::rc::Rc<std::cell::RefCell<spectate::Watches>>,
     /// Players joining, until the resources let them in or refuse them.
     joins: std::rc::Rc<std::cell::RefCell<connecting::Joins>>,
     /// The last number given to a running copy of a resource.
@@ -1290,6 +1293,7 @@ impl Host {
             refusal_log: Default::default(),
             player_data: Default::default(),
             limits: Default::default(),
+            watches: Default::default(),
             joins: Default::default(),
             last_owner: 0,
         }
@@ -1437,6 +1441,7 @@ impl Host {
             self.send_player_data();
             self.sample_places();
             self.sample_seats();
+            self.sample_watches();
             self.sample_objects();
             self.projection.tick(&self.handle,&self.world);
             self.doors.borrow_mut().send(&self.handle, None);
@@ -1485,6 +1490,8 @@ impl Host {
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
                 self.limits.borrow_mut().left(p.id);
+                self.watches.borrow_mut().left(p.id);
+                self.flush_watches();
                 self.seats.left(p.id);
             }
             In::Died { player, killer, weapon } => {
@@ -1783,6 +1790,26 @@ impl Host {
         self.joins.borrow_mut().asked(n, refused);
     }
 
+    /// What the scripts asked since, then the spectate rules against the
+    /// network as that left it, then what they changed.
+    fn sample_watches(&mut self) {
+        self.flush_watches();
+        let h = self.handle.clone();
+        self.watches.borrow_mut().check(|p| watch_facts(&h, p));
+        self.flush_watches();
+    }
+
+    /// Has the network hide or show the spectators that changed, tells their
+    /// games, then the scripts.
+    fn flush_watches(&self) {
+        let (out, told) = self.watches.borrow_mut().take();
+        apply_watches(&self.handle, out);
+        for t in told {
+            let (name, args) = t.event();
+            self.fire_all(name, &args);
+        }
+    }
+
     fn fire_all(&self, event: &str, args: &[Json]) {
         for (name, r) in &self.running {
             for e in r.vm.fire(event, args) {
@@ -1894,6 +1921,7 @@ impl Host {
                 r.vm.fire("resource_stopping", &[]);
                 // After its last callback, which may still set a limit.
                 self.limits.borrow_mut().stopped(r.owner);
+                self.watches.borrow_mut().stopped(r.owner);
                 // Nobody waits on a resource that is gone.
                 self.joins.borrow_mut().stopped(name);
                 r.db.stop();
@@ -2021,6 +2049,7 @@ impl Host {
                     old.vm.fire("resource_stopping", &[]);
                     // After its last callback, which may still set a limit.
                     self.limits.borrow_mut().stopped(old.owner);
+                    self.watches.borrow_mut().stopped(old.owner);
                     old.db.stop();
                     old.net.stop();
                 }
@@ -2053,6 +2082,7 @@ impl Host {
             Err(e) => {
                 // What its scripts set before they failed goes with them.
                 self.limits.borrow_mut().stopped(owner);
+                self.watches.borrow_mut().stopped(owner);
                 format!("{name} not started: {e}")
             }
         }
@@ -2071,6 +2101,7 @@ impl Host {
     /// The server's functions for a resource's scripts.
     fn api(&self, vm: &Vm, instance: Arc<()>, owner: u64) -> Result<(), String> {
         doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
+        spectate_api(vm, &self.handle, &self.watches, owner)?;
         {
             // The join number: `p.join` of `player_connecting`, or that table.
             fn join_of(v: &Value) -> mlua::Result<u32> {
@@ -2117,6 +2148,9 @@ impl Host {
         vm.function("net", "emit", move |lua, (target, name, args): (i64, String, Variadic<Value>)| {
             if name == player_data::EVENT {
                 return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use player_data.set)", player_data::EVENT)));
+            }
+            if name == larp_net::world::SPECTATE_EVENT {
+                return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use spectate)", larp_net::world::SPECTATE_EVENT)));
             }
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
             h.emit(to, &name, to_json(lua, args)?);
@@ -2830,6 +2864,48 @@ fn round<'a, V>(
         ),
     };
     later.chain(earlier)
+}
+
+/// Hides or shows each spectator that changed, then tells their game.
+fn apply_watches(h: &Handle, out: Vec<spectate::Out>) {
+    for o in out {
+        // Back in sight before their game is told to come back.
+        h.spectate(o.admin, o.target);
+        h.emit(Target::Player(o.admin), larp_net::world::SPECTATE_EVENT, o.args);
+    }
+}
+
+/// What the server knows of player `id` for the spectate rules.
+fn watch_facts(h: &Handle, id: u32) -> Option<spectate::Facts> {
+    let (_, pos) = h.player(id)?;
+    Some(spectate::Facts {
+        zone: h.zone(id)?,
+        in_vehicle: h.in_vehicle(id).unwrap_or(false),
+        pos,
+        watching: h.spectating(id),
+        takes: h.takes_spectate(id),
+    })
+}
+
+/// `spectate` and `spectating` for resource copy `owner`.
+fn spectate_api(vm: &Vm, handle: &Handle, all: &std::rc::Rc<std::cell::RefCell<spectate::Watches>>, owner: u64) -> Result<(), String> {
+    let (h, state) = (handle.clone(), all.clone());
+    // Applied, sent and told at the host's next pass (20 ms at most): the
+    // scripts' events are not fired from inside a script's call.
+    vm.function("", "spectate", move |_, (admin, target): (u32, Option<u32>)| {
+        let done = match target {
+            Some(t) => state.borrow_mut().start(owner, admin, t, |p| watch_facts(&h, p)),
+            None if state.borrow_mut().stop(admin) => Ok(()),
+            None => Err("not spectating"),
+        };
+        Ok(match done {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        })
+    })?;
+    let state = all.clone();
+    vm.function("", "spectating", move |_, id: u32| Ok(state.borrow().spectating(id)))?;
+    Ok(())
 }
 
 #[cfg(test)]
