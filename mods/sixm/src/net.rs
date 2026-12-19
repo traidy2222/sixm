@@ -808,6 +808,7 @@ fn clear_replicas(m: &Mod) {
     puppets::forget_connection();
     puppets::purge_streamed(m);
     objects::clear(m);
+    crate::map_objects::clear_server_props(m);
     crate::vehicle_looks::reset_session();
     crate::damage::clear();
     npcs::release_population(m);
@@ -1464,6 +1465,12 @@ pub fn tick(m: &Mod) {
                 if empty_world {
                     crate::door_probe::open_snapshot(m, args);
                 }
+                continue;
+            }
+            if let Event::Script { name, .. } = &e
+                && name == crate::map_objects::SERVER_EVENT
+                && client.with_view(|v| v.mod_bits) & larp_net::world::SCRIPT_PROPS == 0
+            {
                 continue;
             }
             resources::queue(&e);

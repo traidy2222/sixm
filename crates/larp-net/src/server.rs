@@ -2384,6 +2384,36 @@ impl Handle {
         }
     }
 
+    /// Sends an event to `to` only while the connection still matches the snapshot's
+    /// `session`, `zone`, and negotiated `feature` (checked atomically under the hub lock).
+    /// Returns whether the message was queued on that exact session/zone.
+    pub fn emit_to_viewer(
+        &self,
+        to: MapViewer,
+        feature: u32,
+        name: &str,
+        args: Vec<serde_json::Value>,
+    ) -> bool {
+        let h = hub(&self.hub);
+        let Some(peer) = h.peers.get(&to.id) else {
+            return false;
+        };
+        if !peer.announced
+            || peer.conn.close_reason().is_some()
+            || peer.session != to.session
+            || peer.zone != to.zone
+            || peer.mod_bits & feature != feature
+        {
+            return false;
+        }
+        peer.tx
+            .send(ServerMsg::Event {
+                name: name.to_owned(),
+                args,
+            })
+            .is_ok()
+    }
+
     /// The world now, its clock run on.
     pub fn world(&self) -> World {
         hub(&self.hub).world_now()
@@ -6093,6 +6123,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::KEYED_MODELS
                 | crate::world::LARGE_MODEL_PACKS
                 | crate::world::CARRIED_WEAPONS
+                | crate::world::SCRIPT_PROPS
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
