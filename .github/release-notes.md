@@ -15,6 +15,7 @@ The update people share: built from four days of what you told us on Discord and
 - **Servers can tell PS5 players apart:** their name ends in ` [PS5]` and the server log marks the client.
 
 ## 🚗 Cars and players
+- **Free roam starts on the street again.** Since 19 December everyone loaded into a stuck tower flat or elevator with no traffic: the game turns away a save older than 21 days, and FasterMP's built-in save had just passed that. While free roam loads it, the game now sees the save's own date, and its real clock is back the moment the world is up. Story saves and your PC's clock are untouched. Found and fixed by TideOPL.
 - **The enter button at a car another player drives seats you as a passenger** instead of pulling the driver out (#663). Helicopters still play the pilot jack (#675).
 - **Crash on busy servers fixed** (#732): a ghost car is only taken away when nothing holds on to it, and we ask the game in a way that doesn't fault.
 - **Other players wear their real loadout:** carried weapons are shared.
@@ -60,11 +61,13 @@ The update people share: built from four days of what you told us on Discord and
 - **The porting guide** says what works now, by area.
 
 ## 🐧 Linux and fixes
+- **Native Linux build for PengVIn (experimental):** `fastermp-pengvin-linux-x64.tar.gz` holds `libsixm.so` for the PengVIn runner, built on FasterMP's new platform layer. Not tried in a game yet: Linux players, please tell us how it goes. Proton with VODKA keeps working as before.
 - **Linux menus:** the mouse clicks where it points at 1440p and 4K.
 - **Host:** survives a bad pointer the game sometimes leaves in its target scan (a crash in long drives).
 - **Weapon gives** return the right result type.
 
 ## ⚠️ What we couldn't check
+- **The PengVIn Linux build** hasn't been run in a game.
 - **The launcher changes** weren't tried in a live game: tell us if adding a runner, moving files or updating while playing goes wrong.
 - **Empty-world ATMs, rentals and cash** were checked in the logs, not by eye.
 
