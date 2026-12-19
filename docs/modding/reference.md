@@ -966,6 +966,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleNeonLightsColour` | `v` | Client. Returns `r, g, b` neon colour stored by this resource (`255, 0, 255` if unset). | `GetVehicleNeonLightsColour(v)` |
 | `SetVehicleXenonLightsColor` | `v, colorIndex` | Client. Stores per-resource xenon colour index (`-1..255`); does not change game rendering or sync. | `SetVehicleXenonLightsColor(v, 8)` |
 | `GetVehicleXenonLightsColor` | `v` | Client. Returns xenon colour index stored by this resource (`255` if unset). | `GetVehicleXenonLightsColor(v)` |
+| `SetVehicleTyreSmokeColor` | `v, r, g, b` | Client. Stores per-resource tyre smoke RGB (`0..255`); does not change game rendering or sync. | `SetVehicleTyreSmokeColor(v, 255, 0, 0)` |
+| `GetVehicleTyreSmokeColor` | `v` | Client. Returns `r, g, b` tyre smoke colour stored by this resource (`255, 255, 255` if unset). | `GetVehicleTyreSmokeColor(v)` |
 | `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
 | `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
 | `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |

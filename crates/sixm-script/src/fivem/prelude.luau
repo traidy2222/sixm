@@ -2736,6 +2736,20 @@ do
         if not game.GetVehicleXenonLightsColor then
             function GetVehicleXenonLightsColor(veh)
                 return if xenon[veh] ~= nil then xenon[veh] else 255
+    do
+        local smoke = {}
+        if not game.SetVehicleTyreSmokeColor then
+            function SetVehicleTyreSmokeColor(veh, r, g, b)
+                if veh ~= nil and veh ~= 0 then
+                    local clamp255 = function(v) return math.clamp(math.floor(tonumber(v) or 255), 0, 255) end
+                    smoke[veh] = { clamp255(r), clamp255(g), clamp255(b) }
+                end
+            end
+        end
+        if not game.GetVehicleTyreSmokeColor then
+            function GetVehicleTyreSmokeColor(veh)
+                local c = smoke[veh]
+                return if c then c[1] else 255, if c then c[2] else 255, if c then c[3] else 255
             end
         end
     end
