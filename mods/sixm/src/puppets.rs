@@ -2565,10 +2565,6 @@ fn bury(m: &Mod, unloading: bool) {
         if car && !crate::story::free(m) && !same_retirement(proof,crate::direct_car::receipt(g)) { continue; }
         let clear = if car { occupied.map(|v| v != Some(g)) } else { Some(true) };
         let action = disposal(clear, hidden.map(|at| at.elapsed()), deleted, unloading);
-        if action == Disposal::Delete && crate::copy_fade::is_fading_out(g) {
-            wait.push((g, hidden, car, proof));
-            continue;
-        }
         if car && action != Disposal::Wait && !crate::story::free(m) && !story_car(m,g) {
             crate::direct_car::disposition(g,"proof_lost",true);
             continue;
@@ -2602,9 +2598,7 @@ fn bury(m: &Mod, unloading: bool) {
                 continue;
             }
             Disposal::Restore => {
-                if car {
-                    crate::copy_fade::reset_now(m, g);
-                }
+                crate::copy_fade::reset_now(m, g);
                 if !car && !restore_block(m, g) {
                     m.log("puppet: bullet reset unconfirmed, withholding handback");
                     continue;

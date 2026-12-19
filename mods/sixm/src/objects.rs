@@ -482,14 +482,6 @@ pub fn is_object(g: Guid) -> bool {
     objects().by_id.values().any(|l| l.slot.guid() == Some(g))
 }
 
-/// Whether `g` is a shared object currently owned by the local player.
-pub(crate) fn is_owned_by_us(g: Guid) -> bool {
-    objects()
-        .by_id
-        .values()
-        .any(|l| l.slot.guid() == Some(g) && l.doing == "ours")
-}
-
 /// Never bind a relay-rejected seat claim even if a lookup key could collide.
 pub(crate) fn cabin_track(id: u32, veh: Guid) -> Option<(f32, bool)> {
     let state = objects();
@@ -1248,7 +1240,6 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             crate::copy_fade::fade_in_car(m, veh, &[]);
         }
         if net.owner == me {
-            crate::copy_fade::reset_now(m, veh);
             let first = l.granted_at.is_some();
             if first && !reconcile(m, veh, net.model, at, heading) {
                 l.doing = "waiting for grant pose";
