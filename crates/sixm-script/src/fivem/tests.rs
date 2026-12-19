@@ -2649,6 +2649,9 @@ fn vehicle_dashboard_speed_forwards_entity_speed() {
     vm.load_fivem("dspd.lua", "GOT = { GetVehicleDashboardSpeed(44), GetVehicleDashboardSpeed(99) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([22.5, 0]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
