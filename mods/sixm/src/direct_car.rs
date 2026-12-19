@@ -293,6 +293,7 @@ struct Book {
     leases: HashMap<Guid,(u64,u64,crate::puppets::VehicleKey)>,
     rows: HashMap<u32, Row>,
     cars: std::collections::VecDeque<(Guid,u64,u64,Instant)>,
+    epoch: u64,
     extra: u64, unknown: u64, early: u64, lost: u64,
 }
 impl Book {
@@ -345,12 +346,47 @@ impl Book {
             trace(seq,"resolved");
         } else { trace(seq,"refused reason=unresolved"); }
     }
+    fn forget_session(&mut self) {
+        self.leases.clear();
+        self.cars.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+    fn created_model(&self, g: Guid) -> Option<u64> {
+        match (self.leases.get(&g).map(|r| r.1), self.proven(g).map(|r| r.1)) {
+            (Some(lm), Some(pm)) if lm == pm && lm != 0 => Some(lm),
+            (Some(_), Some(_)) => None,
+            (Some(m), None) | (None, Some(m)) if m != 0 => Some(m),
+            _ => None,
+        }
+    }
+    fn forget_car(&mut self, g: Guid) {
+        self.leases.remove(&g);
+        self.cars.retain(|r| r.0 != g);
+    }
 }
 pub(crate) fn forget_session() {
     answers(|a| {
-        a.book.leases.clear();
+        a.book.forget_session();
         a.asked.clear();
     });
+}
+
+/// Monotonic session epoch bumped on every [`forget_session`] call.
+pub(crate) fn session_epoch() -> u64 {
+    answers(|a| a.book.epoch)
+}
+
+/// Removes `g` from both `leases` and `cars` (with receipt trace if proven).
+pub(crate) fn forget_created(g: Guid, reason: &str) {
+    disposition(g, reason, true);
+}
+
+/// Recorded model hash for `g` if it is a live, unambiguous, current-session
+/// `direct_car` creation (from either a story `pin()` lease or the free-roam
+/// `Book::cars` ring). Returns `None` if revoked (`seq == 0`), absent, or if
+/// lease and ring disagree on model.
+pub(crate) fn created_model(g: Guid) -> Option<u64> {
+    answers(|a| a.book.created_model(g))
 }
 
 pub(crate) fn receipt(g: Guid) -> Option<(u64,u64)> {
@@ -361,12 +397,13 @@ pub(crate) fn for_slot(g: Guid, key: crate::puppets::VehicleKey) -> bool {
     answers(|a| a.book.leases.get(&g).is_some_and(|r| r.2 == key))
 }
 
-/// True if `g` was delivered by `direct_car` (in either free roam or story mode).
-/// Unlike [`receipt`], this does not require a story-mode `pin()` lease, so
-/// mid-session retro-conversion can identify pre-existing free-roam `direct_car`
-/// copies without ever touching `world::request_vehicle` fallback cars.
+/// True if `g` was delivered by `direct_car` in the current session (in either
+/// free roam or story mode). Unlike [`receipt`], this does not require a
+/// story-mode `pin()` lease, so mid-session retro-conversion can identify
+/// pre-existing free-roam `direct_car` copies without ever touching
+/// `world::request_vehicle` fallback cars.
 pub(crate) fn was_created(g: Guid) -> bool {
-    answers(|a| a.book.proven(g).is_some() || a.book.leases.contains_key(&g))
+    created_model(g).is_some()
 }
 
 pub(crate) fn pin(g: Guid, key: crate::puppets::VehicleKey, id: u32, model: u64) -> bool {
@@ -540,20 +577,17 @@ fn drain() {
 }
 
 /// What request `id` got: `None` still on its way, `Some(None)` no car,
-/// `Some(Some(guid))` the car, live in the pool. Taken once.
+/// `Some(Some((guid, registered)))` the car, live in the pool. Taken once.
 ///
-/// When `convert_bg` is true (and `!story` and `copy_budget::active()`),
-/// verifies both `register(car) == true` and
-/// `DOES_ENTITY_BELONG_TO_THIS_SCRIPT(g, false) == Some(true)` before
-/// converting the new car to `raw_pop = 6`. If registration fails, leaves the
-/// car at `raw_pop = 7` and trips the circuit breaker.
+/// Conversion to `raw_pop = 6` is deferred until the caller's `handoff(g)`
+/// accepts the car ([`convert_new_bg`]), so a rejected or `Protected` handle
+/// collision is never converted or left tracked in `copy_budget::converted`.
 pub(crate) fn take(
     id: u32,
     story: bool,
-    convert_bg: bool,
     m: &larp_mod_api::Mod,
     accept: impl FnOnce(Guid) -> bool,
-) -> Option<Option<Guid>> {
+) -> Option<Option<(Guid, bool)>> {
     drain();
     let (car, _, stamp) = answers(|a| { let got = a.got.remove(&id); if got.is_some() { a.asked.remove(&id); } got })?;
     if story && !answers(|a| a.book.rows.get(&id).is_some_and(|row|
@@ -580,45 +614,55 @@ pub(crate) fn take(
         if story && !accept(g) { return Some(None); }
         let registered = register(car);
         if registered { count(6); }
-        if convert_bg && !story && crate::copy_budget::active() {
-            let belongs = if registered {
-                m.call(
-                    larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
-                    &larp_mod_api::Args::new().guid(g).bool(false),
-                )
-                .map(|r| r.bool())
-            } else {
-                None
-            };
-            match crate::copy_budget::registration_allows_convert(registered, belongs) {
-                Ok(()) => match crate::copy_budget::convert_to_pop6(m, g) {
-                    crate::copy_budget::ConvertResult::Converted => {
-                        crate::copy_budget::note_creation_success();
-                    }
-                    crate::copy_budget::ConvertResult::Failed => {
-                        crate::copy_budget::note_creation_failure(Some(m), "convert_failed");
-                    }
-                    // Signature/vtable mismatch already latched CONVERSION_DISABLED
-                    // and fell back to the fixed 80 rule.
-                    crate::copy_budget::ConvertResult::DisabledBySig => {}
-                },
-                Err(reason) => {
-                    crate::copy_budget::note_convert_refused(reason);
-                    let tag = match reason {
-                        crate::copy_budget::ConvertRefusal::NotRegistered => "unregistered",
-                        crate::copy_budget::ConvertRefusal::NotOurs => "not_ours",
-                        crate::copy_budget::ConvertRefusal::Signature => "sig",
-                        crate::copy_budget::ConvertRefusal::Other => "other",
-                    };
-                    m.log(&format!("copybudget: leaving {g} at raw_pop=7 ({tag}); pausing background creation"));
-                    crate::copy_budget::note_creation_failure(Some(m), tag);
-                }
+        return Some(Some((g, registered)));
+    }
+    count(4);
+    crate::stats::event("ev=direct_car phase=unresolved".to_string());
+    Some(None)
+}
+
+/// Converts a newly accepted background `direct_car` copy from `raw_pop = 7`
+/// to `6`, after `handoff(g)` has accepted it as `DirectHandoff::Bind`.
+/// Verifies both `registered == true` and
+/// `DOES_ENTITY_BELONG_TO_THIS_SCRIPT(g, false) == Some(true)`. If either
+/// fails, leaves the car at `raw_pop = 7` and trips the circuit breaker.
+pub(crate) fn convert_new_bg(m: &larp_mod_api::Mod, g: Guid, registered: bool) {
+    if !crate::copy_budget::active() {
+        return;
+    }
+    let belongs = if registered {
+        m.call(
+            larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
+            &larp_mod_api::Args::new().guid(g).bool(false),
+        )
+        .map(|r| r.bool())
+    } else {
+        None
+    };
+    match crate::copy_budget::registration_allows_convert(registered, belongs) {
+        Ok(()) => match crate::copy_budget::convert_to_pop6(m, g) {
+            crate::copy_budget::ConvertResult::Converted => {
+                crate::copy_budget::note_creation_success();
             }
-        } else if crate::copy_budget::active() {
-            crate::copy_budget::note_creation_success();
+            crate::copy_budget::ConvertResult::Failed => {
+                crate::copy_budget::note_creation_failure(Some(m), "convert_failed");
+            }
+            // Signature/vtable mismatch already latched CONVERSION_DISABLED
+            // and fell back to the fixed 80 rule.
+            crate::copy_budget::ConvertResult::DisabledBySig => {}
+        },
+        Err(reason) => {
+            crate::copy_budget::note_convert_refused(reason);
+            let tag = match reason {
+                crate::copy_budget::ConvertRefusal::NotRegistered => "unregistered",
+                crate::copy_budget::ConvertRefusal::NotOurs => "not_ours",
+                crate::copy_budget::ConvertRefusal::Signature => "sig",
+                crate::copy_budget::ConvertRefusal::Other => "other",
+            };
+            m.log(&format!("copybudget: leaving {g} at raw_pop=7 ({tag}); pausing background creation"));
+            crate::copy_budget::note_creation_failure(Some(m), tag);
         }
-    } else { count(4); crate::stats::event("ev=direct_car phase=unresolved".to_string()); }
-    Some(guid)
+    }
 }
 
 /// Request `id` was cancelled without timing out (disconnect, left view,
@@ -727,8 +771,8 @@ fn test_tick(m: &larp_mod_api::Mod) {
     let Some((id, since, car)) = t.as_mut() else { return };
     if !crate::story::free(m) { *t = None; return; }
     match car {
-        None => match take(*id, !crate::story::free(m), false, m, |_| false) {
-            Some(Some(g)) => {
+        None => match take(*id, !crate::story::free(m), m, |_| false) {
+            Some(Some((g, _))) => {
                 let ours = m.call(larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &larp_mod_api::Args::new().guid(g).bool(false)).is_some_and(|r| r.bool());
                 m.log(&format!("direct car test: request {id} made {g}; belongs to our script: {ours}"));
                 *car = Some(g); *since = Instant::now();
@@ -827,15 +871,40 @@ mod tests {
     fn was_created_matches_free_roam_direct_car_without_story_lease() {
         let g_free = Guid { low: 0xDEAD_0001, high: 0xBEEF_0001 };
         let g_fallback = Guid { low: 0xDEAD_0002, high: 0xBEEF_0002 };
-        answers(|a| {
-            a.book.delivered((99_001, 0xABCD), Some(g_free));
-        });
-        assert!(receipt(g_free).is_none());
-        assert!(was_created(g_free));
-        assert!(!was_created(g_fallback));
-        answers(|a| {
-            a.book.cars.retain(|r| r.0 != g_free);
-        });
+        let mut book = Book::default();
+        assert_eq!(book.epoch, 0);
+        book.delivered((99_001, 0xABCD), Some(g_free));
+        assert_eq!(book.created_model(g_free), Some(0xABCD));
+        assert_eq!(book.created_model(g_fallback), None);
+        // Conflicting lease vs ring model fails closed.
+        book.leases.insert(g_free, (99_001, 0x1234, crate::puppets::VehicleKey::Shared(1)));
+        assert_eq!(book.created_model(g_free), None);
+        // Matching lease and ring model succeeds.
+        book.leases.insert(g_free, (99_001, 0xABCD, crate::puppets::VehicleKey::Shared(1)));
+        assert_eq!(book.created_model(g_free), Some(0xABCD));
+        // forget_car clears both ring and lease.
+        book.forget_car(g_free);
+        assert_eq!(book.created_model(g_free), None);
+        assert!(book.leases.is_empty());
+        // Revoked (seq == 0) entry returns None.
+        book.delivered((0, 0xABCD), Some(g_free));
+        assert_eq!(book.created_model(g_free), None);
+        // forget_session clears Book::cars and bumps epoch.
+        book.delivered((99_002, 0xABCD), Some(g_fallback));
+        assert_eq!(book.created_model(g_fallback), Some(0xABCD));
+        book.forget_session();
+        assert_eq!(book.created_model(g_fallback), None);
+        assert!(book.cars.is_empty());
+        assert_eq!(book.epoch, 1);
+
+        // Also check global wrapper for free-roam without story lease (no global forget_session).
+        let g_global = Guid { low: 0xDEAD_0099, high: 0xBEEF_0099 };
+        answers(|a| a.book.delivered((99_099, 0xABCD), Some(g_global)));
+        assert!(receipt(g_global).is_none());
+        assert!(was_created(g_global));
+        assert_eq!(created_model(g_global), Some(0xABCD));
+        forget_created(g_global, "test_cleanup");
+        assert!(!was_created(g_global));
     }
 
     #[test]

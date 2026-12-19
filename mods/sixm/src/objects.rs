@@ -2339,25 +2339,29 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 && !crate::ride::is_remotely_driven(m, view, veh, Some(*id));
             // Gradually convert pre-existing eligible type-7 background copies
             // (both parked and moving) when `copybudget on` is enabled mid-session
-            // (3 per tick; same direct_car, ownership, police, occupant, floor, and
+            // (1 per 50 ms; same direct_car, ownership, police, occupant, floor, and
             // breaker guards as at creation).
-            if crate::copy_budget::active()
+            let retro_active = crate::copy_budget::active();
+            let retro_converted = retro_active && crate::copy_budget::is_converted(veh);
+            if retro_active
                 && !l.retro_tried
                 && remote_bg
-                && !crate::copy_budget::is_converted(veh)
+                && !retro_converted
                 && l.asked_take.is_none()
             {
+                let is_police = crate::vehicle_looks::is_police_model(net.model);
+                let remote_occupied = remote_occupant_alive(view, *id);
                 if !crate::direct_car::available() || !crate::direct_car::was_created(veh) {
                     l.retro_tried = true;
                     retro_stats.note_skip(crate::copy_budget::RetroSkip::NotDirectCar);
-                } else if crate::vehicle_looks::is_police_model(net.model) {
+                } else if is_police {
                     l.retro_tried = true;
                     retro_stats.note_skip(crate::copy_budget::RetroSkip::Police);
                 } else if let Err(skip) = retro_gate {
                     // Transient floor or breaker hold: leave retro_tried false so it retries.
                     retro_stats.left += 1;
                     retro_stats.note_skip(skip);
-                } else if remote_occupant_alive(view, *id) {
+                } else if remote_occupied {
                     retro_stats.left += 1;
                     retro_stats.note_skip(crate::copy_budget::RetroSkip::RemoteOccupied);
                 } else if !retro_ready {
@@ -2387,13 +2391,13 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                                 l.retro_tried = true;
                                 retro_stats.note_skip(crate::copy_budget::RetroSkip::LocalInOrEntering);
                             } else if crate::copy_budget::should_retro_convert(
-                                true,
-                                false,
+                                retro_active,
+                                retro_converted,
                                 l.retro_tried,
                                 remote_bg,
-                                false,
-                                false,
-                                false,
+                                is_police,
+                                remote_occupied,
+                                local_in_or_entering,
                             ) {
                                 retro_ready = false;
                                 match crate::copy_budget::convert_existing_to_pop6(m, veh) {

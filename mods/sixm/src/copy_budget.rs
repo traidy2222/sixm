@@ -732,8 +732,9 @@ fn evaluate_budget(
     } else {
         (0, None)
     };
-    let holding = first_unreadable_any.or(first_held);
-    let admitting = !degraded && first_held.is_none();
+    let zero_budget_pool = min_headroom.and_then(|(h, name)| (h == 0).then_some(name));
+    let holding = first_unreadable_any.or(first_held).or(zero_budget_pool);
+    let admitting = !degraded && first_held.is_none() && zero_budget_pool.is_none();
 
     BudgetSnapshot {
         pools,
@@ -1366,6 +1367,7 @@ impl RetroTickStats {
 #[derive(Clone, Copy, Debug)]
 struct ConvertedMeta {
     model: u64,
+    epoch: u64,
     pos: Option<[f32; 3]>,
     at: Instant,
     last_action: &'static str,
@@ -1399,29 +1401,76 @@ impl RetroProgress {
 fn is_terminal_meta_action(action: &str) -> bool {
     matches!(
         action,
-        "delete_ack" | "foreign_handle" | "model_swap_foreign" | "promoted" | "already_pop7"
+        "delete_ack"
+            | "retire_missing"
+            | "retire_gone"
+            | "vanished"
+            | "foreign_handle"
+            | "model_swap_foreign"
+            | "remove_foreign"
+            | "take_npc_foreign"
+            | "story_not_ours_foreign"
+            | "unknown_mode_foreign"
+            | "story_existence_lost"
+            | "promoted"
+            | "already_pop7"
+            | "promote_terminal"
     )
 }
 
-/// Pure ownership predicate for orphan `raw_pop = 6` cars found outside `converted`.
-/// For `had_meta`, ignores terminal actions and requires `live_model == Some(meta_model)`
-/// (when `meta_model != 0`) so a game-reused handle is never retired as ours.
+/// Pure fail-closed ownership predicate for orphan `raw_pop = 6` cars found
+/// outside `converted` (and for session-end sweep of `converted`).
+///
+/// Handle reuse guard: checks `live_model` (must be `Some(m)` with `m != 0`),
+/// `ours_script` (unreadable `None` -> `false`), and any recorded `meta`
+/// (`epoch == current_epoch`, non-terminal `last_action`, non-zero recorded
+/// model matching `live_model`) **before** trusting `ours_script` or
+/// `direct_car_model`. When `meta` is absent, requires script ownership,
+/// current-session `direct_car` provenance, and an exact model match.
 pub(crate) fn is_ours_orphan(
-    ours_script: bool,
-    from_direct_car: bool,
-    meta: Option<(&str, u64)>,
+    ours_script: Option<bool>,
+    direct_car_model: Option<u64>,
+    meta: Option<(&str, u64, u64)>,
+    current_epoch: u64,
     live_model: Option<u64>,
 ) -> bool {
-    if ours_script || from_direct_car {
-        return true;
-    }
-    let Some((action, meta_model)) = meta else {
+    let Some(live_model) = live_model.filter(|&m| m != 0) else {
         return false;
     };
-    if is_terminal_meta_action(action) {
+    let Some(ours_script) = ours_script else {
         return false;
+    };
+    if let Some((action, meta_model, meta_epoch)) = meta {
+        if meta_epoch != current_epoch {
+            return false;
+        }
+        if is_terminal_meta_action(action) {
+            return false;
+        }
+        if meta_model == 0 || live_model != meta_model {
+            return false;
+        }
+        if direct_car_model.is_some_and(|dm| dm != meta_model) {
+            return false;
+        }
+        return ours_script || direct_car_model == Some(meta_model);
     }
-    meta_model == 0 || live_model == Some(meta_model)
+    ours_script && direct_car_model == Some(live_model)
+}
+
+/// Pure gate deciding whether a pool snapshot entry should be audited as a
+/// potential orphan `raw_pop = 6` vehicle. Cars already queued in
+/// `puppets::RETIRED` are skipped so they are never counted, logged, or acted
+/// on while awaiting `bury()`.
+fn should_audit_orphan_candidate(raw_pop: u32, is_retired: bool, is_tracked: bool) -> bool {
+    raw_pop == TARGET_RAW_POP && !is_retired && !is_tracked
+}
+
+/// Holds off the periodic orphan audit for one `ORPHAN_AUDIT_EVERY` interval
+/// after `forget_session()` while the switch stays on, since `end_session()`
+/// just ran a sweep immediately beforehand and `bury()` is draining `RETIRED`.
+fn audit_cooldown_after_forget(active: bool, now: Instant) -> Option<Instant> {
+    active.then_some(now)
 }
 
 /// Pure retro-conversion gate check (switch active, breaker open, pool floor admitting).
@@ -1478,13 +1527,14 @@ fn format_retro_stats(done_total: u64, tick: &RetroTickStats) -> String {
 
 fn format_session_end(
     converted_left: usize,
+    retiring: usize,
     in_flight_left: u32,
     swept: usize,
     orphans: usize,
     counters: ScriptCarCounters,
 ) -> String {
     format!(
-        "ev=copy_budget_end converted_left={converted_left} in_flight_left={in_flight_left} swept={swept} orphans={orphans} pop6={} pop7={} prot={} prot_cap={}",
+        "ev=copy_budget_end converted_left={converted_left} retiring={retiring} in_flight_left={in_flight_left} swept={swept} orphans={orphans} pop6={} pop7={} prot={} prot_cap={}",
         opt_u32(counters.pop6),
         opt_u32(counters.pop7),
         opt_u32(counters.prot_used),
@@ -1656,6 +1706,7 @@ struct RuntimeState {
     converted: Option<HashSet<Guid>>,
     history: Option<HashMap<Guid, ConvertedMeta>>,
     seen_orphans: Option<HashSet<Guid>>,
+    pending_breaker_logs: Vec<String>,
 }
 
 impl OpsCounters {
@@ -1698,6 +1749,7 @@ impl RuntimeState {
             converted: None,
             history: None,
             seen_orphans: None,
+            pending_breaker_logs: Vec::new(),
         }
     }
 }
@@ -1734,8 +1786,28 @@ fn disable_conversion(m: &Mod, reason: String) {
     }
 }
 
+const MAX_PENDING_BREAKER_LOGS: usize = 16;
+
+fn queue_breaker_log(buf: &mut Vec<String>, line: String) {
+    if buf.len() < MAX_PENDING_BREAKER_LOGS {
+        buf.push(line);
+    }
+}
+
+fn flush_breaker_logs(m: &Mod) {
+    let lines = {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.pending_breaker_logs)
+    };
+    for line in lines {
+        m.log(&line);
+    }
+}
+
 pub(crate) fn forget_session() {
     HAS_CONVERTED.store(false, Ordering::Relaxed);
+    let now = Instant::now();
+    let keep_audit_cooldown = active();
     {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.converted = None;
@@ -1744,18 +1816,18 @@ pub(crate) fn forget_session() {
         st.backstop_admitting = true;
         st.last_promote_warn = None;
         st.last_prot_warn = None;
-        st.last_orphan_audit = None;
+        st.last_orphan_audit = audit_cooldown_after_forget(keep_audit_cooldown, now);
         st.retro = RetroProgress::new();
     }
     BREAKER.lock().unwrap_or_else(|e| e.into_inner()).reset();
 }
 
 /// Single-lock audit walking `pool::vehicle_pop_snapshot()` for any `raw_pop = 6`
-/// vehicle not tracked in `converted`. Each orphan is logged once as
-/// `ev=copy_budget_orphan` (capped at `HANDLE_HISTORY_MAX`). When `sweep_ours`
-/// is true (session end), orphans we created are retired through
-/// `puppets::retire_car`; foreign orphans are logged and left alone.
-/// Returns `(orphan_count, swept_orphan_count)`.
+/// vehicle not tracked in `converted` and not already queued for retirement.
+/// Each orphan is logged once as `ev=copy_budget_orphan` (capped at
+/// `HANDLE_HISTORY_MAX`). When `sweep_ours` is true (session end), orphans we
+/// created are retired through `puppets::retire_car`; foreign orphans are
+/// logged and left alone. Returns `(orphan_count, swept_orphan_count)`.
 pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
     if verified().is_none() {
         return (0, 0);
@@ -1764,6 +1836,7 @@ pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
         return (0, 0);
     };
     let now = Instant::now();
+    let current_epoch = crate::direct_car::session_epoch();
     let mut orphans = 0usize;
     let mut swept = 0usize;
     let mut to_log = Vec::new();
@@ -1772,13 +1845,17 @@ pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
         if raw_pop != TARGET_RAW_POP {
             continue;
         }
+        let is_retired = crate::puppets::retired(g);
+        if is_retired {
+            continue;
+        }
         let (tracked, meta) = {
             let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             let tracked = st.converted.as_ref().is_some_and(|s| s.contains(&g));
             let meta = st.history.as_ref().and_then(|h| h.get(&g).copied());
             (tracked, meta)
         };
-        if tracked {
+        if !should_audit_orphan_candidate(raw_pop, is_retired, tracked) {
             continue;
         }
         let live_model = crate::world::model_of(m, g);
@@ -1787,12 +1864,13 @@ pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
                 larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
                 &larp_mod_api::Args::new().guid(g).bool(false),
             )
-            .is_some_and(|r| r.bool());
-        let from_dc = crate::direct_car::was_created(g);
+            .map(|r| r.bool());
+        let dc_model = crate::direct_car::created_model(g);
         let ours = is_ours_orphan(
             ours_script,
-            from_dc,
-            meta.map(|cm| (cm.last_action, cm.model)),
+            dc_model,
+            meta.map(|cm| (cm.last_action, cm.model, cm.epoch)),
+            current_epoch,
             live_model,
         );
         orphans += 1;
@@ -1845,6 +1923,7 @@ fn capture_in_flight_left() -> u32 {
 /// vehicle we created (foreign orphans are logged and left alone). Emits
 /// `ev=copy_budget_end` when the switch was active or any state/ops existed.
 pub(crate) fn end_session(m: &Mod) {
+    flush_breaker_logs(m);
     let remaining: Vec<Guid> = {
         let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.converted
@@ -1852,9 +1931,12 @@ pub(crate) fn end_session(m: &Mod) {
             .map_or_else(Vec::new, |s| s.iter().copied().collect())
     };
     let converted_left = remaining.len();
+    let current_epoch = crate::direct_car::session_epoch();
+    let mut retiring = 0usize;
     let mut swept = 0usize;
     for g in remaining {
         if crate::puppets::retired(g) {
+            retiring += 1;
             continue;
         }
         if crate::world::existence(m, g) != Some(true) {
@@ -1875,12 +1957,13 @@ pub(crate) fn end_session(m: &Mod) {
                 larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
                 &larp_mod_api::Args::new().guid(g).bool(false),
             )
-            .is_some_and(|r| r.bool());
-        let from_dc = crate::direct_car::was_created(g);
+            .map(|r| r.bool());
+        let dc_model = crate::direct_car::created_model(g);
         if is_ours_orphan(
             ours_script,
-            from_dc,
-            meta.map(|cm| (cm.last_action, cm.model)),
+            dc_model,
+            meta.map(|cm| (cm.last_action, cm.model, cm.epoch)),
+            current_epoch,
             live_model,
         ) {
             crate::puppets::retire_car(m, g);
@@ -1901,7 +1984,14 @@ pub(crate) fn end_session(m: &Mod) {
     let was_active = was_used || in_flight_left > 0 || orphans > 0;
     if was_active {
         let counters = verified().map_or_else(ScriptCarCounters::default, read_counters_live);
-        let line = format_session_end(converted_left, in_flight_left, swept, orphans, counters);
+        let line = format_session_end(
+            converted_left,
+            retiring,
+            in_flight_left,
+            swept,
+            orphans,
+            counters,
+        );
         m.log(&line);
         crate::stats::event(line);
     }
@@ -1925,7 +2015,11 @@ fn note_handle_action(st: &mut RuntimeState, g: Guid, reason: &'static str) {
 }
 
 fn record_converted_meta(m: &Mod, g: Guid) {
-    let model = crate::world::model_of(m, g).unwrap_or(0);
+    let model = crate::world::model_of(m, g)
+        .filter(|&mo| mo != 0)
+        .or_else(|| crate::direct_car::created_model(g))
+        .unwrap_or(0);
+    let epoch = crate::direct_car::session_epoch();
     let pos = crate::game::coords(m, g).map(|v| [v.x, v.y, v.z]);
     let now = Instant::now();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1940,6 +2034,7 @@ fn record_converted_meta(m: &Mod, g: Guid) {
         g,
         ConvertedMeta {
             model,
+            epoch,
             pos,
             at: now,
             last_action: "converted",
@@ -1971,11 +2066,19 @@ pub(crate) fn release_converted(
         note_handle_action(&mut st, g, reason);
     }
     match action {
-        ReleaseAction::AlreadyDeleted
-        | ReleaseAction::AlreadyGone
-        | ReleaseAction::ForeignHandle => {
+        ReleaseAction::AlreadyDeleted => {
+            // `bury()` calls `direct_car::disposition(g, "taken_away evidence=delete_ack", true)`
+            // right after `release_converted`.
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             forget_converted_in(&mut st, g);
+            true
+        }
+        ReleaseAction::AlreadyGone | ReleaseAction::ForeignHandle => {
+            {
+                let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                forget_converted_in(&mut st, g);
+            }
+            crate::direct_car::forget_created(g, reason);
             true
         }
         ReleaseAction::PromoteForHandoff => promote_to_pop7(m, g) || !is_converted(g),
@@ -2049,6 +2152,9 @@ pub(crate) fn note_creation_failure(m: Option<&Mod>, reason: &str) -> Option<Dur
     let line = format_breaker_trip(reason, pause, trips, tightest);
     if let Some(m) = m {
         m.log(&line);
+    } else {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        queue_breaker_log(&mut st.pending_breaker_logs, line.clone());
     }
     crate::stats::event(line);
     Some(pause)
@@ -2425,11 +2531,13 @@ pub(crate) fn promote_to_pop7(m: &Mod, guid: Guid) -> bool {
     let now = Instant::now();
     match set_raw_pop(m, guid, TARGET_RAW_POP, EXPECTED_RAW_POP, Some(PROMOTE_POP7_LIMIT)) {
         Ok((_, EXPECTED_RAW_POP)) => {
-            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.ops.promoted += 1;
-            note_handle_action(&mut st, guid, "promoted");
-            forget_converted_in(&mut st, guid);
-            drop(st);
+            {
+                let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                st.ops.promoted += 1;
+                note_handle_action(&mut st, guid, "promoted");
+                forget_converted_in(&mut st, guid);
+            }
+            crate::direct_car::forget_created(guid, "promoted");
             m.log(&format!("copybudget: promoted {guid} raw_pop 6->7"));
             true
         }
@@ -2442,9 +2550,12 @@ pub(crate) fn promote_to_pop7(m: &Mod, guid: Guid) -> bool {
             false
         }
         Err((reason, _)) if reason == "already raw_pop 7" => {
-            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            note_handle_action(&mut st, guid, "already_pop7");
-            forget_converted_in(&mut st, guid);
+            {
+                let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                note_handle_action(&mut st, guid, "already_pop7");
+                forget_converted_in(&mut st, guid);
+            }
+            crate::direct_car::forget_created(guid, "already_pop7");
             true
         }
         Err((reason, is_sig)) => {
@@ -2454,6 +2565,9 @@ pub(crate) fn promote_to_pop7(m: &Mod, guid: Guid) -> bool {
             let terminal = is_terminal_promote_error(&reason);
             if note_promote_refused_and_should_log(now, terminal.then_some(guid)) {
                 m.log(&format!("copybudget: promote {guid} failed: {reason}"));
+            }
+            if terminal {
+                crate::direct_car::forget_created(guid, "promote_terminal");
             }
             false
         }
@@ -2486,6 +2600,10 @@ pub(crate) fn sample(direct_in_flight: u32, force: bool) -> Option<BudgetSnapsho
         }
     }
     let counters = read_counters_live(v);
+    // Conservative: while a `direct_car` request is queued inside the title's
+    // creation manager it is counted in both `direct_car::asked` and `mgr+0x64`
+    // (over-reserving rather than under-reserving, since `mgr+0x64` also includes
+    // non-`direct_car` requests and `asked` outlives dequeue until `take()`).
     let total_in_flight = direct_in_flight.saturating_add(counters.mgr_pending.unwrap_or(0));
     let script_cars = counters
         .pop7
@@ -2509,6 +2627,7 @@ pub(crate) fn sample(direct_in_flight: u32, force: bool) -> Option<BudgetSnapsho
 /// Passive tick: samples at most every 100 ms, checks protected-list drift,
 /// and logs `ev=copy_budget` (and `ev=copy_budget_ops` when active/nonzero) every 15 s.
 pub(crate) fn tick(m: &Mod) {
+    flush_breaker_logs(m);
     let direct_in_flight = crate::direct_car::in_flight_count();
     let Some(snap) = sample(direct_in_flight, false) else {
         return;
@@ -3227,6 +3346,7 @@ mod tests {
         let brk = format_breaker_trip("unregistered", Duration::from_secs(60), u64::MAX, Some("aadb8"));
         let end = format_session_end(
             usize::MAX,
+            usize::MAX,
             u32::MAX,
             usize::MAX,
             usize::MAX,
@@ -3270,6 +3390,7 @@ mod tests {
             );
         }
         assert!(end.starts_with("ev=copy_budget_end converted_left="));
+        assert!(end.contains("retiring="));
         assert!(end.contains("in_flight_left="));
         assert!(end.contains("swept="));
         assert!(end.contains("orphans="));
@@ -3281,20 +3402,73 @@ mod tests {
     }
 
     #[test]
-    fn orphan_ownership_and_retro_gate_decisions() {
-        assert!(!is_ours_orphan(false, false, None, None));
-        assert!(is_ours_orphan(true, false, None, None));
-        assert!(is_ours_orphan(false, true, None, None));
-        // Non-terminal metadata matches only when live model matches (or meta model unknown).
-        assert!(is_ours_orphan(false, false, Some(("converted", 0xABC)), Some(0xABC)));
-        assert!(!is_ours_orphan(false, false, Some(("converted", 0xABC)), Some(0xDEF)));
-        assert!(!is_ours_orphan(false, false, Some(("converted", 0xABC)), None));
-        assert!(is_ours_orphan(false, false, Some(("converted", 0)), Some(0xDEF)));
-        // Terminal actions never claim a later game-reused handle.
-        for terminal in ["delete_ack", "foreign_handle", "model_swap_foreign", "promoted", "already_pop7"] {
+    fn orphan_ownership_table_fails_closed_on_reuse_and_unreadable() {
+        const M1: u64 = 0xABC;
+        const M2: u64 = 0xDEF;
+        const EP: u64 = 7;
+
+        let terminals = [
+            "delete_ack",
+            "retire_missing",
+            "retire_gone",
+            "vanished",
+            "foreign_handle",
+            "model_swap_foreign",
+            "remove_foreign",
+            "take_npc_foreign",
+            "story_not_ours_foreign",
+            "unknown_mode_foreign",
+            "story_existence_lost",
+            "promoted",
+            "already_pop7",
+            "promote_terminal",
+        ];
+
+        // (ours_script, direct_car_model, meta, current_epoch, live_model, expected, label)
+        let cases: &[(Option<bool>, Option<u64>, Option<(&str, u64, u64)>, u64, Option<u64>, bool, &str)] = &[
+            // No metadata: requires script ownership + direct_car model + exact live model.
+            (Some(false), None, None, EP, None, false, "all absent"),
+            (Some(true), None, None, EP, None, false, "unreadable live model"),
+            (Some(true), Some(M1), None, EP, Some(0), false, "zero live model"),
+            (None, Some(M1), None, EP, Some(M1), false, "unreadable ours_script"),
+            (Some(true), None, None, EP, Some(M1), false, "no meta and no direct_car"),
+            (Some(false), Some(M1), None, EP, Some(M1), false, "no meta and not ours_script"),
+            (Some(true), Some(M1), None, EP, Some(M2), false, "no meta and model mismatch"),
+            (Some(true), Some(M1), None, EP, Some(M1), true, "no meta, script+dc+model agree"),
+            // Live non-terminal metadata:
+            (Some(true), Some(M1), Some(("converted", M1, EP)), EP, Some(M1), true, "live full match"),
+            (Some(true), None, Some(("converted", M1, EP)), EP, Some(M1), true, "live ring-evicted script match"),
+            (Some(false), Some(M1), Some(("converted", M1, EP)), EP, Some(M1), true, "live dc+meta+model match"),
+            (Some(false), None, Some(("converted", M1, EP)), EP, Some(M1), false, "live meta only, no owner proof"),
+            (Some(true), Some(M1), Some(("converted", M1, EP)), EP, Some(M2), false, "live wrong live model"),
+            (Some(true), Some(M1), Some(("converted", M1, EP)), EP, None, false, "live unreadable live model"),
+            (Some(true), Some(M1), Some(("converted", 0, EP)), EP, Some(M1), false, "live zero recorded model"),
+            (Some(true), Some(M2), Some(("converted", M1, EP)), EP, Some(M1), false, "live conflicting dc model"),
+            (Some(true), Some(M1), Some(("converted", M1, EP - 1)), EP, Some(M1), false, "stale session epoch"),
+            (None, Some(M1), Some(("converted", M1, EP)), EP, Some(M1), false, "live unreadable ours_script"),
+            // Non-terminal hand-off retry reasons still stay live while in `converted`.
+            (Some(true), Some(M1), Some(("take_npc", M1, EP)), EP, Some(M1), true, "take_npc retry still live"),
+            (Some(true), Some(M1), Some(("unload_restore", M1, EP)), EP, Some(M1), true, "unload_restore still live"),
+        ];
+
+        for &(ours, dc, meta, ep, live, expected, label) in cases {
+            assert_eq!(
+                is_ours_orphan(ours, dc, meta, ep, live),
+                expected,
+                "case failed: {label}"
+            );
+        }
+
+        // Terminal actions ALWAYS fail closed, even when ours_script and direct_car
+        // are still true (the round-4 must-fix handle-reuse bug).
+        for terminal in terminals {
             assert!(
-                !is_ours_orphan(false, false, Some((terminal, 0xABC)), Some(0xABC)),
-                "{terminal} should not claim reused handle"
+                !is_ours_orphan(Some(false), Some(M1), Some((terminal, M1, EP)), EP, Some(M2)),
+                "{terminal} reused with different model must be rejected"
+            );
+            assert!(
+                !is_ours_orphan(Some(true), Some(M1), Some((terminal, M1, EP)), EP, Some(M1)),
+                "{terminal} must be rejected even with matching model and script flag"
             );
         }
 
@@ -3311,6 +3485,49 @@ mod tests {
         assert_eq!(st.sk_not_dc, 1);
         assert_eq!(st.sk_police, 1);
         assert_eq!(st.sk_floor, 1);
+    }
+
+    #[test]
+    fn orphan_audit_skips_retired_and_holds_cooldown_after_forget() {
+        for raw_pop in [TARGET_RAW_POP, EXPECTED_RAW_POP] {
+            for is_retired in [false, true] {
+                for is_tracked in [false, true] {
+                    let expected = raw_pop == TARGET_RAW_POP && !is_retired && !is_tracked;
+                    assert_eq!(
+                        should_audit_orphan_candidate(raw_pop, is_retired, is_tracked),
+                        expected,
+                        "raw_pop={raw_pop} retired={is_retired} tracked={is_tracked}"
+                    );
+                }
+            }
+        }
+        let now = Instant::now();
+        assert_eq!(audit_cooldown_after_forget(true, now), Some(now));
+        assert_eq!(audit_cooldown_after_forget(false, now), None);
+    }
+
+    #[test]
+    fn aad78_cost4_boundary_reports_hold_when_budget_free_is_zero() {
+        let i_aad78 = BUDGET_POOLS.iter().position(|p| p.name == "aad78").unwrap();
+        let i_aad80 = BUDGET_POOLS.iter().position(|p| p.name == "aad80").unwrap();
+        let mut readings = healthy_readings(200);
+        readings[i_aad80] = PoolReading::Fresh(PoolSlots { used: 200, capacity: 200 });
+        for free in 100u32..=103 {
+            readings[i_aad78] = PoolReading::Fresh(PoolSlots { used: 1600 - free, capacity: 1600 });
+            let snap = evaluate_budget(&readings, &all_admitting_states(), 1, ScriptCarCounters::default());
+            assert_eq!(snap.budget_free, 0, "free={free}");
+            assert!(!snap.admitting, "free={free} must not claim admit=1 while budget_free=0");
+            assert_eq!(snap.holding, Some("aad78"), "free={free}");
+            assert!(!background_may_admit(Some(&snap), true, false), "free={free}");
+            assert!(players_short_with(true, Some(&snap)), "free={free}");
+        }
+        readings[i_aad78] = PoolReading::Fresh(PoolSlots { used: 1600 - 104, capacity: 1600 });
+        let snap = evaluate_budget(&readings, &all_admitting_states(), 1, ScriptCarCounters::default());
+        assert_eq!(snap.budget_free, 1);
+        assert!(snap.admitting);
+        assert_eq!(snap.holding, None);
+        assert!(background_may_admit(Some(&snap), true, false));
+        assert!(!players_short_with(true, Some(&snap)));
     }
 
     #[test]
@@ -3341,7 +3558,7 @@ mod tests {
         crate::direct_car::seed_asked_for_test(id);
         let left = capture_in_flight_left();
         assert!(left >= 1, "expected live asked entry before forget_session");
-        let end = format_session_end(0, left, 0, 0, ScriptCarCounters::default());
+        let end = format_session_end(0, 0, left, 0, 0, ScriptCarCounters::default());
         assert!(end.contains(&format!("in_flight_left={left}")));
         crate::direct_car::cancel(id);
         assert_eq!(capture_in_flight_left(), 0);
@@ -3358,6 +3575,7 @@ mod tests {
             g,
             ConvertedMeta {
                 model: 0x4b07_db89_65f3_9ab4,
+                epoch: 0,
                 pos: Some([-498.2, 1234.2, 3.4]),
                 at: t,
                 last_action: "converted",
@@ -3383,5 +3601,16 @@ mod tests {
         assert!(!should_retro_convert(true, false, false, true, true, false, false));
         assert!(!should_retro_convert(true, false, false, true, false, true, false));
         assert!(!should_retro_convert(true, false, false, true, false, false, true));
+    }
+
+    #[test]
+    fn pending_breaker_log_queue_is_bounded() {
+        let mut buf = Vec::new();
+        for i in 0..(MAX_PENDING_BREAKER_LOGS + 5) {
+            queue_breaker_log(&mut buf, format!("ev=copy_budget_breaker reason=t{i} pause_s=10 trips={i} tightest=none"));
+        }
+        assert_eq!(buf.len(), MAX_PENDING_BREAKER_LOGS);
+        assert!(buf[0].contains("reason=t0"));
+        assert!(buf[MAX_PENDING_BREAKER_LOGS - 1].contains(&format!("reason=t{}", MAX_PENDING_BREAKER_LOGS - 1)));
     }
 }

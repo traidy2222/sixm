@@ -1006,22 +1006,28 @@ fn direct_answer(m: &Mod, key: VehicleKey, id: u32, model: u64, before: Option<G
             || crate::objects::is_object(g) || crate::is_ours(g);
         direct_handoff(g, protected, model, |car| world::model_of(m, car))
     };
-    let answer = crate::direct_car::take(id, strict, convert_bg, m, |g| {
+    let answer = crate::direct_car::take(id, strict, m, |g| {
         crate::story::active(m) && !retired(g)
             && { let waits = awaited(); waits.iter().any(|w| w.key == key && w.model == model && w.direct == Some(id)) }
             && world::existence(m,g) == Some(true)
             && handoff(g) == DirectHandoff::Bind(g)
             && crate::direct_car::pin(g,key,id,model)
     })?;
-    if let Some(g) = answer {
+    if let Some((g, registered)) = answer {
         let accepted = if strict { DirectHandoff::Bind(g) } else { handoff(g) };
         match accepted {
-            // Preserve the hold on a conflict. Never register damage proof for another slot.
+            // Preserve the hold on a conflict. Never register damage proof for another slot,
+            // and never convert a Protected collision to raw_pop = 6.
             DirectHandoff::Protected => {
                 crate::direct_car::disposition(g, "refused reason=already_managed", false);
                 return None;
             }
             DirectHandoff::Bind(car) => {
+                if should_convert_after_handoff(convert_bg, strict, crate::copy_budget::active(), true) {
+                    crate::direct_car::convert_new_bg(m, car, registered);
+                } else if crate::copy_budget::active() {
+                    crate::copy_budget::note_creation_success();
+                }
                 crate::damage::direct(car, model);
                 crate::direct_car::disposition(car, "bound", false);
                 return Some(car);
@@ -2669,6 +2675,15 @@ pub(crate) fn finish_unload(m: &Mod) {
 
 fn same_retirement(old: Option<(u64,u64)>, live: Option<(u64,u64)>) -> bool {
     old.is_some() && old == live
+}
+
+#[test]
+fn convert_after_handoff_requires_accepted_free_roam_bind() {
+    assert!(should_convert_after_handoff(true, false, true, true));
+    assert!(!should_convert_after_handoff(true, false, true, false)); // Protected / Reject
+    assert!(!should_convert_after_handoff(true, true, true, true));   // story mode
+    assert!(!should_convert_after_handoff(false, false, true, true)); // not background
+    assert!(!should_convert_after_handoff(true, false, false, true)); // switch off
 }
 
 #[test]
@@ -4411,6 +4426,40 @@ enum VehicleSlotAction {
     Verify,
 }
 
+fn should_convert_after_handoff(convert_bg: bool, strict: bool, active: bool, accepted: bool) -> bool {
+    convert_bg && !strict && active && accepted
+}
+
+fn release_story_slot_checked(
+    m: &Mod,
+    guid: Guid,
+    had: u64,
+    same_reason: &'static str,
+    foreign_reason: &'static str,
+) {
+    match classify_verify_model(had, world::model_of(m, guid)) {
+        VerifyModel::Same => {
+            let _ = crate::copy_budget::release_converted(
+                m,
+                guid,
+                same_reason,
+                crate::copy_budget::ReleaseAction::PromoteOrRetire,
+            );
+        }
+        VerifyModel::Foreign => {
+            let _ = crate::copy_budget::release_converted(
+                m,
+                guid,
+                foreign_reason,
+                crate::copy_budget::ReleaseAction::ForeignHandle,
+            );
+        }
+        VerifyModel::Unreadable => {
+            // Keep tracked in `converted` rather than promoting or retiring an unreadable handle.
+        }
+    }
+}
+
 fn classify_vehicle_slot_change(had_model: u64, req_model: u64, existence: Option<bool>) -> VehicleSlotAction {
     match existence {
         Some(true) if had_model == req_model => VehicleSlotAction::Keep,
@@ -4442,26 +4491,16 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
     let vehicle = key.is_some();
     let story_vehicle = vehicle && !crate::story::free(m);
     if story_vehicle {
-        if let Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } = *slot
+        if let Slot::Have { guid, model: had } | Slot::VerifyVehicle { guid, model: had, .. } = *slot
             && (!key.is_some_and(|k| crate::direct_car::for_slot(guid,k)) || !story_car(m,guid)) {
-                let _ = crate::copy_budget::release_converted(
-                    m,
-                    guid,
-                    "story_not_ours",
-                    crate::copy_budget::ReleaseAction::PromoteOrRetire,
-                );
+                release_story_slot_checked(m, guid, had, "story_not_ours", "story_not_ours_foreign");
                 *slot = Slot::None;
                 return;
             }
         if !crate::story::active(m) {
-            if let Some(g) = slot.guid() {
+            if let Slot::Have { guid: g, model: had } | Slot::VerifyVehicle { guid: g, model: had, .. } = *slot {
                 crate::direct_car::disposition(g,"unknown_mode",true);
-                let _ = crate::copy_budget::release_converted(
-                    m,
-                    g,
-                    "unknown_mode",
-                    crate::copy_budget::ReleaseAction::PromoteOrRetire,
-                );
+                release_story_slot_checked(m, g, had, "unknown_mode", "unknown_mode_foreign");
             }
             *slot = Slot::None;
             return;
@@ -4519,12 +4558,16 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             let ex = world::existence(m, guid);
             if story_vehicle && !matches!(ex, Some(true)) {
                 crate::direct_car::disposition(guid,"existence_lost",true);
-                let act = if ex == Some(false) {
-                    crate::copy_budget::ReleaseAction::AlreadyGone
-                } else {
-                    crate::copy_budget::ReleaseAction::PromoteOrRetire
-                };
-                let _ = crate::copy_budget::release_converted(m, guid, "story_existence_lost", act);
+                if ex == Some(false) {
+                    let _ = crate::copy_budget::release_converted(
+                        m,
+                        guid,
+                        "story_existence_lost",
+                        crate::copy_budget::ReleaseAction::AlreadyGone,
+                    );
+                }
+                // On `ex == None`, never call PromoteOrRetire without verifying
+                // model identity; leave `guid` tracked in `converted`.
                 *slot=Slot::None;
                 return;
             }

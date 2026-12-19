@@ -265,32 +265,65 @@ pub fn vehicle_snapshot() -> Option<Vec<Guid>> { all(VEHICLES,true) }
 /// (`(flags >> 18) & 0xF` at entity `+0xE8`, only when entity `+0x30 == 2`).
 /// Avoids per-vehicle `NATIVE_LOCK` and duplicate `DOES_ENTITY_EXIST` calls in
 /// `copy_budget::audit_orphans`.
-pub fn vehicle_pop_snapshot() -> Option<Vec<(Guid, u32)>> {
+///
+/// Callers **must** verify the build PE header (`TimeDateStamp`/`SizeOfImage`)
+/// and the `0x30`/`0xE8` entity layout before calling this (see
+/// `copy_budget::verified()`).
+pub(crate) fn vehicle_pop_snapshot() -> Option<Vec<(Guid, u32)>> {
     let base = title()?;
+    let pool_entry = base.checked_add(POOLS + VEHICLES * size_of::<usize>())?;
+    if !readable(pool_entry, size_of::<usize>()) {
+        return None;
+    }
     let mut found = Vec::new();
     let mut complete = false;
-    // SAFETY: same pool layout and lock as `all()`, plus readability checks
-    // matching `copy_budget::read_raw_pop` (`+0x30 == 2`, flags u32 at `+0xE8`).
+    // SAFETY: caller verified the build PE header and entity `+0x30`/`+0xE8`
+    // layout; `title()` verified the three entry points; pool header, flag
+    // slot, and entity offsets are checked readable before dereferencing under
+    // the native lock, and `unlock` always runs after the closure returns.
     unsafe {
         let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK.0);
         let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.0);
         let guid_of: extern "system" fn(usize, *mut u64, u32) = std::mem::transmute(base + GUID_OF.0);
         lock(base + NATIVE_LOCK);
-        let pool = *((base + POOLS + VEHICLES * 8) as *const usize);
-        if pool != 0 {
-            let items = *(pool as *const usize);
-            let size = *((pool + 8) as *const u32) as usize;
-            let raw_capacity = *((pool + 12) as *const u32) as usize;
+        (|| {
+            let pool = (pool_entry as *const usize).read();
+            if pool == 0 || !pool.is_multiple_of(align_of::<usize>()) || !readable(pool, 52) {
+                return;
+            }
+            let items = (pool as *const usize).read();
+            let size = ((pool + 8) as *const u32).read() as usize;
+            let raw_capacity = ((pool + 12) as *const u32).read() as usize;
             let capacity = raw_capacity.min(MOST);
-            let flags = *((pool + 40) as *const *const u32);
-            let mask = *((pool + 48) as *const u32);
-            complete = raw_capacity <= MOST && size > 0 && items != 0 && !flags.is_null() && mask != 0;
+            let flags = ((pool + 40) as *const usize).read();
+            let mask = ((pool + 48) as *const u32).read();
+            complete = raw_capacity <= MOST && size > 0 && items != 0 && flags != 0 && mask != 0;
             let scan = if !complete { 0 } else { capacity };
             for i in 0..scan {
-                if *flags.add(i) & mask != mask {
+                let Some(flag_at) = i
+                    .checked_mul(size_of::<u32>())
+                    .and_then(|off| flags.checked_add(off))
+                else {
+                    complete = false;
+                    break;
+                };
+                if !flag_at.is_multiple_of(align_of::<u32>())
+                    || !readable(flag_at, size_of::<u32>())
+                {
+                    complete = false;
                     continue;
                 }
-                let item = items + i * size;
+                if (flag_at as *const u32).read() & mask != mask {
+                    continue;
+                }
+                let Some(item) = i.checked_mul(size).and_then(|off| items.checked_add(off)) else {
+                    complete = false;
+                    break;
+                };
+                if !readable(item, size_of::<usize>()) {
+                    complete = false;
+                    continue;
+                }
                 let mut guid = [0u64; 2];
                 guid_of(item, guid.as_mut_ptr(), 2);
                 let g = Guid { low: guid[0], high: guid[1] };
@@ -298,12 +331,16 @@ pub fn vehicle_pop_snapshot() -> Option<Vec<(Guid, u32)>> {
                     complete = false;
                     continue;
                 }
-                if readable(item, 0xEC) && *((item + 0x30) as *const u8) == 2 {
-                    let raw_pop = (*((item + 0xE8) as *const u32) >> 18) & 0xF;
+                if readable(item, 0xEC)
+                    && let Some(type_at) = item.checked_add(0x30)
+                    && let Some(pop_at) = item.checked_add(0xE8)
+                    && (type_at as *const u8).read() == 2
+                {
+                    let raw_pop = ((pop_at as *const u32).read_unaligned() >> 18) & 0xF;
                     found.push((g, raw_pop));
                 }
             }
-        }
+        })();
         unlock(base + NATIVE_LOCK);
     }
     complete.then_some(found)
