@@ -1,7 +1,6 @@
 -- This resource can open the settings and read the local mute list, but cannot
 -- read the mic or override preferences. Recorder and push-to-talk are native.
 local last_mutes = nil
-local ticks = 0
 
 local function sync_mutes()
     if type(voice) ~= "table" or type(voice.mutes) ~= "function" then return end
@@ -21,14 +20,7 @@ end
 on("resource_started", function()
     if voice ~= nil and voice.wideband ~= nil then voice.wideband() end
     sync_mutes()
-end)
-
-on("tick", function()
-    ticks = ticks + 1
-    if ticks >= 15 then
-        ticks = 0
-        sync_mutes()
-    end
+    set_interval(1000, sync_mutes)
 end)
 
 register_command("voice", function()

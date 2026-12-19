@@ -361,6 +361,15 @@ fn voice_resource_reports_mutes_to_target_and_voicemutes() {
     assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("unmuted you"))));
     let _ = host.console("voicemutes");
     assert!(log.lock().unwrap().iter().any(|t| t.contains("No active voice mutes.")));
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    a.emit("voice:mutes", vec![json!([])]);
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
+    let _ = host.console("voicemutes 1000000000000");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("Usage: /voicemutes [id]")));
 }
 
 /// Another resource puts players on a voice channel by event; a player's
