@@ -2664,6 +2664,9 @@ fn entity_kind_checks_inspect_pools() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, true, false, false, false]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
