@@ -539,6 +539,9 @@ struct Peer {
     /// What their last state said besides where they were.
     said: Option<Said>,
     mod_bits: u32,
+    // Negotiated for this connection, ready for the first mod_v2 feature.
+    #[allow(dead_code)]
+    mod_bits_v2: u32,
     /// The FasterMP build the game said it is (none: one older than that hello field).
     build: Option<u32>,
     // At most one receipt per victim. Replaced with the connection.
@@ -4660,7 +4663,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     };
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
-    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer, client }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
+    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, mod_v2, things, fluxer, client }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
         return Err(Error::Protocol("no hello".into()));
     };
     let key = key.to_ascii_lowercase();
@@ -4697,6 +4700,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut n).map_err(|_| Error::Key("no randomness".into()))?;
         n
     };
+    let accepted_mod_v2 = crate::world::accepted_v2(mod_v2);
     let required = hub(&shared).fluxer.clone().filter(|o| o.required);
     // Files are offered only to a game that offered to take them.
     let streams = crate::world::accepted(mod_v1).is_some_and(|b| b & crate::world::STREAM_FILES != 0);
@@ -4832,7 +4836,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
             id: next_id, players: others, world: world_for_peer(zone_world, bits.unwrap_or(0)),
-            objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
+            objects: Vec::new(), resources, street_session, things, mod_v1: bits, mod_v2: accepted_mod_v2, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
             discord: h.discord,
         };
@@ -4924,6 +4928,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             out: Outbox::new(conn.clone(), GATHER),
             said: None,
             mod_bits: bits.unwrap_or(0),
+            mod_bits_v2: accepted_mod_v2.unwrap_or(0),
             build,
             shove_due: None,
             mod_view: 1,
@@ -6155,7 +6160,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
     let envelope = |objects| ServerMsg::Welcome {
         console: Some(crate::proto::console::ALL),
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
-        world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
+        world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), mod_v2: None, vehicle_looks: Some(true),
         same_build: None, discord: None,
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
@@ -6400,7 +6405,7 @@ mod car_looks_tests {
         assert!(!upload.parts_complete);
         let mut hello = ServerMsg::Welcome { console: None, id: 3, players: vec![], world: World::default(),
             objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
-            mod_v1: None, vehicle_looks: Some(true), same_build: None, discord: None };
+            mod_v1: None, mod_v2: None, vehicle_looks: Some(true), same_build: None, discord: None };
         project_looks(&mut hello, old);
         let ServerMsg::Welcome { objects, .. } = hello else { panic!() };
         assert_eq!(objects[0].looks.as_ref(), Some(&upload));

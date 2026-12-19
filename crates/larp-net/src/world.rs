@@ -1,4 +1,8 @@
 //! Optional features. Never infer support from a build number.
+//!
+//! All `mod_v1` bits are assigned or reserved. Define new capabilities in
+//! `mod_v2` with `1 << N` and add them to `FEATURES_V2`. Enable a bit in
+//! `ENABLED_V2` once both endpoints implement it.
 use serde::{Deserialize, Serialize};
 pub const MAP: u32 = 1;
 pub const SHOVE: u32 = 2;
@@ -197,18 +201,25 @@ pub fn rescue_driver(model: u64, vehicle: u64) -> bool {
     crew(model).is_some_and(|service| fleet(vehicle) == Some(service))
 }
 pub fn responder_model(model: u64) -> bool { dispatch_model(model) || rescue_model(model) }
+/// Reserved for server leases that select a population source in each area.
+pub const AREA_POPULATION: u32 = 1 << 0;
+const ENABLED_V2: u32 = 0;
+const FEATURES_V2: &[u32] = &[AREA_POPULATION];
+
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
-const _: () = {
+const fn check_features(features: &[u32], expected: u32, claimed: u32) {
     let (mut i, mut all) = (0, 0);
-    while i < FEATURES.len() {
-        assert!(FEATURES[i].is_power_of_two(), "a feature is one bit");
-        assert!(all & FEATURES[i] == 0, "two features share a bit");
-        all |= FEATURES[i];
+    while i < features.len() {
+        assert!(features[i].is_power_of_two(), "a feature is one bit");
+        assert!(all & features[i] == 0, "two features share a bit");
+        all |= features[i];
         i += 1;
     }
-    assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
-    assert!(all & CLAIMED == 0, "a feature on a bit other work has taken");
-};
+    assert!(all == expected, "a feature missing from the feature list");
+    assert!(all & claimed == 0, "a feature on a bit other work has taken");
+}
+const _: () = check_features(&FEATURES, MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, CLAIMED);
+const _: () = check_features(FEATURES_V2, ENABLED_V2 | AREA_POPULATION, 0);
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
     if bits & BIG_BUNDLES == 0 { bits &= !LARGE_MODEL_PACKS; }
@@ -227,6 +238,27 @@ pub fn offer_without(withheld: u32) -> Option<u32> {
 pub fn accepted(peer: Option<u32>) -> Option<u32> {
     negotiate(ENABLED, peer)
 }
+
+fn negotiate_v2(local: u32, peer: Option<u32>) -> Option<u32> {
+    let bits = local & peer.unwrap_or(0);
+    (bits != 0).then_some(bits)
+}
+
+/// What this build offers in mod_v2.
+pub fn offer_v2() -> Option<u32> {
+    offer_v2_without(0)
+}
+
+/// What this build offers in mod_v2 with the given bits withheld.
+pub fn offer_v2_without(withheld: u32) -> Option<u32> {
+    negotiate_v2(ENABLED_V2, Some(!withheld))
+}
+
+/// The bits in a peer's mod_v2 offer that this build also supports.
+pub fn accepted_v2(peer: Option<u32>) -> Option<u32> {
+    negotiate_v2(ENABLED_V2, peer)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Place {
@@ -561,6 +593,28 @@ mod tests {
         assert_eq!(accepted(Some(ordinary | GESTURE_READY)), Some(ordinary));
         assert_eq!(negotiate(before, Some(GESTURES | GESTURE_READY)), None);
     }
+    #[test]
+    fn mod_v2_requires_both_offers() {
+        let a = 1 << 1;
+        let b = 1 << 2;
+        let unknown = 1 << 31;
+        assert_eq!(negotiate_v2(a | b, Some(a | unknown)), Some(a));
+        assert_eq!(negotiate_v2(a | unknown, Some(a | b)), Some(a));
+        assert_eq!(negotiate_v2(a, Some(b)), None);
+        assert_eq!(negotiate_v2(a, None), None);
+    }
+
+    #[test]
+    fn mod_v2_reserves_area_population_and_starts_empty() {
+        assert_eq!(AREA_POPULATION, 1 << 0);
+        assert_eq!(offer_v2(), None);
+        assert_eq!(offer_v2_without(u32::MAX), None);
+        for peer in [None, Some(0), Some(AREA_POPULATION), Some(u32::MAX)] {
+            assert_eq!(accepted_v2(peer), None);
+        }
+        assert_eq!(accepted(Some(AREA_POPULATION)), None); // mod_v1 bit 0 is still MAP.
+    }
+
     #[test]
     fn snapshot_checks() {
         let mut p = Page {

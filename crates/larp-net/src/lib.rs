@@ -4943,6 +4943,7 @@ mod tests {
                 street_session: None,
                 vehicle_looks: Some(true),
                 mod_v1: Some(world::COMPACT_POSE | world::COMPACT_STATE | world::SHARED_WANTED),
+                mod_v2: None,
                 things: None,
                 same_build: None,
                 console: None,
@@ -4967,6 +4968,7 @@ mod tests {
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::WANTED, 0);
         assert_ne!(v.mod_bits & world::SHARED_WANTED, 0);
+        assert_eq!(v.mod_bits_v2, 0);
         c.wanted_changed(3);
         c.busted([1.0, 2.0, 3.0], 3);
         c.ped_killed(7, 9, [1.0, 2.0, 3.0], true);
@@ -4976,6 +4978,104 @@ mod tests {
             Some(Event::Notice("ok".into())),
         );
         drop(c);
+    }
+
+    #[test]
+    fn server_accepts_legacy_hello_and_does_not_echo_unknown_mod_v2() {
+        let (rt, _server, addr) = serve();
+        for mod_v2 in [None, Some(0), Some(u32::MAX)] {
+            let identity = Identity::generate().unwrap();
+            let welcome_json = rt.block_on(async {
+                let config = tls::client_config().unwrap();
+                let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+                ep.set_default_client_config(config);
+                let conn = ep.connect(addr.parse().unwrap(), "sixm").unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                let mut raw_hello = serde_json::json!({
+                    "t": "hello",
+                    "name": "OldClient",
+                    "key": identity.public_hex(),
+                    "version": proto::VERSION,
+                    "mod_v1": world::COMPACT_POSE | world::COMPACT_STATE,
+                });
+                if let Some(bits) = mod_v2 {
+                    raw_hello["mod_v2"] = serde_json::json!(bits);
+                }
+                let body = serde_json::to_vec(&raw_hello).unwrap();
+                send.write_all(&(body.len() as u32).to_le_bytes()).await.unwrap();
+                send.write_all(&body).await.unwrap();
+                let Some(proto::ServerMsg::Challenge { nonce, .. }) =
+                    proto::read_msg::<proto::ServerMsg>(&mut recv).await.unwrap()
+                else {
+                    panic!("expected challenge");
+                };
+                let nonce_bytes: [u8; 32] = tls::unhex(&nonce).unwrap().try_into().unwrap();
+                let join = crate::identity::join_message(&conn, &nonce_bytes).unwrap();
+                proto::write_msg(
+                    &mut send,
+                    &proto::ClientMsg::Proof {
+                        signature: identity.sign_hex(&nonce_bytes),
+                        connection_signature: Some(identity.sign_hex(&join)),
+                        fluxer: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let welcome = proto::read_msg_within::<serde_json::Value>(&mut recv, proto::MAX_WELCOME)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                conn.close(0u32.into(), b"done");
+                welcome
+            });
+            assert_eq!(welcome_json["t"], "welcome");
+            assert_eq!(welcome_json["mod_v1"], world::COMPACT_POSE | world::COMPACT_STATE);
+            assert!(welcome_json.get("mod_v2").is_none(), "{welcome_json}");
+        }
+    }
+
+    #[test]
+    fn client_ignores_unknown_mod_v2_in_welcome() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (config, _, _) = tls::server_config(None, false).unwrap();
+        let endpoint = rt.block_on(async { quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()) }).unwrap();
+        let at = endpoint.local_addr().unwrap();
+        rt.spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let hello = proto::read_msg::<proto::ClientMsg>(&mut recv).await.unwrap();
+            assert!(matches!(hello, Some(proto::ClientMsg::Hello {
+                mod_v2: Some(u32::MAX), ..
+            })));
+            proto::write_msg(
+                &mut send,
+                &proto::ServerMsg::Challenge { nonce: tls::hex(&[9; 32]), fluxer_required: None, catalogue: None },
+            ).await.unwrap();
+            let _ = proto::read_msg::<proto::ClientMsg>(&mut recv).await.unwrap();
+            proto::write_msg(
+                &mut send,
+                &proto::ServerMsg::Welcome {
+                    console: None, id: 1, players: Vec::new(), world: World::default(),
+                    objects: Vec::new(), resources: Vec::new(), street_session: None,
+                    vehicle_looks: Some(true), mod_v1: Some(world::COMPACT_POSE),
+                    mod_v2: Some(u32::MAX), things: None, same_build: None, discord: None,
+                },
+            ).await.unwrap();
+            conn.closed().await;
+        });
+        let client = Client::connect_with_mod_caps(
+            &at.to_string(),
+            "NewVsUnknownServer",
+            Identity::generate().unwrap(),
+            world::offer(),
+            Some(u32::MAX),
+        )
+        .unwrap();
+        let v = wait_for(&client, |v| v.id.is_some());
+        assert_eq!(v.mod_bits_v2, 0);
+        assert!(!v.has_mod_v2(world::AREA_POPULATION));
+        assert_eq!(v.mod_bits, world::COMPACT_POSE);
+        drop((client, rt));
     }
 
     #[test]
