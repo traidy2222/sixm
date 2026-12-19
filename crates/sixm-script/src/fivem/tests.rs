@@ -2656,6 +2656,9 @@ fn set_vehicle_number_plate_text_index_is_a_noop_matching_host_getter() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!(0));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
