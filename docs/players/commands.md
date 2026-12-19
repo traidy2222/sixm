@@ -160,6 +160,7 @@ commands you don't understand.
 | `npcs` | none | Report shared population state. |
 | `traffic` | none | The game's vehicles by distance (under 100 m, 100-250 m, beyond), how many are empty and moving, the drivers' population types, and ghost-car observations. |
 | `ghosts` | `[off]` | Observe empty cars that keep moving near you. The game keeps ownership; this never removes a car. `off` stops observations. On by default. |
+| `copyfade` | `[on/off]` | Fade copies of vehicles and nearby NPCs. No argument shows status and counters. Off by default. |
 | `handover` | `[off]` | People your game drops while another player still sees them go on in that player's game; `off` removes them for everyone instead. On by default. |
 | `peds` | none | Inspect pedestrian handling. |
 | `riders` | none | Inspect NPC riders. |

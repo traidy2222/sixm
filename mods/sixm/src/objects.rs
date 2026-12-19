@@ -939,7 +939,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.owner == me) {
-                crate::puppets::retire_car(m, g);
+                if !l.parked_native && l.owner != me && view.players.contains_key(&l.owner) {
+                    crate::puppets::retire_car_fade(m, g);
+                } else {
+                    crate::puppets::retire_car(m, g);
+                }
             }
         }
     }
@@ -1034,6 +1038,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             // One we shared ourselves is already here.
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
+            if let Some(Slot::Have { guid, .. }) = promoted {
+                crate::copy_fade::reset_now(m, guid);
+            }
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
             Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
@@ -1052,6 +1059,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.copied.stop_horn_and_reset_lights(m, g);
             }
             l.owner = net.owner;
+            if net.owner == me && let Some(g) = l.slot.guid() {
+                crate::copy_fade::reset_now(m, g);
+            }
             l.copied = Default::default();
             if net.owner != me {
                 l.looks_sender.on_leave_driver_seat();
@@ -1097,7 +1107,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 && puppets::car_is_clear(m, g)
             {
                 l.copied.stop_horn_and_reset_lights(m, g);
-                puppets::retire_car(m, g);
+                if l.street_native || l.parked_native {
+                    puppets::retire_car(m, g);
+                } else {
+                    puppets::retire_car_fade(m, g);
+                }
                 l.slot = Slot::None;
                 // The next one is a new car, made for us: nothing is on it yet.
                 l.copied = Default::default();
@@ -1172,6 +1186,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if l.copied.far_tier.is_none() && let Some(car) = l.slot.guid() {
             crate::far_cars::forget(m, car);
         }
+        let prev_slot = l.slot;
         crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
         let Some(veh) = l.slot.guid() else {
             l.settle = None;
@@ -1216,6 +1231,13 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.settle = Some(Settle { car: veh, start, next: start, initial, waking: false });
             }
             l.bound = true;
+        }
+        if !matches!(prev_slot, Slot::Have { .. } | Slot::VerifyVehicle { .. })
+            && net.owner != me
+            && !l.street_native
+            && !l.parked_native
+        {
+            crate::copy_fade::fade_in_car(m, veh, &[]);
         }
         if net.owner == me {
             let first = l.granted_at.is_some();
@@ -1380,6 +1402,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let driving = player.is_some_and(|p| crate::low_fps::span("car_vehicle", || world::vehicle_of(m, p)) == Some(veh) && crate::low_fps::span("car_seat", || world::seat_of(m, p, veh)) == Some(-1))
                 && !crate::ride::is_remotely_driven(m, view, veh, Some(*id));
             if driving {
+                crate::copy_fade::reset_now(m, veh);
                 crate::drive::release(m, veh, false);
                 l.copied.stop_horn_and_reset_lights(m, veh);
                 l.doing = "asked for (we drive it)";

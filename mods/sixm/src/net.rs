@@ -805,6 +805,7 @@ fn clear_replicas(m: &Mod) {
     net().wanted.stop(m);
     crate::gestures::clear(m);
     crate::tp::disconnected(m);
+    crate::copy_fade::clear_and_reset(m);
     puppets::forget_connection();
     puppets::purge_streamed(m);
     objects::clear(m);
