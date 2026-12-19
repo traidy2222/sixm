@@ -32,6 +32,7 @@ The update people share: built from four days of what you told us on Discord and
 - **Own models draw their own pictures:** textures and UVs, with faces checked for the right winding.
 - **Every named model gets its own key**, no donor props and no 39-model limit, and **packs hold up to 4096 models**, made across frames so loading doesn't freeze the game.
 - **Bigger resources:** 16 MiB per resource, parts up to 65,000 triangles.
+- **No more stutter with big packs:** model boxes are fitted once per load, a little each frame, instead of every model twice a second. A 3000-model pack drove 40 minutes at speed with smooth frames and flat memory, where 195 dropped to 17 fps with 400 ms hitches.
 - **Collision:** built-in props placed solid get collision.
 - **Map objects** are matched by their real height, a create is never repeated, and a restarted map pack shows its own models again.
 - **Tools:** OBJ files to named models, baking a map's props into a few models, and the first map converter that reads **your own install** (nothing from any game is shipped).
@@ -66,7 +67,6 @@ The update people share: built from four days of what you told us on Discord and
 ## ⚠️ What we couldn't check
 - **The launcher changes** weren't tried in a live game: tell us if adding a runner, moving files or updating while playing goes wrong.
 - **Empty-world ATMs, rentals and cash** were checked in the logs, not by eye.
-- **Big model packs** can still stutter on a fast drive: the fix is in review and comes next.
 
 ## 💜 Thank you
 Andy-P4, Byte-Vesper, CrNet0, datWeazel, Doodoocaca, dyshay, elconm, ExileRP, PocketYogurt, therym1br, TideOPL, Xeltax, the PS5 port's author, and everyone who tested and reported bugs.
