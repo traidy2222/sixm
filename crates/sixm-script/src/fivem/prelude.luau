@@ -2508,6 +2508,32 @@ do
                 if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
             end
         end
+        if sixm_ped.ragdoll then
+            local function ragdoll_ms(time1)
+                local ms = tonumber(time1)
+                if ms == nil or ms ~= ms then ms = 1000 end
+                return math.clamp(ms, 250, 10000)
+            end
+            function SetPedToRagdoll(ped, time1)
+                if not mine(ped, "SetPedToRagdoll") then return false end
+                return sixm_ped.ragdoll(ragdoll_ms(time1)) == true
+            end
+            function SetPedToRagdollWithFall(ped, time1, _time2, _kind, x, y, z)
+                if not mine(ped, "SetPedToRagdollWithFall") then return false end
+                local nx, ny, nz = tonumber(x), tonumber(y), tonumber(z)
+                if nx and ny and nz and nx == nx and ny == ny and nz == nz then
+                    local len = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if len > 40.0 then
+                        local scale = 40.0 / len
+                        nx, ny, nz = nx * scale, ny * scale, nz * scale
+                    end
+                    if len > 0 then
+                        return sixm_ped.ragdoll(ragdoll_ms(time1), { push = { x = nx, y = ny, z = nz } }) == true
+                    end
+                end
+                return sixm_ped.ragdoll(ragdoll_ms(time1)) == true
+            end
+        end
     end
 
     -- Seats: only a car the server shares can be sat in this way. FiveM's -2

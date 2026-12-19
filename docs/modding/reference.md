@@ -928,6 +928,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
 | `GetPlayerInvincible` | `player` | Client. True if your own player is marked invincible by this resource (or via host `GetPlayerInvincible`). | `GetPlayerInvincible(PlayerId())` |
 | `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
+| `SetPedToRagdoll` | `ped, time1, ...` | Client. Your own character only: `ped.ragdoll` with `time1` clamped to `250..10000` ms. Returns boolean; another ped is ignored (said once in the console). | `SetPedToRagdoll(PlayerPedId(), 1500, 1500, 0, false, false, false)` |
+| `SetPedToRagdollWithFall` | `ped, time, time2, type, x, y, z, ...` | Client. As `SetPedToRagdoll`, adding `opts.push = {x, y, z}` (clamped to 40 m/s total) when a non-zero finite vector is given. | `SetPedToRagdollWithFall(PlayerPedId(), 1500, 1500, 1, 0, 6, 2)` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |

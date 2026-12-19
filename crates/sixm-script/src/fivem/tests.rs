@@ -2753,3 +2753,34 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn set_ped_to_ragdoll_calls_ped_ragdoll_for_own_ped() {
+    let (vm, _) = vm_with("ragdoll", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            CALLS = {}
+            __fivem.game = { PlayerPedId = function() return 7 end }
+            ped = {
+                ragdoll = function(ms, opts)
+                    table.insert(CALLS, { ms = ms, push = opts and opts.push or nil })
+                    return true
+                end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "ragdoll.lua",
+        r#"
+        local a = SetPedToRagdoll(7, 50, 0, 0, false, false, false)
+        local b = SetPedToRagdoll(99, 1500, 0, 0, false, false, false)
+        local c = SetPedToRagdollWithFall(7, 2000, 2000, 1, 60, 0, 0)
+        GOT = { a, b, c, CALLS[1].ms, CALLS[2].ms, CALLS[2].push.x }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, true, 250, 2000, 40]));
+}
