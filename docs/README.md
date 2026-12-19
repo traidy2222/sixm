@@ -12,6 +12,7 @@ Pick what you want to do. FasterMP is independent and is not affiliated with Roc
 - [Troubleshooting](players/troubleshooting.md): Find the cause of common problems and report one.
 - [PS5 guide](ps5/README.md) ([Español](ps5/README.es.md), [Português](ps5/README.pt.md)): Get the one PS5 file, send it and join.
 - [Privacy](players/privacy.md): What is sent, what stays local and what you can turn off.
+- [Linux with PengVIn](players/linux-pengvin.md): The experimental native Linux build, its install and its limits.
 - [Testing a pull request](players/test-builds.md): Install a test build, try it and go back to the release.
 
 ## Host
@@ -27,6 +28,7 @@ Pick what you want to do. FasterMP is independent and is not affiliated with Roc
 - [First resource](modding/README.md): Write and run a FasterMP resource.
 - [Script reference](modding/reference.md): Resource manifests, APIs, events and compatibility.
 - [Recipes](modding/recipes.md): Small complete resources you can adapt.
+- [Web requests and WebSockets](modding/network.md): Reach web services from server scripts, to the hosts the owner allows.
 - [Map files](modding/maps.md): The format for placed objects; checked and sent, not shown in the game yet.
 - [Porting a resource](modding/fivem.md): What the compatibility layer supports.
 - [Native mods](modding/native-mods.md): Work with the native mod API rather than Luau.

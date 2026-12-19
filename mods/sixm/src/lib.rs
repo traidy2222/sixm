@@ -23,6 +23,20 @@ use larp_mod_api::{Guid, Mod, Vector3, game};
 
 #[cfg(windows)]
 mod own_models;
+#[cfg(not(windows))]
+mod platform;
+#[cfg(not(windows))]
+mod pengvin;
+/// Own model files need the Windows title hooks; off on Linux for now.
+#[cfg(not(windows))]
+mod own_models {
+    pub(crate) fn keyed_model_support() -> bool { false }
+    pub(crate) fn is_keyed(_: u64) -> bool { false }
+    #[allow(dead_code)]
+    pub(crate) enum ModelFit { Stock, Grown, NotYet }
+    pub(crate) fn fit_model(_: &larp_mod_api::Mod, _: u64, _: bool) -> ModelFit { ModelFit::Stock }
+    pub(crate) fn solid_stock(_: &larp_mod_api::Mod, _: u64) {}
+}
 
 mod anim;
 mod car_keys;
@@ -46,16 +60,60 @@ mod browse;
 mod combat;
 mod protection;
 mod crash;
+#[cfg(windows)]
 mod crash_place;
+/// Crash places come from Windows exception filters; PengVIn has its own crash log.
+#[cfg(not(windows))]
+mod crash_place {
+    pub(super) fn register_code(_: &'static str, _: usize, _: usize) {}
+    pub fn start(_: &larp_mod_api::Mod) {}
+    pub fn set_reports(_: bool) {}
+    pub fn joined() -> Option<String> { None }
+    pub struct Working;
+    impl Working {
+        pub fn now() -> Self { Working }
+    }
+    pub fn stop() {}
+}
 mod slow_time;
 mod crash_cam;
 mod crash_receipt;
 mod fatal;
+#[cfg(windows)]
 mod ending;
+/// How a session ended is read from the Windows process exit; not on Linux yet.
+#[cfg(not(windows))]
+mod ending {
+    pub fn start(_: &larp_mod_api::Mod) {}
+    pub fn set_reports(_: bool) {}
+    pub fn joined(_: std::sync::Arc<larp_net::Farewell>) -> Vec<String> { Vec::new() }
+    pub fn link_lost() {}
+    pub fn left() {}
+    pub fn unhook() {}
+}
 mod recorder;
 mod crashfix;
 mod create_line;
+#[cfg(windows)]
 mod code_patch;
+/// Code patches on Linux: the runner's live patch, else `mprotect` (see `platform`).
+#[cfg(not(windows))]
+mod code_patch {
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Fault {
+        pub reason: &'static str,
+        pub written: bool,
+    }
+    /// # Safety
+    /// As on Windows: `at` is the title's code holding `expected`.
+    pub(super) unsafe fn replace(at: *mut u8, expected: &[u8], bytes: &[u8]) -> Result<(), Fault> {
+        // SAFETY: the caller's promise.
+        unsafe { crate::platform::patch_code(at as usize, expected, bytes) }.map_err(|reason| Fault {
+            reason,
+            written: reason.starts_with("patched"),
+        })
+    }
+}
 mod native_guards;
 mod limp_guard;
 mod native_task_order;
@@ -156,6 +214,13 @@ mod voice {
     pub fn command(_: &larp_mod_api::Mod, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
         Err("FasterMP voice currently needs Windows.".into())
     }
+    pub fn set_radio_armed(_: bool) {}
+    pub fn set_radio2_armed(_: bool) {}
+    pub fn armed_by(_: &[serde_json::Value]) -> (bool, bool) { (false, false) }
+    pub fn mutes() -> Vec<u32> { Vec::new() }
+    pub fn muted(_: u32) -> bool { false }
+    pub fn set_muted(_: u32, _: bool) {}
+    pub fn talking(_: Option<u32>) -> bool { false }
 }
 mod stats;
 mod low_fps;
@@ -304,7 +369,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
 const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | streams [download CODE|without CODE|cancel] | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|held [log on|off]|held <#id> [put|task|create <state>|destroy]|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | serverradio [on|off|status] (a server's own radio station in cars; off keeps it off) | sounds [on|off|status|volume 0..100] (sounds a server's scripts play; off keeps them off) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | quit | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | copyfade [on|off] (fade vehicle copies in and out; off by default) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
+update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost-car observations) | ghosts [off] (observe empty cars moving near you; no removal) | copyfade [on|off] (fade vehicle and NPC copies, off by default) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -457,9 +522,10 @@ fn main(m: Mod, provider: *const ()) {
             ticker.log(&note);
         }
         story::tick(&ticker);
+        free_save::tick(&ticker);
         protect_story(&ticker);
         #[cfg(windows)]
-        own_models::tick(&ticker);
+        timed(&ticker, "own_models", || own_models::tick(&ticker));
         if modeswitch::tick(&ticker) {
             protection::tick(&ticker);
             #[cfg(windows)]
