@@ -431,7 +431,7 @@ impl Organizers {
         let Some(me) = game::player_ped(m).and_then(|p| game::coords(m, p)) else { return };
         // One request in flight at a time: two near each other could not be
         // told apart.
-        let mut asking = self.others.asking || self.asking() || crate::tailor::asking();
+        let mut asking = self.others.asking || self.asking() || crate::tailor::asking() || crate::skin::asking();
         let held = self.held_with_others();
         let mut leaving = Vec::new();
         let mut came = false;
@@ -1079,6 +1079,10 @@ impl Placed {
         self.by_owner.values().any(|set| set.claims(ped, model, at))
     }
 
+    /// Whether a person is being asked of the game for one of these sets.
+    pub(crate) fn asking(&self) -> bool {
+        self.by_owner.values().any(Organizers::asking)
+    }
     /// What every set but `except`'s holds.
     fn others_of(&self, except: Option<&str>) -> Others {
         let mut others = Others::default();
