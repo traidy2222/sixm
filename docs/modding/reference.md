@@ -904,6 +904,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedSittingInVehicle` | `ped, vehicle` | Client. Boolean: the ped is in that vehicle. | `IsPedSittingInVehicle(PlayerPedId(), veh)` |
 | `IsPedInVehicle` | `ped, vehicle, atGetIn?` | Client. The same as `IsPedSittingInVehicle`; `atGetIn` is not read, so getting in doesn't count. | `IsPedInVehicle(ped, veh, false)` |
 | `IsPedOnFoot` | `ped` | Client. Boolean: the ped exists and is in no vehicle. | `IsPedOnFoot(PlayerPedId())` |
+| `IsPedInModel` | `ped, model` | Client. Boolean: existing ped whose `GetEntityModel` matches `model` (number or name via `GetHashKey`). | `IsPedInModel(PlayerPedId(), 0x1234)` |
 | `IsPedInAnyHeli` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a helicopter, as the game reads the model. False on foot. | `IsPedInAnyHeli(PlayerPedId())` |
 | `IsPedInAnyPlane` | `ped` | Client. The same for a plane. | `IsPedInAnyPlane(PlayerPedId())` |
 | `IsPedInAnyBoat` | `ped` | Client. The same for a boat; a jet ski counts. | `IsPedInAnyBoat(PlayerPedId())` |

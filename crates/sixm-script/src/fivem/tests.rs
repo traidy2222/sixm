@@ -2753,3 +2753,20 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn is_ped_in_model_compares_entity_model_hash() {
+    let (vm, _) = vm_with("pedmodel", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { DoesEntityExist = function(e) return e == 1 end, GetEntityModel = function(e) return if e == 1 then 0x1234 else 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "pedmodel.lua",
+        "GOT = { IsPedInModel(1, 0x1234), IsPedInModel(1, 0x9999), IsPedInModel(2, 0x1234) }",
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, false]));
+}
