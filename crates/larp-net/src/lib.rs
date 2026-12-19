@@ -49,7 +49,7 @@ pub static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
-pub const BUILD: u32 = 195;
+pub const BUILD: u32 = 196;
 
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
@@ -2483,6 +2483,24 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_person_reaches_the_others_with_its_preset() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "b", Identity::generate().unwrap()).unwrap();
+        wait_for(&a, |v| v.players.len() == 1);
+        wait_for(&b, |v| v.players.len() == 1);
+        a.send_state(PlayerState { seq: 1, ..PlayerState::default() });
+        b.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..PlayerState::default() });
+        a.share_person(ObjectKind::Ped, 7, [10.0, 0.0, 0.0], 0.0, 1, Some(0xdc7e_739b));
+        a.share(ObjectKind::Ped, 8, [12.0, 0.0, 0.0], 0.0, 2);
+        let v = wait_for(&b, |v| v.objects.len() == 2);
+        let preset = |model| v.objects.values().find(|o| o.model == model).unwrap().preset;
+        assert_eq!(preset(7), Some(0xdc7e_739b), "the person the owner shared");
+        assert_eq!(preset(8), None, "an owner without one: the game picks, as before");
+        drop(server);
+    }
+
+    #[test]
     fn people_left_behind_go_to_whoever_is_by_them() {
         let (_rt, server, addr) = serve();
         let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
@@ -2515,7 +2533,7 @@ mod tests {
         let id = wait_for(&a, |v| v.id.is_some()).id.unwrap();
         let b = join("Observer");
         wait_for(&a, |v| v.players.len() == 1);
-        let v = |tag| LookVariants { knocked_off: vec![], model: 0x2_0000_0042, pairs: vec![(27, tag)], preset: None };
+        let v = |tag| LookVariants { knocked_off: vec![], whole: false, model: 0x2_0000_0042, pairs: vec![(27, tag)], preset: None };
         a.look_with_variants(vec![27], Some(v(31)));
         assert_eq!(wait_for(&b, |x| x.look_variants.get(&id) == Some(&v(31))).look_variants[&id], v(31));
         a.look_with_variants(vec![27], Some(v(32)));
@@ -2524,25 +2542,56 @@ mod tests {
         let snapshot = wait_for(&later, |x| x.look_variants.contains_key(&id));
         assert_eq!(snapshot.look_variants[&id], v(32));
         assert_eq!(snapshot.looks[&id], vec![27]);
-        a.look_with_variants(vec![27], Some(LookVariants { knocked_off: vec![], model: v(32).model, pairs: vec![(29, 33)], preset: None }));
+        a.look_with_variants(vec![27], Some(LookVariants { knocked_off: vec![], whole: false, model: v(32).model, pairs: vec![(29, 33)], preset: None }));
         let fallback = wait_for(&later, |x| !x.look_variants.contains_key(&id));
         assert!(!fallback.look_variants.contains_key(&id));
         assert_eq!(fallback.looks[&id], vec![27]);
-        let only_preset = LookVariants { knocked_off: vec![], model: v(32).model, pairs: Vec::new(), preset: Some(0x71) };
+        let only_preset = LookVariants { knocked_off: vec![], whole: false, model: v(32).model, pairs: Vec::new(), preset: Some(0x71) };
         a.look_with_variants(Vec::new(), Some(only_preset.clone()));
         let read = wait_for(&later, |x| x.look_variants.get(&id) == Some(&only_preset));
         assert_eq!(read.look_variants[&id], only_preset);
         assert!(read.looks[&id].is_empty());
-        a.look_with_variants(Vec::new(), Some(LookVariants { knocked_off: vec![], model: v(32).model, pairs: Vec::new(), preset: Some(0) }));
+        a.look_with_variants(Vec::new(), Some(LookVariants { knocked_off: vec![], whole: false, model: v(32).model, pairs: Vec::new(), preset: Some(0) }));
         let read = wait_for(&later, |x| !x.look_variants.contains_key(&id));
         assert!(!read.look_variants.contains_key(&id));
+    }
+
+    #[test]
+    fn a_whole_look_survives_the_relay_and_an_older_peer_reads_it_as_not_whole() {
+        use crate::proto::LookVariants;
+        let model = 0x2_0000_0042;
+        let whole = LookVariants { model, pairs: vec![], preset: None, knocked_off: vec![], whole: true };
+        // Only the flag: still worth keeping, and kept.
+        assert_eq!(whole.clone().checked(&[1, 2]), Some(whole.clone()));
+        let not = LookVariants { whole: false, ..whole.clone() };
+        assert!(!serde_json::to_string(&not).unwrap().contains("whole"), "absent unless set");
+        // An older peer has no such field: it reads the look, drops the flag, and
+        // what it sends on reads as not whole.
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OldLook { model: u64, pairs: Vec<(u32, u32)>, preset: Option<u32> }
+        let old: OldLook = serde_json::from_str(&serde_json::to_string(&whole).unwrap()).unwrap();
+        let again: LookVariants = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.whole);
+        // Through this server it arrives whole; a list cut to fit arrives not whole.
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Sender");
+        let id = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = join("Receiver");
+        wait_for(&a, |v| v.players.len() == 1);
+        a.look_with_variants(vec![1, 2], Some(whole.clone()));
+        assert!(wait_for(&b, |v| v.looks.get(&id) == Some(&vec![1, 2])).look_variants[&id].whole);
+        let many: Vec<u32> = (1..=70).collect();
+        a.look_with_variants(many, Some(whole.clone()));
+        let cut = wait_for(&b, |v| v.looks.get(&id).is_some_and(|l| l.len() == 64));
+        assert!(!cut.look_variants.contains_key(&id), "a cut look is not whole");
     }
 
     #[test]
     fn hat_snapshot_off_late_join_and_back_on() {
         use crate::proto::LookVariants;
         let cap = 0x79b7ed01;
-        let mut look = LookVariants { model: 0xa5624d7f943bf2d0, pairs: vec![], preset: None, knocked_off: vec![] };
+        let mut look = LookVariants { model: 0xa5624d7f943bf2d0, pairs: vec![], preset: None, knocked_off: vec![], whole: false };
         let old = serde_json::to_string(&look).unwrap();
         assert!(!old.contains("knocked_off"));
         assert_eq!(serde_json::from_str::<LookVariants>(&old).unwrap(), look);

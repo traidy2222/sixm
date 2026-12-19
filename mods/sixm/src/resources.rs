@@ -28,7 +28,7 @@
 //! - `commands()`: the running resources' own commands here (`{name, help,
 //!   usage, details, resource}`), for the chat's suggestions and help;
 //! - `skin.set(hex)`, `skin.reset()`, `skin.current()`, `teleport.to(x, y, z)`: play as another ped, and be yourself
-//!   again; `skin.outfit(look?)` and `skin.outfit_done()`: read what your character wears, and put clothes on it (the
+//!   again; `skin.make(hex, pieces)` and `skin.made()`: be made again in a look made to measure; `skin.outfit(look?)` and `skin.outfit_done()`: read what your character wears, and put clothes on it (the
 //!   ones it had go back when the resource lets go); `teleport.player(who)`: go to a player, as `/tp who` does. A
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
@@ -245,6 +245,8 @@ struct Shared {
     /// What each other resource asked the map to show (`map.marks`), by
     /// resource name.
     map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
+    /// The resources refused marks over their share or the map's total.
+    marks_refused: crate::mark_quota::Refused,
     /// The numbers each resource put on the map (`map.numbers`).
     map_numbers: crate::map_numbers::Wanted,
     /// The ground markers each resource asked for (`marker.set`).
@@ -403,6 +405,7 @@ impl Shared {
     /// load fails, and with no running VM stop() never releases them.
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
+        end_route(owner);
         self.map_marks.remove(owner);
         self.map_numbers.release(owner);
         crate::map_icons::release(owner);
@@ -441,6 +444,12 @@ impl Shared {
     /// How many people the resources other than `owner` ask for.
     fn peds_placed_besides(&self, owner: &str) -> usize {
         self.placed_peds.iter().filter(|(o, _)| o.as_str() != owner).map(|(_, l)| l.len()).sum()
+    }
+
+    /// How many map marks one resource may have on this server
+    /// (`map_marks_per_resource`; 100 when it says nothing).
+    fn marks_each(&self) -> usize {
+        crate::mark_quota::each(self.view.as_deref().and_then(|v| v.world).and_then(|(w, _)| w.map_marks_each))
     }
 
     /// How many of the game's 64 the race's own list may use: what the
@@ -731,8 +740,9 @@ fn map_icon(vm: &Vm, files: std::collections::BTreeMap<String, String>, supporte
 /// `map.marks(list)`: this resource's marks on the map, a list of
 /// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
 /// also stand as the game's checkpoint beam). Nil or an empty list takes them
-/// off. All resources share [`crate::race::MAX_MARKS`] (100). True when this build
-/// can draw them; false: show it another way.
+/// off. All resources share [`crate::race::MAX_MARKS`] (500), each up to its own
+/// share ([`crate::mark_quota`]): a list over either raises, and the last list
+/// stays. True when this build can draw them; false: show it another way.
 fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("map", "marks", move |_, list: Option<Table>| {
@@ -744,6 +754,11 @@ fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(
             return Ok(false);
         }
         let mut sh = shared.borrow_mut();
+        let each = sh.marks_each();
+        if let Err(why) = crate::mark_quota::check(&owner, marks.len(), each, &sh.map_marks) {
+            sh.marks_refused.note(&owner, &why);
+            return Err(mlua::Error::runtime(why));
+        }
         if marks.is_empty() {
             sh.map_marks.remove(&owner);
         } else {
@@ -1555,6 +1570,34 @@ fn look_table(lua: &Lua, look: &crate::outfit::Look) -> mlua::Result<Table> {
     Ok(t)
 }
 
+/// `skin.make(model, pieces)` and `skin.made()`: our own player made again
+/// in a look made to measure, as `peds.place` takes `pieces` (the tailor's
+/// looks, worn from the moment the ped is made), and how that went.
+fn make_calls(vm: &Vm) -> Result<(), String> {
+    vm.function("skin", "make", move |_, (model, pieces): (String, Table)| {
+        let model = u64::from_str_radix(model.trim_start_matches("0x"), 16).map_err(|_| mlua::Error::runtime("not a model hash"))?;
+        let pieces = crate::outfit::made::pieces_of(&pieces).map_err(|e| mlua::Error::runtime(format!("skin.make: {e}")))?;
+        Ok(match crate::skin::make(model, crate::tailor::order(model, pieces)) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        })
+    })?;
+    vm.function("skin", "made", move |_, ()| {
+        use crate::skin::Making;
+        Ok(match crate::skin::making() {
+            None => (None, None, None),
+            Some(Making::UnderWay) => (Some("making"), None, None),
+            Some(Making::Made) => (Some("made"), None, None),
+            Some(Making::Failed { why, unknown }) => (
+                Some("failed"),
+                Some(why),
+                (!unknown.is_empty()).then(|| unknown.iter().map(|p| format!("{p:08x}")).collect::<Vec<_>>()),
+            ),
+        })
+    })?;
+    Ok(())
+}
+
 /// `skin.outfit()`, `skin.outfit(look)` and `skin.outfit_done()`: a script
 /// putting clothes on the player's own character. The first reads what the
 /// player wears; the second puts the look on (items are put on, never taken
@@ -1936,6 +1979,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_text::release(name);
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
+    end_route(name);
     errors
 }
 
@@ -2384,6 +2428,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         #[cfg(windows)]
         crate::own_models::release(None);
         }
+        take_off_ended_routes(m);
         let local_wanted = drain_local_wanted();
         if client.is_some() {
             for ev in local_wanted {
@@ -2504,19 +2549,26 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         rt.ped_flags.tick(m, &asked);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
+        for line in rt.shared.borrow_mut().marks_refused.take() {
+            m.log(&line);
+        }
         {
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
             crate::map_icons::tick(m);
-            let mut race_marks = s.race_marks.clone();
+            let race_on = rt.running.contains_key(crate::race::RESOURCE);
+            let mut race_marks = if race_on { s.race_marks.clone() } else { Vec::new() };
             crate::map_icons::resolve(crate::race::RESOURCE, &mut race_marks);
-            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &race_marks);
             let mut by_resource = s.map_marks.clone();
             for (owner, marks) in &mut by_resource {
                 crate::map_icons::resolve(owner, marks);
             }
-            let mine = crate::race::merged(&by_resource);
+            let mut mine = crate::race::merged(&by_resource);
+            // One count of the map's Personal list for all who put blips in it.
+            let companions = rt.player_blips.shown() + crate::fivem::companion_blips();
+            crate::race::share_rows(companions, &mut race_marks, &mut mine);
+            rt.race_marks.tick(m, race_on, &race_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.map_numbers.tick(m, &s.map_numbers);
             if !std::mem::replace(&mut rt.looks_adopted, true) {
@@ -2524,13 +2576,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             }
             rt.race_organizers.see(rt.placed_peds.others());
             let placed = || s.placed_peds.values().flatten().chain(&s.race_organizers);
-            crate::tailor::tick(m, |key| placed().any(|w| w.look == Some(key)));
+            crate::tailor::tick(m, |key| placed().any(|w| w.look == Some(key)) || crate::skin::wants_look(key));
 
             rt.markers.step(m, &s.markers);
             crate::script_lights::step(m, s.view.as_deref(), &s.lights);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
             let running = |owner: &str| rt.running.contains_key(owner);
             rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, running);
+            crate::skin::people_asking(rt.race_organizers.asking() || rt.placed_peds.asking());
         }
         let looks = rt.placed_peds.looks(crate::outfit::preset_of);
         let states = rt.placed_peds.states();
@@ -2676,6 +2729,9 @@ fn stop_all(m: &Mod) {
         for n in names {
             rt.stop(m, &n);
         }
+        // No tick comes after this: the routes of the resources just
+        // stopped go now, with the same checks.
+        take_off_ended_routes(m);
         rt.shared.borrow_mut().player_data.clear();
         crate::attached::clear();
         rt.player_blips.clear(m);
@@ -2743,7 +2799,7 @@ pub fn unload(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
+    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.map_marks.map_report(), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
 }
 
 pub fn report() -> String {
@@ -3478,7 +3534,11 @@ impl Runtime {
         let hidden = self.shared.borrow().pad_hidden.values().fold(0, |all, b| all | b);
         if hidden != self.pad_hidden {
             self.pad_hidden = hidden;
-            match crate::rig::title_hook::hide(hidden) {
+            #[cfg(not(windows))]
+            let held: Result<(), String> = Err("keeping buttons from the game needs the Windows title hook".into());
+            #[cfg(windows)]
+            let held = crate::rig::title_hook::hide(hidden);
+            match held {
                 Ok(()) => m.log(&format!("input: gamepad buttons kept from the game: {hidden:#06x}")),
                 Err(e) => m.log(&format!("input: cannot keep gamepad buttons from the game: {e}")),
             }
@@ -3725,11 +3785,14 @@ impl Runtime {
                     && !id.is_some_and(|id| crate::voice::mutes().contains(&id)))
             })?;
         }
-        // The player list's microphone buttons. Who this player muted is theirs
-        // to say: no other resource can read or change it.
+        // The player list's microphone buttons, and `voice` so it can tell the
+        // server who muted whom. Only `roster` can change mutes.
+        #[cfg(windows)]
+        if name == ROSTER_RESOURCE || name == larp_net::server::VOICE_RESOURCE {
+            vm.function("voice", "mutes", |_, ()| Ok(voice_running().then(crate::voice::mutes)))?;
+        }
         #[cfg(windows)]
         if name == ROSTER_RESOURCE {
-            vm.function("voice", "mutes", |_, ()| Ok(voice_running().then(crate::voice::mutes)))?;
             let shared = self.shared.clone();
             vm.function("voice", "mute", move |_, (id, mute): (u32, bool)| {
                 let here = shared.borrow().view.as_ref().is_some_and(|v| v.players.contains_key(&id));
@@ -3813,7 +3876,14 @@ impl Runtime {
             vm.function("race", "marks", move |_, list: Table| {
                 let marks = crate::race::parse(&list)?;
                 if !supported { return Ok(false); }
-                shared.borrow_mut().race_marks = marks;
+                let mut sh = shared.borrow_mut();
+                // Its own blips, apart from map.marks: only its share is checked.
+                let each = sh.marks_each();
+                if let Err(why) = crate::mark_quota::check(crate::race::RESOURCE, marks.len(), each, &BTreeMap::new()) {
+                    sh.marks_refused.note(crate::race::RESOURCE, &why);
+                    return Err(mlua::Error::runtime(why));
+                }
+                sh.race_marks = marks;
                 Ok(true)
             })?;
             // `race.organizers(list)`: a person standing at each
@@ -4299,6 +4369,7 @@ impl Runtime {
         vm.function("skin", "preset", move |_, ()| {
             Ok(crate::skin::preset(&mm).flatten().map(|key| format!("{key:08x}")))
         })?;
+        make_calls(vm)?;
         vm.function("skin", "reset", move |_, ()| {
             crate::skin::back();
             Ok(())
@@ -4369,9 +4440,7 @@ impl Runtime {
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
-            let active = mm.call(larp_mod_api::natives::IS_WAYPOINT_ACTIVE,
-                &larp_mod_api::Args::new()).map(|r| r.int());
-            if let Some(point) = read_marker(active, || larp_mod_api::script::map::get_waypoint_coords(&mm)) {
+            if let Some(point) = current_waypoint(&mm) {
                 return (point.x, point.y, point.z).into_lua_multi(lua);
             }
             Value::Nil.into_lua_multi(lua)
@@ -4880,18 +4949,207 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         let k = key("map.loaded", part)?;
         Ok(mm.call(n::IS_IPL_ACTIVE_HASH, &Args::new().u64(k)).is_some_and(|r| r.bool()))
     })?;
-    let mm = m.clone();
-    vm.function("map", "waypoint", waypoint_fn(move |place| match place {
-        Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
-        None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "waypoint", waypoint_fn(move |place| {
+        let ok = match place {
+            Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
+            None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+        };
+        if !ok {
+            return (false, None);
+        }
+        let mut set = waypoint_set();
+        let token = next_waypoint_token();
+        *set = place.map(|(x, y, _)| Waypoint { owner: owner.clone(), at: [x, y], token, route: false });
+        (true, place.map(|_| token))
     }))?;
+    // `map.waypoint(x, y, z)` that lasts as long as the resource: when it
+    // stops, the waypoint goes too, if it is still the one it set.
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "route", move |_, (x, y, z): (f64, f64, f64)| {
+        let Some((x, y, z)) = waypoint_place(&[Value::Number(x), Value::Number(y), Value::Number(z)]).map_err(mlua::Error::runtime)? else {
+            return Ok((false, None));
+        };
+        if larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_none() {
+            return Ok((false, None));
+        }
+        let token = next_waypoint_token();
+        *waypoint_set() = Some(Waypoint { owner: owner.clone(), at: [x, y], token, route: true });
+        Ok((true, Some(token)))
+    })?;
+    // Takes off the waypoint this resource set, only while it is still the
+    // one the player has: not one the player or another resource set since.
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "waypoint_release", move |_, token: Option<u64>| {
+        let now = current_waypoint(&mm).map(|p| [p.x, p.y]);
+        let mut set = waypoint_set();
+        let mine = waypoint_still_mine(set.as_ref(), &owner, token, now);
+        if set.as_ref().is_some_and(|w| w.owner == owner && token.is_none_or(|t| t == w.token)) {
+            *set = None;
+        }
+        drop(set);
+        Ok(mine && larp_mod_api::script::map::set_waypoint_off(&mm).is_some())
+    })?;
     Ok(())
+}
+
+/// The waypoint a resource set last with `map.waypoint`, where, and the
+/// number that call returned: which resource, and which of its calls, may
+/// take it off again with `map.waypoint_release`.
+struct Waypoint {
+    owner: String,
+    at: [f32; 2],
+    token: u64,
+    /// Set by `map.route`: it goes when its resource stops.
+    route: bool,
+}
+
+/// The routes of stopped resources, by number, to take off at the next
+/// tick (stopping has no game to call).
+static ROUTES_ENDED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Resource `owner` stops: the route it set with `map.route`, if it is
+/// still the waypoint it set, goes at the next tick. A waypoint it set
+/// with `map.waypoint` stays, as the player's.
+fn end_route(owner: &str) {
+    if let Some(w) = waypoint_set().as_ref().filter(|w| w.owner == owner && w.route) {
+        ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(w.token);
+    }
+}
+
+/// Takes off the routes of resources that stopped, each only while it is
+/// still the waypoint that resource set.
+fn take_off_ended_routes(m: &Mod) {
+    take_off_ended_routes_with(|| current_waypoint(m).map(|p| [p.x, p.y]), || {
+        larp_mod_api::script::map::set_waypoint_off(m);
+    });
+}
+
+/// `take_off_ended_routes` with the game's waypoint read by `now` and
+/// taken off by `off`.
+fn take_off_ended_routes_with(now: impl Fn() -> Option<[f32; 2]>, off: impl Fn()) {
+    let ended = std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    for token in ended {
+        let now = now();
+        let mut set = waypoint_set();
+        let Some(owner) = set.as_ref().filter(|w| w.token == token).map(|w| w.owner.clone()) else { continue };
+        let still = waypoint_still_mine(set.as_ref(), &owner, Some(token), now);
+        *set = None;
+        drop(set);
+        if still {
+            off();
+        }
+    }
+}
+
+/// The number of the next waypoint set: it only goes up, whatever is
+/// cleared, so an old route's number never names a newer waypoint.
+fn next_waypoint_token() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// A route goes with its resource, only while it is still that route's
+/// waypoint; a waypoint set with `map.waypoint` stays.
+#[test]
+fn a_stopped_resources_route_is_marked_to_go_only_while_it_is_its_own() {
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ended = || std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    ended();
+    *waypoint_set() = Some(Waypoint { owner: "routes-a".into(), at: [1.0, 2.0], token: 900, route: true });
+    end_route("routes-b");
+    assert!(ended().is_empty(), "another resource's");
+    end_route("routes-a");
+    assert_eq!(ended(), vec![900]);
+    *waypoint_set() = Some(Waypoint { owner: "routes-a".into(), at: [1.0, 2.0], token: 901, route: false });
+    end_route("routes-a");
+    assert!(ended().is_empty(), "map.waypoint's stays");
+    *waypoint_set() = None;
+}
+
+/// The waypoint tests share the one waypoint record: one at a time.
+#[cfg_attr(not(test), allow(dead_code))]
+static WAYPOINT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// An ended route goes at once when asked: the final stop asks right
+/// after stopping every resource, with no tick to come. A waypoint set
+/// between the stop and that call stays.
+#[test]
+fn ended_routes_go_when_taken_off_and_a_newer_waypoint_stays() {
+    use std::cell::Cell;
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    let offs = Cell::new(0);
+    *waypoint_set() = Some(Waypoint { owner: "routes-c".into(), at: [5.0, 6.0], token: 950, route: true });
+    end_route("routes-c");
+    take_off_ended_routes_with(|| Some([5.0, 6.0]), || offs.set(offs.get() + 1));
+    assert_eq!(offs.get(), 1);
+    assert!(waypoint_set().is_none());
+    // Stopped, then another waypoint set before the route was taken off.
+    *waypoint_set() = Some(Waypoint { owner: "routes-c".into(), at: [5.0, 6.0], token: 951, route: true });
+    end_route("routes-c");
+    *waypoint_set() = Some(Waypoint { owner: "routes-d".into(), at: [9.0, 9.0], token: 952, route: false });
+    take_off_ended_routes_with(|| Some([9.0, 9.0]), || offs.set(offs.get() + 1));
+    assert_eq!(offs.get(), 1, "the newer one stays");
+    assert!(waypoint_set().is_some());
+    *waypoint_set() = None;
+}
+
+#[test]
+fn a_waypoint_number_is_never_given_twice() {
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let a = next_waypoint_token();
+    // A clear in between changes nothing: the next is still newer.
+    *waypoint_set() = None;
+    let b = next_waypoint_token();
+    assert!(b > a);
+}
+
+fn waypoint_set() -> std::sync::MutexGuard<'static, Option<Waypoint>> {
+    static SET: std::sync::Mutex<Option<Waypoint>> = std::sync::Mutex::new(None);
+    SET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The player's waypoint now, as `waypoint()` reads it.
+fn current_waypoint(m: &Mod) -> Option<larp_mod_api::Vector3> {
+    let active = m.call(larp_mod_api::natives::IS_WAYPOINT_ACTIVE, &larp_mod_api::Args::new()).map(|r| r.int());
+    read_marker(active, || larp_mod_api::script::map::get_waypoint_coords(m))
+}
+
+/// Whether the player's waypoint `now` is still the one `owner` set: no
+/// other resource set one since, and it is where they put it (within a
+/// metre; the game may move its height). Taken off or moved by the player:
+/// not theirs any more. With `token`, only the waypoint of the call that
+/// returned it: not a later one the same resource set.
+fn waypoint_still_mine(set: Option<&Waypoint>, owner: &str, token: Option<u64>, now: Option<[f32; 2]>) -> bool {
+    match (set, now) {
+        (Some(w), Some(now)) => {
+            w.owner == owner && token.is_none_or(|t| t == w.token) && (w.at[0] - now[0]).hypot(w.at[1] - now[1]) <= 1.0
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn a_resource_takes_off_only_the_waypoint_it_still_has() {
+    let mine = Some(Waypoint { owner: "police".to_string(), at: [100.0, -50.0], token: 7, route: false });
+    assert!(waypoint_still_mine(mine.as_ref(), "police", None, Some([100.4, -50.2])));
+    assert!(waypoint_still_mine(mine.as_ref(), "police", Some(7), Some([100.0, -50.0])));
+    // An older call's number: the resource set this one since (a blip's
+    // route, then a waypoint of its own), and the old route leaves it.
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", Some(6), Some([100.0, -50.0])));
+    // Another resource set the last one, or none was set.
+    assert!(!waypoint_still_mine(mine.as_ref(), "taxi", None, Some([100.0, -50.0])));
+    assert!(!waypoint_still_mine(None, "police", None, Some([100.0, -50.0])));
+    // The player moved it or took it off.
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", None, Some([300.0, 20.0])));
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", None, None));
 }
 
 /// `map.waypoint` as Lua calls it: the arguments are checked as they came,
 /// before `set` touches the waypoint, so a stray nil or extra argument
 /// raises instead of clearing or moving the player's waypoint.
-fn waypoint_fn(set: impl Fn(Option<(f32, f32, f32)>) -> bool) -> impl Fn(&Lua, Variadic<Value>) -> mlua::Result<bool> {
+fn waypoint_fn(set: impl Fn(Option<(f32, f32, f32)>) -> (bool, Option<u64>)) -> impl Fn(&Lua, Variadic<Value>) -> mlua::Result<(bool, Option<u64>)> {
     move |_, args| Ok(set(waypoint_place(&args).map_err(mlua::Error::runtime)?))
 }
 
@@ -4921,7 +5179,7 @@ fn map_waypoint_leaves_the_waypoint_alone_on_a_bad_call() {
     let lua = Lua::new();
     let waypoint = Rc::new(RefCell::new(Some((1., 2., 3.))));
     let w = waypoint.clone();
-    let f = lua.create_function(waypoint_fn(move |place| { *w.borrow_mut() = place; true })).unwrap();
+    let f = lua.create_function(waypoint_fn(move |place| { *w.borrow_mut() = place; (true, None) })).unwrap();
     lua.globals().set("waypoint", f).unwrap();
     let call = |src: &str| lua.load(src).eval::<bool>();
     assert_eq!(call("return waypoint(-1731, -3975.8, 0.4)").unwrap(), true);
@@ -6201,6 +6459,34 @@ mod input_tests {
         rt.stop(&m, "outfit-crashy");
         assert!(!crate::outfit::script_wants("outfit-crashy"));
         crate::outfit::script_reset_for_test();
+    }
+
+    #[test]
+    fn skin_make_takes_pieces_as_peds_place_does_and_one_change_at_a_time() {
+        let vm = Vm::new("make-lua", Limits::CLIENT, |_| {}).unwrap();
+        super::make_calls(&vm).unwrap();
+        crate::skin::reset_for_test();
+        vm.load(
+            "make",
+            r#"
+            assert(skin.made() == nil)
+            for _, bad in {{'xyz'}, {}, 'c83bab95', {''}} do
+                assert(not pcall(skin.make, '0c5b4035', bad))
+            end
+            assert(not pcall(skin.make, 'not hex', {'c83bab95'}))
+            assert(skin.made() == nil, "nothing asked")
+            assert(skin.make('0x0c5b4035', {'c83bab95', '5f119040:1e2f0834'}))
+            assert(skin.made() == "making")
+            local ok, why = skin.make('0c5b4035', {'c83bab95'})
+            assert(not ok and why == "changing already")
+            "#,
+        )
+        .unwrap();
+        // The look is kept for it while it is wanted.
+        let pieces = crate::outfit::made::pieces(&["c83bab95".into(), "5f119040:1e2f0834".into()]).unwrap();
+        let key = crate::tailor::order(0x0c5b_4035, pieces);
+        assert!(crate::skin::wants_look(key));
+        crate::skin::reset_for_test();
     }
 
     #[test]
@@ -7932,6 +8218,38 @@ mod input_tests {
         )
         .unwrap();
         assert!(shared.borrow().map_marks.is_empty());
+    }
+
+    /// One resource gets its share of the map's 500 marks, 100 unless the
+    /// server raised it; more raises, keeps the last list and is logged once.
+    #[test]
+    fn map_marks_keep_to_the_resources_share() {
+        let vm = Vm::new("cams", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, true).unwrap();
+        vm.load("lib", r#"function cams(n)
+            local list = {}
+            for i = 1, n do list[i] = {x=i, y=2, z=3, kind="place", label="Cam"} end
+            return pcall(map.marks, list)
+        end"#).unwrap();
+        let count = |sh: &Rc<RefCell<Shared>>| sh.borrow().map_marks.get("cams").map_or(0, Vec::len);
+        vm.load("a", "assert(cams(100))").unwrap();
+        assert_eq!(count(&shared), 100);
+        vm.load("b", r#"local ok, e = cams(101); assert(not ok and tostring(e):find("at most 100 map marks"), e)"#).unwrap();
+        vm.load("c", "assert(not cams(150))").unwrap();
+        assert_eq!(count(&shared), 100, "the last list stays");
+        assert_eq!(shared.borrow_mut().marks_refused.take().len(), 1, "logged once");
+        // A server with map_marks_per_resource = 450.
+        let world = larp_net::proto::World { map_marks_each: Some(450), ..Default::default() };
+        shared.borrow_mut().view = Some(std::sync::Arc::new(larp_net::View { world: Some((world, std::time::Instant::now())), ..Default::default() }));
+        vm.load("d", "assert(cams(450))").unwrap();
+        assert_eq!(count(&shared), 450);
+        // 50 are left for every other resource.
+        let other = Vm::new("shops", Limits::CLIENT, |_| {}).unwrap();
+        map_marks(&other, &shared, true).unwrap();
+        other.load("a", r#"local ok, e = pcall(map.marks, {{x=1,y=2,z=3,kind="place"}}); assert(ok, e)"#).unwrap();
+        assert!(shared.borrow_mut().marks_refused.take().is_empty());
+        assert_eq!(crate::race::merged(&shared.borrow().map_marks).len(), 451);
     }
 
     fn marker_vm(name: &str, shared: &Rc<RefCell<Shared>>, supported: bool) -> Vm {
