@@ -69,9 +69,8 @@ pub const WANTED: u32 = 1 << 24;
 /// Voice frames a server marks with how the listener hears them, over a radio or a phone
 /// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
 pub const VOICE_EFFECTS: u32 = 1 << 25;
-/// Wanted-follower police dispatch sharing allowance.
-/// Provisional bit (`1 << 31`): needs maintainer confirmation before merge.
-/// (`1 << 28` is `KEYED_MODELS`, `1 << 29` is `LARGE_MODEL_PACKS`.)
+/// Wanted-follower police dispatch sharing allowance (`1 << 31` in `mod_v1`;
+/// `1 << 28` is `KEYED_MODELS`, `1 << 29` is `LARGE_MODEL_PACKS`; `mod_v1` is now full).
 pub const POLICE_DISPATCH: u32 = 1 << 31;
 /// Bits that work not yet on main has taken, so no feature here takes one too.
 /// `1 << 20` stream models (branch feat/stream-models), `1 << 30` law tags (#505).
