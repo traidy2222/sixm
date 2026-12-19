@@ -58,7 +58,9 @@ impl Entity {
 
     fn live(self, m: &Mod) -> Option<bool> {
         match world::existence(m, self.guid) {
-            Some(true) => world::model_of(m, self.guid).map(|model| model == self.model),
+            Some(true) => world::model_of(m, self.guid)
+                .filter(|&model| model != 0)
+                .map(|model| model == self.model),
             known => known,
         }
     }

@@ -2214,6 +2214,7 @@ fn remove_object(m: &Mod, p: &mut Puppet) {
 }
 
 fn remove_object_inner(m: &Mod, p: &mut Puppet, fade: bool) {
+    let fade = fade && crate::copy_fade::enabled();
     let ped = p.ped.guid();
     let car = p.vehicle.guid();
     if fade && let (Some(ped), Some(car)) = (ped, car)
@@ -2443,8 +2444,7 @@ pub(crate) fn retire_car_fade(m: &Mod, car: Guid) {
 }
 
 fn try_retire_npc_pair(m: &Mod, ped: Guid, car: Guid) -> bool {
-    if !crate::copy_fade::enabled()
-        || !crate::story::free(m)
+    if !crate::story::free(m)
         || retired(car) || retired(ped)
         || world::combat_read(m, ped) != Some(false)
         || !car_is_clear(m, car)
