@@ -2381,8 +2381,11 @@ enum PedExit { Other, Player, Swap, Fade, WithCar }
 fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
     use larp_mod_api::{Args, natives as n};
     crate::outfit::retire_look(ped);
+    if retired(ped) {
+        crate::copy_fade::finish_retirement(m, ped);
+        return;
+    }
     if exit != PedExit::WithCar { crate::copy_fade::reset_now(m, ped); }
-    if retired(ped) { return; }
     let local = game::player_ped(m);
     if local == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) { return; }
     let combat = world::combat_read(m, ped).unwrap_or(exit == PedExit::Player);
@@ -2471,10 +2474,13 @@ fn quiet_car(m: &Mod, car: Guid) {
 fn retire_car_inner(m: &Mod, car: Guid, allow_fade: bool) {
     if !crate::story::free(m) && !story_car(m,car) { return; }
     quiet_car(m, car);
+    if retired(car) {
+        if !allow_fade { crate::copy_fade::finish_retirement(m, car); }
+        return;
+    }
     if !allow_fade {
         crate::copy_fade::reset_now(m, car);
     }
-    if retired(car) { return; }
     if !world::exists(m, car) {
         crate::direct_car::disposition(car,"retirement_missing",true);
         return;

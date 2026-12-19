@@ -402,6 +402,14 @@ pub(crate) fn begin_pair_fade_out(m: &Mod, car: Guid, ped: Guid) -> bool {
 }
 
 pub(crate) fn reset_now(m: &Mod, guid: Guid) {
+    cancel(m, guid, false);
+}
+
+pub(crate) fn finish_retirement(m: &Mod, guid: Guid) {
+    cancel(m, guid, true);
+}
+
+fn cancel(m: &Mod, guid: Guid, hide: bool) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
@@ -413,7 +421,12 @@ pub(crate) fn reset_now(m: &Mod, guid: Guid) {
     {
         let fade = state.entries.swap_remove(index);
         state.interrupted += 1;
-        finish(m, &mut state, fade, false, None);
+        let local_car = if hide && fade.car {
+            game::player_ped(m).and_then(|ped| world::vehicle_of(m, ped))
+        } else {
+            None
+        };
+        finish(m, &mut state, fade, hide, local_car);
     }
     if let Some(rider) = state.entries.iter_mut().find_map(|fade| {
         let index = fade.riders.iter().position(|ped| ped.guid == guid)?;
@@ -421,9 +434,11 @@ pub(crate) fn reset_now(m: &Mod, guid: Guid) {
     }) {
         queue_restore(m, &mut state, rider, false, None);
     }
-    for pending in &mut state.pending {
-        if pending.entity.guid == guid {
-            pending.hide = false;
+    if !hide {
+        for pending in &mut state.pending {
+            if pending.entity.guid == guid {
+                pending.hide = false;
+            }
         }
     }
     active(&state);
