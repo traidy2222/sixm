@@ -1085,6 +1085,22 @@ function IsPointInAngledArea(x, y, z, x1, y1, z1, x2, y2, z2, width, _, include_
     local perp = math.abs(px * (-uy) + py * ux)
     return perp <= math.abs(width) * 0.5
 end
+function IsEntityAtCoord(e, x, y, z, sx, sy, sz)
+    numbers("IsEntityAtCoord", x, y, z, sx, sy, sz)
+    if not host.env.GetEntityCoords then return false end
+    local c = host.env.GetEntityCoords(e)
+    return math.abs(c.x - x) <= math.abs(sx)
+        and math.abs(c.y - y) <= math.abs(sy)
+        and math.abs(c.z - z) <= math.abs(sz)
+end
+function IsEntityInArea(e, x1, y1, z1, x2, y2, z2)
+    numbers("IsEntityInArea", x1, y1, z1, x2, y2, z2)
+    if not host.env.GetEntityCoords then return false end
+    local c = host.env.GetEntityCoords(e)
+    return c.x >= math.min(x1, x2) and c.x <= math.max(x1, x2)
+        and c.y >= math.min(y1, y2) and c.y <= math.max(y1, y2)
+        and c.z >= math.min(z1, z2) and c.z <= math.max(z1, z2)
+end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
     numbers("GetRandomIntInRange", a, b)
@@ -1446,9 +1462,26 @@ if SIDE_SERVER then
         for _, p in sixm_players() do table.insert(out, 0x10000 + p.id) end
         return out
     end
+    function GetEntityModel(e)
+        local o = car_of(e)
+        if not o or o.model == nil then return 0 end
+        if raw_type(o.model) == "string" then
+            local s = o.model:gsub("^0[xX]", "")
+            if #s == 16 and s:match("^%x+$") then
+                local hi = tonumber(s:sub(1, 8), 16)
+                local lo = tonumber(s:sub(9, 16), 16)
+                if hi and lo then return (hi % 2^21) * 2^32 + lo end
+            end
+            return 0
+        end
+        return tonumber(o.model) or 0
+    end
     function DeleteEntity(e)
         if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
+    function IsEntityAVehicle(e) return car_of(e) ~= nil end
+    function IsEntityAPed(e) return ped_of(e) ~= nil end
+    function IsEntityAnObject() return false end
     -- FiveM's entityCreated and entityRemoved, for the shared cars the
     -- server's entities are: sixm follows its objects only once a handler
     -- for either is added.
@@ -2305,7 +2338,7 @@ if not game then return end
 for name, f in game do
     if name:sub(1, 1) ~= "_" then host.env[name] = f end
 end
-for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords",
+for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntitySpeedVector", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords",
         "GetOffsetFromEntityGivenWorldCoords", "GetEntityForwardVector",
         "GetGameplayCamCoord", "GetGameplayCamRot", "GetFinalRenderedCamCoord", "GetFinalRenderedCamRot" } do
     local f = game[name]
@@ -2348,6 +2381,18 @@ do
                 d.x * right.x + d.y * right.y + d.z * right.z,
                 d.x * forward.x + d.y * forward.y + d.z * forward.z,
                 d.x * up.x + d.y * up.y + d.z * up.z
+            )
+        end
+    end
+    if not host.env.GetEntitySpeedVector and host.env.GetEntityVelocity then
+        function GetEntitySpeedVector(e, relative)
+            local v = host.env.GetEntityVelocity(e)
+            if not relative then return v end
+            local forward, right, up = entity_basis(e)
+            return vector3(
+                v.x * right.x + v.y * right.y + v.z * right.z,
+                v.x * forward.x + v.y * forward.y + v.z * forward.z,
+                v.x * up.x + v.y * up.y + v.z * up.z
             )
         end
     end
@@ -2402,7 +2447,9 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
     end
     IsPedInAnyHeli = in_kind("IsThisModelAHeli")
     IsPedInAnyPlane = in_kind("IsThisModelAPlane")
+    IsPedInFlyingVehicle = in_kind("IsThisModelAHeli", "IsThisModelAPlane")
     IsPedInAnyBoat = in_kind("IsThisModelABoat", "IsThisModelAJetski")
+    IsPedInAnyCar = in_kind("IsThisModelACar")
     if game.GetVehicleClass then
         -- Motorcycles (8) and bicycles (13), as FiveM's classes number them.
         function IsPedOnAnyBike(ped)
@@ -2411,6 +2458,53 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
             local class = game.GetVehicleClass(v)
             return class == 8 or class == 13
         end
+    end
+end
+if game.GetEntityForwardVector then
+    function GetEntityForwardX(e)
+        local x = game.GetEntityForwardVector(e)
+        return tonumber(x) or 0.0
+    end
+    function GetEntityForwardY(e)
+        local _, y = game.GetEntityForwardVector(e)
+        return tonumber(y) or 0.0
+    end
+end
+if game.GetEntitySpeed and game.DoesEntityExist then
+    function IsPedStopped(ped)
+        return game.DoesEntityExist(ped) == true and (tonumber(game.GetEntitySpeed(ped)) or 0) < 0.05
+    end
+end
+if game.GetEntityPitch and game.GetEntityRoll then
+    function GetEntityUprightValue(e)
+        if game.DoesEntityExist and game.DoesEntityExist(e) ~= true then return 0.0 end
+        local p = tonumber(game.GetEntityPitch(e)) or 0.0
+        local r = tonumber(game.GetEntityRoll(e)) or 0.0
+        return math.clamp(math.cos(math.rad(p)) * math.cos(math.rad(r)), -1.0, 1.0)
+    end
+    function IsEntityUpright(e, angle)
+        if game.DoesEntityExist and game.DoesEntityExist(e) ~= true then return false end
+        local deg = tonumber(angle) or 90.0
+        return GetEntityUprightValue(e) >= math.cos(math.rad(math.clamp(deg, 0.0, 180.0)))
+    end
+    function IsEntityUpsidedown(e)
+        if game.DoesEntityExist and game.DoesEntityExist(e) ~= true then return false end
+        return GetEntityUprightValue(e) < 0.0
+    end
+end
+if game.GetVehiclePedIsIn and game.GetEntityModel and game.DoesEntityExist then
+    function IsPedInModel(ped, model)
+        if game.DoesEntityExist(ped) ~= true then return false end
+        local veh = game.GetVehiclePedIsIn(ped, false)
+        if not veh or veh == 0 then return false end
+        local h = if raw_type(model) == "number" then model else GetHashKey(model)
+        return game.GetEntityModel(veh) == h
+    end
+end
+if game.IsPedDeadOrDying or game.IsEntityDead then
+    function IsPedFatallyInjured(ped)
+        if game.IsPedDeadOrDying then return game.IsPedDeadOrDying(ped, true) == true end
+        return game.IsEntityDead(ped) == true
     end
 end
 if game.GetPlayerPed and game.IsEntityDead then
@@ -2424,6 +2518,12 @@ if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
         return vector3(a, b, c), vector3(x, y, z)
+    end
+end
+if not game.GetEntityPopulationType then
+    function GetEntityPopulationType(e)
+        local ok = e ~= nil and e ~= 0 and (if host.env.DoesEntityExist then host.env.DoesEntityExist(e) == true else true)
+        return if ok then 7 else 0
     end
 end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
@@ -2445,6 +2545,60 @@ local POOLS = { CVehicle = "_vehicles", CPed = "_peds", CObject = "_objects" }
 function GetGamePool(name)
     local f = POOLS[name] and game[POOLS[name]]
     return if f then f() else {}
+end
+if not game.GetClosestVehicle then
+    function GetClosestVehicle(x, y, z, radius, model_hash)
+        local r = tonumber(radius) or 0
+        if r <= 0 or not host.env.GetEntityCoords then return 0 end
+        local best, best_d2 = 0, r * r
+        local want = tonumber(model_hash) or 0
+        for _, v in GetGamePool("CVehicle") do
+            if want == 0 or (host.env.GetEntityModel and host.env.GetEntityModel(v) == want) then
+                local c = host.env.GetEntityCoords(v)
+                local d2 = (c.x - x) ^ 2 + (c.y - y) ^ 2 + (c.z - z) ^ 2
+                if d2 <= best_d2 then
+                    best, best_d2 = v, d2
+                end
+            end
+        end
+        return best
+    end
+end
+if not game.GetClosestObjectOfType then
+    function GetClosestObjectOfType(x, y, z, radius, model_hash)
+        local r = tonumber(radius) or 0
+        if r <= 0 or not host.env.GetEntityCoords then return 0 end
+        local best, best_d2 = 0, r * r
+        local want = tonumber(model_hash) or 0
+        for _, o in GetGamePool("CObject") do
+            if want == 0 or (host.env.GetEntityModel and host.env.GetEntityModel(o) == want) then
+                local c = host.env.GetEntityCoords(o)
+                local d2 = (c.x - x) ^ 2 + (c.y - y) ^ 2 + (c.z - z) ^ 2
+                if d2 <= best_d2 then
+                    best, best_d2 = o, d2
+                end
+            end
+        end
+        return best
+    end
+end
+if not game.GetClosestPed then
+    function GetClosestPed(x, y, z, radius)
+        local r = tonumber(radius) or 0
+        if r <= 0 or not host.env.GetEntityCoords then return false, 0 end
+        local best, best_d2 = 0, r * r
+        local self_ped = if host.env.PlayerPedId then host.env.PlayerPedId() else 0
+        for _, p in GetGamePool("CPed") do
+            if p ~= self_ped then
+                local c = host.env.GetEntityCoords(p)
+                local d2 = (c.x - x) ^ 2 + (c.y - y) ^ 2 + (c.z - z) ^ 2
+                if d2 <= best_d2 then
+                    best, best_d2 = p, d2
+                end
+            end
+        end
+        return best ~= 0, best
+    end
 end
 local walks = {}
 local function walk(pool)
@@ -2517,8 +2671,17 @@ do
         -- given back when the resource stops.
         local function on(v) return v == true or v == 1 end
         if sixm_ped.set then
+            local frozen_own = false
             function FreezeEntityPosition(ped, frozen)
-                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+                local flag = on(frozen)
+                if mine(ped, "FreezeEntityPosition") then
+                    frozen_own = flag
+                    sixm_ped.set({ frozen = flag })
+                end
+            end
+            function IsEntityPositionFrozen(ped)
+                if game.IsEntityPositionFrozen then return game.IsEntityPositionFrozen(ped) == true end
+                return mine(ped, "IsEntityPositionFrozen") and frozen_own
             end
             local invincible_own = false
             function SetEntityInvincible(ped, yes)
@@ -2546,6 +2709,33 @@ do
             function SetEntityHeading(ped, heading)
                 local h = tonumber(heading)
                 if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
+        end
+        if sixm_ped.ragdoll then
+            local function ragdoll_ms(time1)
+                local ms = tonumber(time1)
+                if ms == nil or ms ~= ms then ms = 1000 end
+                return math.clamp(ms, 250, 10000)
+            end
+            function SetPedToRagdoll(ped, time1)
+                if not mine(ped, "SetPedToRagdoll") then return false end
+                return sixm_ped.ragdoll(ragdoll_ms(time1)) == true
+            end
+            function SetPedToRagdollWithFall(ped, time1, _time2, _kind, x, y, z)
+                if not mine(ped, "SetPedToRagdollWithFall") then return false end
+                local nx, ny, nz = tonumber(x), tonumber(y), tonumber(z)
+                if nx and ny and nz and nx == nx and ny == ny and nz == nz
+                    and math.abs(nx) < math.huge and math.abs(ny) < math.huge and math.abs(nz) < math.huge then
+                    local len = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if len > 40.0 then
+                        local scale = 40.0 / len
+                        nx, ny, nz = nx * scale, ny * scale, nz * scale
+                    end
+                    if len > 0 then
+                        return sixm_ped.ragdoll(ragdoll_ms(time1), { push = { x = nx, y = ny, z = nz } }) == true
+                    end
+                end
+                return sixm_ped.ragdoll(ragdoll_ms(time1)) == true
             end
         end
     end
@@ -2607,6 +2797,205 @@ do
         function GetVehicleBodyHealth(veh)
             local h = if in_car(veh) then sixm_car.health() else nil
             return if h then h.body * 1000 else 1000.0
+        end
+    end
+    -- Vehicle dirt: sixm does not expose it, so remember it per resource and
+    -- say once in the console.
+    if not game.SetVehicleDirtLevel and not game.GetVehicleDirtLevel then
+        local dirt = {}
+        function SetVehicleDirtLevel(veh, level)
+            if not said["SetVehicleDirtLevel"] then
+                said["SetVehicleDirtLevel"] = true
+                sixm_print("SetVehicleDirtLevel: sixm does not expose vehicle dirt; remembering per resource only")
+            end
+            if veh ~= nil and veh ~= 0 then
+                local n = tonumber(level) or 0.0
+                if n == n then dirt[veh] = math.clamp(n, 0.0, 15.0) end
+            end
+        end
+        function GetVehicleDirtLevel(veh)
+            return dirt[veh] or 0.0
+        end
+    end
+    -- Script-only vehicle appearance & tuning state: sixm does not expose
+    -- these on vehicles yet, so each setter says so once in the console and
+    -- remembers values per resource only.
+    local function script_only(what)
+        if not said[what] then
+            said[what] = true
+            sixm_print(`{what}: sixm does not expose this vehicle property; remembering per resource only`)
+        end
+    end
+    local function finite_int(v, fallback)
+        local n = tonumber(v)
+        if n == nil or n ~= n then return fallback end
+        return math.floor(n)
+    end
+    if not game.SetVehicleNumberPlateTextIndex then
+        function SetVehicleNumberPlateTextIndex() script_only("SetVehicleNumberPlateTextIndex") end
+    end
+    if not game.SetVehicleHasBeenOwnedByPlayer then
+        function SetVehicleHasBeenOwnedByPlayer() script_only("SetVehicleHasBeenOwnedByPlayer") end
+    end
+    if not game.SetVehicleBodyHealth then
+        function SetVehicleBodyHealth()
+            if not said["SetVehicleBodyHealth"] then
+                said["SetVehicleBodyHealth"] = true
+                sixm_print("SetVehicleBodyHealth: sixm does not set vehicle body health; use SetVehicleFixed to repair")
+            end
+        end
+    end
+    if not game.SetVehicleColours and not game.GetVehicleColours then
+        local colours = {}
+        function SetVehicleColours(veh, primary, secondary)
+            script_only("SetVehicleColours")
+            if veh ~= nil and veh ~= 0 then
+                colours[veh] = { finite_int(primary, 0), finite_int(secondary, 0) }
+            end
+        end
+        function GetVehicleColours(veh)
+            local c = colours[veh]
+            return if c then c[1] else 0, if c then c[2] else 0
+        end
+    end
+    if not game.SetVehicleExtraColours and not game.GetVehicleExtraColours then
+        local extra_colours = {}
+        function SetVehicleExtraColours(veh, pearl, wheel)
+            script_only("SetVehicleExtraColours")
+            if veh ~= nil and veh ~= 0 then
+                extra_colours[veh] = { finite_int(pearl, 0), finite_int(wheel, 0) }
+            end
+        end
+        function GetVehicleExtraColours(veh)
+            local c = extra_colours[veh]
+            return if c then c[1] else 0, if c then c[2] else 0
+        end
+    end
+    if not game.SetVehicleWindowTint and not game.GetVehicleWindowTint then
+        local tints = {}
+        function SetVehicleWindowTint(veh, tint)
+            script_only("SetVehicleWindowTint")
+            if veh ~= nil and veh ~= 0 then
+                tints[veh] = math.clamp(finite_int(tint, 0), 0, 6)
+            end
+        end
+        function GetVehicleWindowTint(veh)
+            return tints[veh] or 0
+        end
+    end
+    if not game.SetVehicleWheelType and not game.GetVehicleWheelType then
+        local wheel_types = {}
+        function SetVehicleWheelType(veh, wheel_type)
+            script_only("SetVehicleWheelType")
+            if veh ~= nil and veh ~= 0 then
+                wheel_types[veh] = math.clamp(finite_int(wheel_type, 0), 0, 12)
+            end
+        end
+        function GetVehicleWheelType(veh)
+            return wheel_types[veh] or 0
+        end
+    end
+    if not game.SetVehicleModKit and not game.SetVehicleMod and not game.GetVehicleMod and not game.GetNumVehicleMods then
+        local kits, mods = {}, {}
+        function SetVehicleModKit(veh, kit)
+            script_only("SetVehicleModKit")
+            if veh ~= nil and veh ~= 0 then kits[veh] = finite_int(kit, 0) end
+        end
+        function SetVehicleMod(veh, mod_type, mod_index)
+            script_only("SetVehicleMod")
+            if veh ~= nil and veh ~= 0 then
+                local slot = finite_int(mod_type, 0)
+                mods[veh] = mods[veh] or {}
+                mods[veh][slot] = finite_int(mod_index, -1)
+            end
+        end
+        function GetVehicleMod(veh, mod_type)
+            local m = mods[veh]
+            local slot = finite_int(mod_type, 0)
+            return if m and m[slot] ~= nil then m[slot] else -1
+        end
+        function GetNumVehicleMods() return 0 end
+    end
+    if not game.ToggleVehicleMod and not game.IsToggleModOn then
+        local toggles = {}
+        function ToggleVehicleMod(veh, mod_type, toggle)
+            script_only("ToggleVehicleMod")
+            if veh ~= nil and veh ~= 0 then
+                local slot = finite_int(mod_type, 0)
+                toggles[veh] = toggles[veh] or {}
+                toggles[veh][slot] = (toggle == true or toggle == 1)
+            end
+        end
+        function IsToggleModOn(veh, mod_type)
+            local t = toggles[veh]
+            local slot = finite_int(mod_type, 0)
+            return t ~= nil and t[slot] == true
+        end
+    end
+    if not game.SetVehicleLivery and not game.GetVehicleLivery then
+        local liveries = {}
+        function SetVehicleLivery(veh, livery)
+            script_only("SetVehicleLivery")
+            if veh ~= nil and veh ~= 0 then
+                liveries[veh] = finite_int(livery, -1)
+            end
+        end
+        function GetVehicleLivery(veh)
+            return liveries[veh] or -1
+        end
+    end
+    if not game.SetVehicleNeonLightEnabled and not game.IsVehicleNeonLightEnabled
+        and not game.SetVehicleNeonLightsColour and not game.GetVehicleNeonLightsColour then
+        local neons, neon_rgb = {}, {}
+        function SetVehicleNeonLightEnabled(veh, index, toggle)
+            script_only("SetVehicleNeonLightEnabled")
+            if veh ~= nil and veh ~= 0 then
+                local slot = math.clamp(finite_int(index, 0), 0, 3)
+                neons[veh] = neons[veh] or {}
+                neons[veh][slot] = (toggle == true or toggle == 1)
+            end
+        end
+        function IsVehicleNeonLightEnabled(veh, index)
+            local n = neons[veh]
+            local slot = math.clamp(finite_int(index, 0), 0, 3)
+            return n ~= nil and n[slot] == true
+        end
+        function SetVehicleNeonLightsColour(veh, r, g, b)
+            script_only("SetVehicleNeonLightsColour")
+            if veh ~= nil and veh ~= 0 then
+                local clamp255 = function(v) return math.clamp(finite_int(v, 255), 0, 255) end
+                neon_rgb[veh] = { clamp255(r), clamp255(g), clamp255(b) }
+            end
+        end
+        function GetVehicleNeonLightsColour(veh)
+            local c = neon_rgb[veh]
+            return if c then c[1] else 255, if c then c[2] else 0, if c then c[3] else 255
+        end
+    end
+    if not game.SetVehicleXenonLightsColor and not game.GetVehicleXenonLightsColor then
+        local xenon = {}
+        function SetVehicleXenonLightsColor(veh, color_index)
+            script_only("SetVehicleXenonLightsColor")
+            if veh ~= nil and veh ~= 0 then
+                xenon[veh] = math.clamp(finite_int(color_index, 255), -1, 255)
+            end
+        end
+        function GetVehicleXenonLightsColor(veh)
+            return if xenon[veh] ~= nil then xenon[veh] else 255
+        end
+    end
+    if not game.SetVehicleTyreSmokeColor and not game.GetVehicleTyreSmokeColor then
+        local smoke = {}
+        function SetVehicleTyreSmokeColor(veh, r, g, b)
+            script_only("SetVehicleTyreSmokeColor")
+            if veh ~= nil and veh ~= 0 then
+                local clamp255 = function(v) return math.clamp(finite_int(v, 255), 0, 255) end
+                smoke[veh] = { clamp255(r), clamp255(g), clamp255(b) }
+            end
+        end
+        function GetVehicleTyreSmokeColor(veh)
+            local c = smoke[veh]
+            return if c then c[1] else 255, if c then c[2] else 255, if c then c[3] else 255
         end
     end
 
