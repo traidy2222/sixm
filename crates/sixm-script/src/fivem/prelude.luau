@@ -2586,6 +2586,8 @@ do
         function GetVehicleDirtLevel(veh)
             return dirt[veh] or 0.0
         end
+    if not game.SetVehicleNumberPlateTextIndex then
+        function SetVehicleNumberPlateTextIndex() end
     end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
