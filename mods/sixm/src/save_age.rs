@@ -65,8 +65,9 @@ pub(super) fn save_timestamp(save: &[u8]) -> Option<u64> {
 /// Builds the position-independent stub placed in its own RWX page:
 /// - `+0x00`: [`STUB_MAGIC`]
 /// - `+0x08`: `pinned_secs: AtomicU64` (`0` = pass through to the title's clock)
-/// - `+0x10`: code that returns `pinned_secs` in `*rcx` and `rax` when nonzero,
-///   otherwise executes [`TIME_SECS_EXPECT`] and jumps to `resume`.
+/// - `+0x10`: code that returns `pinned_secs` in `rax` (and in `*rcx` unless `rcx`
+///   is null, as `time(NULL)` callers pass) when nonzero, otherwise executes
+///   [`TIME_SECS_EXPECT`] and jumps to `resume`.
 fn stub_bytes(resume: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(STUB_CODE_OFFSET + 16 + TIME_SECS_EXPECT.len() + 14);
     v.extend_from_slice(&STUB_MAGIC.to_le_bytes());
@@ -76,8 +77,10 @@ fn stub_bytes(resume: usize) -> Vec<u8> {
     v.extend_from_slice(&[0x48, 0x8B, 0x05, 0xF1, 0xFF, 0xFF, 0xFF]);
     // test rax, rax
     v.extend_from_slice(&[0x48, 0x85, 0xC0]);
-    // jz .real (+4 bytes, over mov [rcx], rax; ret)
-    v.extend_from_slice(&[0x74, 0x04]);
+    // jz .real (+9 bytes, over the pinned return below)
+    v.extend_from_slice(&[0x74, 0x09]);
+    // test rcx, rcx; jz +3 (a null `out` gets nothing written, like time(NULL))
+    v.extend_from_slice(&[0x48, 0x85, 0xC9, 0x74, 0x03]);
     // mov [rcx], rax; ret
     v.extend_from_slice(&[0x48, 0x89, 0x01, 0xC3]);
     // .real:
@@ -259,11 +262,15 @@ mod tests {
         // mov rax, [rip - 0x0f] at +0x10 (len 7 => next RIP +0x17 => 0x17 - 0x0f = 0x08).
         let disp = i32::from_le_bytes([bytes[0x13], bytes[0x14], bytes[0x15], bytes[0x16]]);
         assert_eq!(0x17_i32 + disp, STUB_PIN_OFFSET as i32);
-        // jz +4 at +0x1a (len 2 => next RIP +0x1c => +0x20, start of original bytes).
+        // jz +9 at +0x1a (len 2 => next RIP +0x1c => +0x25, start of original bytes).
         assert_eq!(bytes[0x1A], 0x74);
-        assert_eq!(0x1C + bytes[0x1B] as usize, 0x20);
-        assert_eq!(&bytes[0x20..0x20 + TIME_SECS_EXPECT.len()], &TIME_SECS_EXPECT);
-        let tail = &bytes[0x20 + TIME_SECS_EXPECT.len()..];
+        assert_eq!(0x1C + bytes[0x1B] as usize, 0x25);
+        // test rcx, rcx; jz +3 at +0x1c..+0x21 (skips the store to the ret at +0x24).
+        assert_eq!(&bytes[0x1C..0x21], &[0x48, 0x85, 0xC9, 0x74, 0x03]);
+        assert_eq!(0x21 + bytes[0x20] as usize, 0x24);
+        assert_eq!(bytes[0x24], 0xC3);
+        assert_eq!(&bytes[0x25..0x25 + TIME_SECS_EXPECT.len()], &TIME_SECS_EXPECT);
+        let tail = &bytes[0x25 + TIME_SECS_EXPECT.len()..];
         assert_eq!(&tail[0..6], &[0xFF, 0x25, 0, 0, 0, 0]);
         assert_eq!(usize::from_le_bytes(tail[6..14].try_into().unwrap()), resume);
     }
@@ -289,6 +296,8 @@ mod tests {
             let ret = f(&mut out);
             assert_eq!(out, 1_795_863_077);
             assert_eq!(ret, 1_795_863_077);
+            // time(NULL): no write, still the pinned value back.
+            assert_eq!(f(std::ptr::null_mut()), 1_795_863_077);
         }
     }
 }
