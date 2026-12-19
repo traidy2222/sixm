@@ -2780,3 +2780,12 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn get_number_of_players_counts_visible_players() {
+    let (vm, _) = vm_with("count", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "function players() return { { id = 1 }, { id = 2 } } end").unwrap();
+    });
+    vm.load_fivem("count.lua", "GOT = GetNumberOfPlayers()").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(2));
+}

@@ -778,6 +778,7 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `GetPlayerServerId` | `i` | Nonnegative index unchanged, else 0. | `GetPlayerServerId(i)` |
 | `GetPlayerFromServerId` | `id` | Visible ID, or −1 for a missing player or an id that is not a whole number from 0 (−1, text, nil). | `GetPlayerFromServerId(id)` |
 | `GetActivePlayers` | none | Visible numeric ID list including self when present. | `GetActivePlayers()` |
+| `GetNumberOfPlayers` | none | Number of visible players (`#GetActivePlayers()`). | `GetNumberOfPlayers()` |
 | `NetworkIsPlayerActive` | `i` | Boolean, player record exists. | `NetworkIsPlayerActive(i)` |
 | `GetPlayerName` | `i` | Name or literal `**Invalid**`. | `GetPlayerName(i)` |
 | `NetworkIsSessionStarted` | none | Boolean, local record exists. | `NetworkIsSessionStarted()` |
