@@ -943,6 +943,59 @@ pub fn seat_occupant(m: &Mod, vehicle: Guid, seat: i32) -> Option<Option<Guid>> 
     Some(g.is_some().then_some(g))
 }
 
+/// Why a vehicle's seats could not be bounded ([`seat_upper`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatBoundMiss {
+    /// `GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` failed or gave below `-1`.
+    Count,
+    /// It gave `-1` (no seat layout on the instance) and the model is not
+    /// loaded yet: ask again on a later scan.
+    ModelNotReady,
+    /// It gave `-1` and the model's seat count is unreadable or out of range.
+    ModelSeats,
+}
+
+/// The exclusive upper seat index to read (`-1..upper`) from the raw native
+/// answers, and whether the `-1` fallback chose it (every slot of the
+/// title's fixed seat table, see [`all_seats_empty_with`]). Never guesses
+/// an upper bound short of the real seats: a miss is an error.
+pub fn seat_upper(
+    engine_passengers: Option<i32>,
+    model_seats: impl FnOnce() -> (bool, Option<i32>),
+) -> Result<(i32, bool), SeatBoundMiss> {
+    match engine_passengers {
+        Some(p) if p >= 0 => Ok((p.min(MAX_PASSENGERS), false)),
+        Some(-1) => {
+            let (loaded, seats) = model_seats();
+            if !loaded {
+                return Err(SeatBoundMiss::ModelNotReady);
+            }
+            match seats {
+                Some(n) if (0..=i32::from(MAX_SEATS)).contains(&n) => Ok((MAX_PASSENGERS, true)),
+                _ => Err(SeatBoundMiss::ModelSeats),
+            }
+        }
+        _ => Err(SeatBoundMiss::Count),
+    }
+}
+
+/// [`seat_upper`] read live for `vehicle` (the model is read only on `-1`).
+pub fn seat_upper_of(m: &Mod, vehicle: Guid) -> Result<(i32, bool), SeatBoundMiss> {
+    let engine_passengers = m
+        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))
+        .map(|r| r.int());
+    seat_upper(engine_passengers, || {
+        let model = model_of(m, vehicle).filter(|&mo| mo != 0);
+        let loaded = model.is_some_and(|mo| {
+            m.call(n::HAS_MODEL_LOADED, &Args::new().u64(mo)).is_some_and(|r| r.bool())
+        });
+        let seats = model.filter(|_| loaded).and_then(|mo| {
+            m.call(n::GET_VEHICLE_MODEL_NUMBER_OF_SEATS, &Args::new().u64(mo)).map(|r| r.int())
+        });
+        (loaded, seats)
+    })
+}
+
 /// Decides whether all seats of a vehicle are empty from raw native answers.
 ///
 /// - Normal path (`engine_passengers` is `Some(p)` with `p >= 0`): checks seats
@@ -965,20 +1018,7 @@ pub fn all_seats_empty_with(
     model_seats: impl FnOnce() -> (bool, Option<i32>),
     mut seat: impl FnMut(i32) -> Option<Option<Guid>>,
 ) -> Option<bool> {
-    let upper = match engine_passengers {
-        Some(p) if p >= 0 => p.min(MAX_PASSENGERS),
-        Some(-1) => {
-            let (loaded, seats) = model_seats();
-            if !loaded {
-                return None;
-            }
-            match seats {
-                Some(n) if (0..=i32::from(MAX_SEATS)).contains(&n) => MAX_PASSENGERS,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
+    let (upper, _) = seat_upper(engine_passengers, model_seats).ok()?;
     let mut unknown = false;
     for s in -1..upper {
         match seat(s) {

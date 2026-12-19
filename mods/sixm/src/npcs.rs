@@ -2098,8 +2098,8 @@ fn share_seated(m: &Mod, client: &Client, player: Guid, kept: &[(u32, Guid)], se
         if world::existence(m, car) != Some(true) { continue; }
         let Some(at) = game::coords(m, car) else { continue };
         if !seen(at) { continue; }
-        let Some(count) = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
-            .and_then(|r| world::capped_passengers(r.int())) else { continue };
+        // Every slot when the car has no seat layout (a count of -1).
+        let Ok((count, _)) = world::seat_upper_of(m, car) else { continue };
         let heading = world::heading(m, car).unwrap_or(0.0);
         for seat in -1..count {
             if added >= MAX_NEW_SEATED_PER_SCAN { break; }
