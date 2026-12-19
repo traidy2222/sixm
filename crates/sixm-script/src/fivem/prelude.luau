@@ -2429,6 +2429,24 @@ do
 if game.DeleteEntity then
     if not game.DeleteVehicle then DeleteVehicle = game.DeleteEntity end
     if not game.DeletePed then DeletePed = game.DeleteEntity end
+    -- Per-resource fallback when the host has no max-speed bindings; does not limit speed in the game.
+    local max_speeds, noted = {}, false
+    if not game.SetEntityMaxSpeed and not game.GetEntityMaxSpeed then
+        function SetEntityMaxSpeed(e, speed)
+            if not noted then
+                noted = true
+                sixm_print("SetEntityMaxSpeed: sixm remembers this per resource only; entity speed is not limited in the game")
+            end
+            if e ~= nil and e ~= 0 then
+                local n = tonumber(speed)
+                n = if n and n == n then n else 0.0
+                max_speeds[e] = math.max(0.0, n)
+            end
+        end
+        function GetEntityMaxSpeed(e)
+            return max_speeds[e] or 0.0
+        end
+    end
 end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
