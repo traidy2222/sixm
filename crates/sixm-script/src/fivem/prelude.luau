@@ -1803,6 +1803,7 @@ function GetActivePlayers()
     for _, p in sixm_players() do table.insert(out, p.id) end
     return out
 end
+function GetNumberOfPlayers() return #sixm_players() end
 function NetworkIsPlayerActive(i) return who(i) ~= nil end
 function GetPlayerName(i)
     local p = who(i)
