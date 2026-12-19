@@ -2753,3 +2753,24 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn gameplay_cam_relative_heading_and_pitch_compute_signed_deltas() {
+    let (vm, _) = vm_with("camrel", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 1 end,
+                GetGameplayCamRot = function() return 15.0, 0.0, 10.0 end,
+                GetEntityHeading = function() return 350.0 end,
+                GetEntityPitch = function() return 5.0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem("camrel.lua", "GOT = { GetGameplayCamRelativeHeading(), GetGameplayCamRelativePitch() }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([20, 10]));
+}

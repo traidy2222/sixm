@@ -2373,6 +2373,20 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
         end
     end
 end
+if game.GetGameplayCamRot and game.PlayerPedId and game.GetEntityHeading then
+    function GetGameplayCamRelativeHeading()
+        local _, _, yaw = game.GetGameplayCamRot(2)
+        local heading = game.GetEntityHeading(game.PlayerPedId())
+        return ((tonumber(yaw) or 0) - (tonumber(heading) or 0) + 180) % 360 - 180
+    end
+end
+if game.GetGameplayCamRot and game.PlayerPedId and game.GetEntityPitch then
+    function GetGameplayCamRelativePitch()
+        local pitch = game.GetGameplayCamRot(2)
+        local ep = game.GetEntityPitch(game.PlayerPedId())
+        return (tonumber(pitch) or 0) - (tonumber(ep) or 0)
+    end
+end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.
     function IsPlayerPlaying(player)
