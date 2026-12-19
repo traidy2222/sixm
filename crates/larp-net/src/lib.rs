@@ -49,7 +49,7 @@ pub static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
-pub const BUILD: u32 = 195;
+pub const BUILD: u32 = 196;
 
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
@@ -2480,6 +2480,24 @@ mod tests {
         old.command("carried_barrier");
         assert!(event(&old, |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")).is_some());
         assert!(old.view().carried.is_empty());
+    }
+
+    #[test]
+    fn a_shared_person_reaches_the_others_with_its_preset() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "b", Identity::generate().unwrap()).unwrap();
+        wait_for(&a, |v| v.players.len() == 1);
+        wait_for(&b, |v| v.players.len() == 1);
+        a.send_state(PlayerState { seq: 1, ..PlayerState::default() });
+        b.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..PlayerState::default() });
+        a.share_person(ObjectKind::Ped, 7, [10.0, 0.0, 0.0], 0.0, 1, Some(0xdc7e_739b));
+        a.share(ObjectKind::Ped, 8, [12.0, 0.0, 0.0], 0.0, 2);
+        let v = wait_for(&b, |v| v.objects.len() == 2);
+        let preset = |model| v.objects.values().find(|o| o.model == model).unwrap().preset;
+        assert_eq!(preset(7), Some(0xdc7e_739b), "the person the owner shared");
+        assert_eq!(preset(8), None, "an owner without one: the game picks, as before");
+        drop(server);
     }
 
     #[test]

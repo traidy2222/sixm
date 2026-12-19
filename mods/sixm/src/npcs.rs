@@ -1939,7 +1939,9 @@ fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: In
         s.shared += 1;
         s.next_tag
     });
-    client.share(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag);
+    // Which of the model's people this is, so the others see the same person.
+    let preset = crate::outfit::preset_of(g).flatten().filter(|&k| k != 0);
+    client.share_person(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag, preset);
 }
 
 /// The candidate still has exactly its verified driver. Unreadable seats,
@@ -2214,17 +2216,21 @@ fn ghost_around(m: &Mod, car: Guid, cars: Option<&[(Guid, Vector3)]>, people: Op
         }
         Some(hangs)
     });
-    // Everyone near it: how close the closest is, and whether anyone is getting in.
+    // Everyone near it: how close the closest is, and whether anyone is getting
+    // into any vehicle. Not which one: GET_VEHICLE_PED_IS_ENTERING on other
+    // people faulted in this build (title+0x2146676, live 2026-12-19) and was
+    // blocked, which left every car unread and kept. IS_PED_GETTING_INTO_A_VEHICLE
+    // is read live elsewhere; anyone getting into anything near keeps the car.
     let near = at.zip(people).and_then(|(at, people)| {
         let mut nearest = f32::INFINITY;
-        let mut entering = false;
+        let mut boarding = Vec::new();
         for &(p, c) in people {
             let d = c.distance(at);
             if d > LOOK_AROUND { continue; }
             nearest = nearest.min(d);
-            entering |= m.call(n::GET_VEHICLE_PED_IS_ENTERING, &Args::new().guid(p).int(0))?.guid() == car;
+            boarding.push(m.call(n::IS_PED_GETTING_INTO_A_VEHICLE, &Args::new().guid(p)).map(|r| r.bool()));
         }
-        Some((nearest, entering))
+        Some((nearest, crate::ghost_cars::anyone_getting_in(boarding)?))
     });
     crate::ghost_cars::Around {
         is_car,

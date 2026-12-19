@@ -233,6 +233,98 @@ fn timers_fire_when_due() {
     assert_eq!(vm.eval("return once").unwrap(), json!(1));
 }
 
+/// Script work under the time limit: not a pass or fail.
+/// `cargo test --release -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn the_time_limit_costs_little() {
+    let (vm, _) = vm();
+    vm.load("t", "function work() local n = 0 for i = 1, 1000000 do n += i % 7 end return n end
+        local function f(x) return x + 1 end
+        function calls() local n = 0 for i = 1, 1000000 do n = f(n) end return n end").unwrap();
+    for name in ["work", "calls"] {
+        let t = Instant::now();
+        for _ in 0..5 {
+            vm.eval(&format!("return {name}()")).unwrap();
+        }
+        println!("{name}: {:6.2} ms a run", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+    }
+}
+
+/// Timers due in one tick run in the order they were set, whatever their
+/// times: one an earlier call clears still runs that once, one set during
+/// the tick waits for the next, and a cleared timer never runs.
+#[test]
+fn due_timers_run_in_order_and_cleared_ones_never() {
+    let (vm, _) = vm();
+    vm.load(
+        "t",
+        "order = {}
+         local b
+         local far = set_timeout(60000, function() table.insert(order, 'far') end)
+         set_timeout(5, function()
+             table.insert(order, 'a')
+             clear_timer(b)
+             clear_timer(iv)
+             set_timeout(0, function() table.insert(order, 'later') end)
+         end)
+         b = set_timeout(0, function() table.insert(order, 'b') end)
+         iv = set_interval(1, function() table.insert(order, 'iv') end)
+         local gone = set_timeout(0, function() table.insert(order, 'gone') end)
+         clear_timer(gone)
+         clear_timer(far)",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(vm.tick().is_empty());
+    assert_eq!(vm.eval("return order").unwrap(), json!(["a", "b", "iv"]));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(vm.tick().is_empty());
+    }
+    assert_eq!(vm.eval("return order").unwrap(), json!(["a", "b", "iv", "later"]));
+}
+
+/// Waiting timers cost a tick nothing: only those due are looked at.
+/// Not a pass or fail: `cargo test --release -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn waiting_timers_cost_a_tick_nothing() {
+    for waiting in [0, 200, 1000] {
+        let (vm, _) = vm();
+        vm.load("t", &format!("for i = 1, {waiting} do set_timeout(60000, function() end) end set_interval(0, function() end)")).unwrap();
+        let t = Instant::now();
+        for _ in 0..1000 {
+            vm.tick();
+        }
+        println!("{waiting:5} waiting: {:6.2} us a tick", t.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// A VM counts the time its scripts run, a nested call once, and a load
+/// is that time per second over its window.
+#[test]
+fn script_time_is_counted_once_and_given_per_second() {
+    let (vm, _) = vm();
+    assert_eq!(vm.busy(), Duration::ZERO);
+    vm.load("t", "function spin(ms) local until_ = os.clock() + ms / 1000 while os.clock() < until_ do end end on('go', function() spin(30) end)").unwrap();
+    let before = vm.busy();
+    vm.eval("spin(20) fire('go') return 1").ok();
+    vm.fire("go", &[]);
+    let spent = vm.busy() - before;
+    assert!(spent >= Duration::from_millis(45), "{spent:?}");
+    assert!(spent < Duration::from_millis(400), "a nested call counts once: {spent:?}");
+
+    let start = Instant::now();
+    let mut load = Load { at: start, busy: Duration::ZERO, per_second: None };
+    load.sample_at(Duration::from_millis(10), start + Duration::from_secs(1));
+    assert_eq!(load.per_second(), None, "not before a window");
+    load.sample_at(Duration::from_millis(40), start + Duration::from_secs(4));
+    assert_eq!(load.per_second(), Some(Duration::from_millis(10)));
+    load.sample_at(Duration::from_millis(40), start + Duration::from_secs(6));
+    assert_eq!(load.per_second(), Some(Duration::ZERO), "an idle window");
+}
+
 #[test]
 fn hosts_add_functions() {
     let (vm, _) = vm();
