@@ -272,6 +272,12 @@ struct Shared {
     placed_clothes: BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
     placed_dressed: BTreeMap<String, std::time::Instant>,
     placed_changed: BTreeMap<String, std::time::Instant>,
+    /// What each placed person does beyond standing, in its order (a
+    /// resource's `scenario`; the server's people's, as it said).
+    placed_extras: BTreeMap<String, Vec<crate::server_npcs::Extras>>,
+    /// The words of the game's interaction on each placed person, in its
+    /// order: the server's people's only.
+    placed_prompts: BTreeMap<String, Vec<Option<String>>>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
     race_ghost: Option<bool>,
@@ -439,6 +445,7 @@ impl Shared {
         self.placed_clothes.remove(owner);
         self.placed_dressed.remove(owner);
         self.placed_states.remove(owner);
+        self.placed_extras.remove(owner);
     }
 
     /// How many people the resources other than `owner` ask for.
@@ -797,6 +804,7 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
     vm.function("peds", "place", move |_, list: Table| {
         let want = org::parse_placed(&list)?;
         let clothes = placed_clothes(&list)?;
+        let extras = placed_extras(&list)?;
         if !supported {
             return Ok((false, Some("this build cannot place people")));
         }
@@ -807,6 +815,8 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             // Facing another way: turned where they stand, as often as asked.
             if let Some(old) = sh.placed_peds.get_mut(&owner) {
                 *old = want;
+                // What they do: as often as asked, as a turn.
+                sh.placed_extras.insert(owner.clone(), extras);
             }
             // The same people: only what they wear may have changed. They
             // are dressed again, not made again, a few times a second at most.
@@ -835,9 +845,11 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
         if want.is_empty() {
             sh.placed_peds.remove(&owner);
             sh.placed_clothes.remove(&owner);
+            sh.placed_extras.remove(&owner);
         } else {
             sh.placed_peds.insert(owner.clone(), want);
             sh.placed_clothes.insert(owner.clone(), clothes);
+            sh.placed_extras.insert(owner.clone(), extras);
         }
         Ok((true, None))
     })?;
@@ -880,8 +892,32 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
         let mut sh = shared.borrow_mut();
         sh.placed_peds.remove(&owner);
         sh.placed_clothes.remove(&owner);
+        sh.placed_extras.remove(&owner);
         Ok(true)
     })
+}
+
+/// What each person in a `peds.place` list does beyond standing, in its
+/// order: its `scenario`, a hash ([`crate::server_npcs::scenario_text`]).
+fn placed_extras(list: &Table) -> mlua::Result<Vec<crate::server_npcs::Extras>> {
+    let mut out = Vec::new();
+    for person in list.sequence_values::<Table>() {
+        let scenario = match person?.get::<Value>("scenario")? {
+            Value::Nil => None,
+            Value::String(s) => Some(crate::server_npcs::scenario_text(&s.to_str()?)),
+            Value::Integer(n) => Some(crate::server_npcs::scenario_number(n as f64)),
+            Value::Number(n) => Some(crate::server_npcs::scenario_number(n)),
+            _ => Some(None),
+        };
+        if scenario == Some(None) {
+            return Err(mlua::Error::runtime("peds.place: a scenario is its hash, 1 to 8 hex digits or a whole number"));
+        }
+        out.push(crate::server_npcs::Extras { scenario: scenario.flatten(), ..crate::server_npcs::Extras::PLACED });
+        if out.len() > crate::race_organizers::PER_RESOURCE {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// The clothes of each person in a `peds.place` list, in its order: none for
@@ -2116,6 +2152,10 @@ struct Runtime {
     race_organizers: crate::race_organizers::Organizers,
     /// The people the other resources placed, a set for each.
     placed_peds: crate::race_organizers::Placed,
+    /// The server's people near the player, as last stood, and what was
+    /// done on each placed person beyond standing.
+    server_near: crate::server_npcs::Near,
+    placed_done: crate::server_npcs::Applied,
     /// Whether the looks the FasterMP before this one left were taken over.
     looks_adopted: bool,
     /// The game prompt shown for the race resource (handle, words), and how
@@ -2552,6 +2592,18 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         for line in rt.shared.borrow_mut().marks_refused.take() {
             m.log(&line);
         }
+        // The server's people near the player: one more set of placed people.
+        // Kept as they are while the player's place can't be read.
+        if crate::server_npcs::count() == 0 {
+            rt.server_near = crate::server_npcs::Near::default();
+        } else if let Some(me) = larp_mod_api::game::player_ped(m).and_then(|p| larp_mod_api::game::coords(m, p)) {
+            rt.server_near = crate::server_npcs::near([me.x, me.y, me.z]);
+        }
+        {
+            let mut s = rt.shared.borrow_mut();
+            let s = &mut *s;
+            crate::server_npcs::feed(&rt.server_near, &mut s.placed_peds, &mut s.placed_clothes, &mut s.placed_prompts, &mut s.placed_extras);
+        }
         {
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
@@ -2581,9 +2633,25 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             rt.markers.step(m, &s.markers);
             crate::script_lights::step(m, s.view.as_deref(), &s.lights);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
-            let running = |owner: &str| rt.running.contains_key(owner);
-            rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, running);
+            let running = |owner: &str| owner == crate::server_npcs::OWNER || rt.running.contains_key(owner);
+            rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, &s.placed_prompts, running);
             crate::skin::people_asking(rt.race_organizers.asking() || rt.placed_peds.asking());
+            // What each placed person does beyond standing.
+            let here: Vec<_> = s
+                .placed_extras
+                .iter()
+                .flat_map(|(owner, extras)| {
+                    rt.placed_peds.held_of(owner).into_iter().filter_map(|(i, ped)| Some((ped, *extras.get(i)?)))
+                })
+                .collect();
+            rt.placed_done.tick(m, &here);
+        }
+        // A press on one of the server's people goes to the server.
+        if let Some(i) = rt.placed_peds.take_pressed(crate::server_npcs::OWNER)
+            && let Some(&id) = rt.server_near.ids.get(i)
+        {
+            m.log(&format!("people: the server's person {id} pressed"));
+            rt.shared.borrow_mut().out.push(Out::Emit(crate::server_npcs::PRESS.to_owned(), vec![Json::from(id)]));
         }
         let looks = rt.placed_peds.looks(crate::outfit::preset_of);
         let states = rt.placed_peds.states();
@@ -2744,6 +2812,12 @@ fn stop_all(m: &Mod) {
         rt.shared.borrow_mut().lights.release_all();
         rt.markers.clear(m);
         rt.race_organizers.clear(m);
+        rt.server_near = Default::default();
+        {
+            let mut s = rt.shared.borrow_mut();
+            let s = &mut *s;
+            crate::server_npcs::feed(&rt.server_near, &mut s.placed_peds, &mut s.placed_clothes, &mut s.placed_prompts, &mut s.placed_extras);
+        }
         rt.placed_peds.clear(m);
         rt.race_car.clear(m);
         rt.shared.borrow_mut().seat.clear();
@@ -2798,7 +2872,7 @@ pub fn unload(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.map_marks.map_report(), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
+    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | Server people: known {} near {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.map_marks.map_report(), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), crate::server_npcs::count(), rt.server_near.ids.len(), rt.race_car.report(), rt.map_numbers.report()))
 }
 
 pub fn report() -> String {

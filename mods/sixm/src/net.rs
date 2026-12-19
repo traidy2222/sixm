@@ -1371,6 +1371,10 @@ pub fn tick(m: &Mod) {
                 // The server may keep story players and free roam apart.
                 let story = crate::story::active(m);
                 client.emit("sixm:mode", vec![story.into()]);
+                // This game stands the server's people (`npc.create` there),
+                // told them afresh on each connection.
+                crate::server_npcs::clear();
+                client.emit(crate::server_npcs::READY, Vec::new());
                 // Welcome can still contain free roam peers until the server moves us.
                 story_notice = story.then(Instant::now);
                 crate::stats::event(format!("ev=join build={}{} runner={} update={}", crate::update::BUILD, crate::update::TEST_BUILD.map(|t| format!(" test={t}")).unwrap_or_default(), crate::stats::runner(), crate::update::health(m)));
@@ -1429,6 +1433,7 @@ pub fn tick(m: &Mod) {
                 crate::voice::set_radio2_armed(second);
             }
             if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
+                crate::server_npcs::clear();
                 crate::voice::set_radio_armed(false);
                 crate::voice::set_radio2_armed(false);
                 crate::server_radio::reset();
@@ -1449,6 +1454,13 @@ pub fn tick(m: &Mod) {
                 // but not with the player's reports off.
                 let id = args.first().and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string()))).unwrap_or_default();
                 let _ = send_flight(m, &format!("bug{id}"), crate::recorder::current(), "bug");
+            }
+            // The server's own: resources never hear it.
+            if let Event::Script { name, args } = &e
+                && name == crate::server_npcs::EVENT
+            {
+                crate::server_npcs::apply(args);
+                continue;
             }
             if let Event::Script { name, args } = &e
                 && name == "sixm:doors1"

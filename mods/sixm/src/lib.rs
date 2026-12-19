@@ -227,6 +227,7 @@ mod tailor;
 mod takeoff;
 mod things;
 mod held;
+mod server_npcs;
 mod titlecrash;
 mod scene;
 #[cfg(windows)]

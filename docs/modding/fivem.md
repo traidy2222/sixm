@@ -99,7 +99,9 @@ FiveM's don't have.
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |
 | `GiveWeaponToPed` | `give_weapon(id, name)` on the server, with the bundled weapons resource |
 | `AddBlipForCoord` | works as a point on the map, with its limits ([reference](reference.md#client-game-queries)): FiveM's sprite numbers and colours are not translated. The usual set-up calls (`SetBlipDisplay`, `SetBlipAsShortRange`, the name commands) go through, `GetBlipInfoIdCoord` reads its place back, and `SetBlipRoute` puts the waypoint on it until the route is turned off, the blip removed or the resource stops (`map.route`) |
-| `SetPedComponentVariation`, `CreatePed`, `CreateObject` | nothing yet |
+| `CreatePed` on the server (shopkeepers, job givers, guards), with `SetEntityInvincible`, `FreezeEntityPosition`, `SetBlockingOfNonTemporaryEvents`, `TaskStartScenarioInPlace`, `SetEntityHeading`, `DeletePed`/`DeleteEntity`, `DoesEntityExist` | works: `npc.create` stands the person in every game of the zone (`SetEntityRoutingBucket` moves it), held still, unhurt and never reacting to the world unless told otherwise; the calls change it there. Give it a model of this game (a name from the bundled ped list with `GetHashKey`, or its hex). For ox_target/qb-target style "press E on the clerk", `npc.create({..., interact = "Talk"})` and `on("npc_interact", ...)` instead ([reference](reference.md#server)). A scenario is played by FiveM's hash of its name, which this game's scenarios may not have |
+| `CreatePed` in the game (not networked) | works for this screen alone: the resource's `peds.place` list, at most 16; the same calls change it. The game's own functions don't know its handle ([reference](reference.md#server-players)) |
+| `SetPedComponentVariation`, `CreateObject` | nothing yet |
 
 **Models are different.** This is another game: `sultan` isn't in it, and
 hashes are 64 bits. Take one from the [`car`](../../apps/sixm-server/resources/car/server.luau)

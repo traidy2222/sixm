@@ -394,6 +394,12 @@ fn distance(a: [f32; 3], b: Vector3) -> f32 {
 
 impl Organizers {
     pub(crate) fn tick(&mut self, m: &Mod, enabled: bool, want: &[Want], words: Option<&str>) {
+        self.tick_with(m, enabled, want, &|_| words);
+    }
+
+    /// The same, with the words of each one's interaction by its place in
+    /// `want` (none, no interaction).
+    pub(crate) fn tick_with<'w>(&mut self, m: &Mod, enabled: bool, want: &[Want], words: &dyn Fn(usize) -> Option<&'w str>) {
         if !enabled {
             self.clear(m);
             self.orphans(m);
@@ -675,10 +681,11 @@ impl Organizers {
         }
     }
 
-    /// Each held organizer's interaction, with these words (none without);
+    /// Each held organizer's interaction, with its words (none without);
     /// made again when the game drops it; a press noted once.
-    fn prompts(&mut self, m: &Mod, words: Option<&str>) {
+    fn prompts<'w>(&mut self, m: &Mod, words: &dyn Fn(usize) -> Option<&'w str>) {
         for (i, o) in self.list.iter_mut().enumerate() {
+            let words = words(i);
             let ped = match o.state {
                 State::Here { ped, held: true, .. } => Some(ped),
                 _ => None,
@@ -1081,6 +1088,7 @@ impl Placed {
         race: &Organizers,
         wants: &BTreeMap<String, Vec<Want>>,
         clothes: &BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
+        prompts: &BTreeMap<String, Vec<Option<String>>>,
         running: impl Fn(&str) -> bool,
     ) {
         for owner in wants.keys() {
@@ -1098,9 +1106,10 @@ impl Placed {
             let looks = clothes.get(&owner).map(Vec::as_slice).unwrap_or(&[]);
             let want = as_made(asked, looks, self.fallen.entry(owner.clone()).or_default());
             let enabled = running(&owner) && !want.is_empty();
+            let words = prompts.get(&owner);
             if let Some(set) = self.by_owner.get_mut(&owner) {
                 set.see(others);
-                set.tick(m, enabled, &want, None);
+                set.tick_with(m, enabled, &want, &|i| words.and_then(|w| w.get(i)?.as_deref()));
             }
             made.insert(owner, want);
         }
@@ -1141,6 +1150,26 @@ impl Placed {
             keep
         });
         crate::outfit::set_placed(here);
+    }
+
+    /// The person of `owner`'s set (its place in the list asked for) whose
+    /// interaction was pressed since the last call.
+    pub(crate) fn take_pressed(&mut self, owner: &str) -> Option<usize> {
+        self.by_owner.get_mut(owner)?.take_pressed()
+    }
+
+    /// Each of `owner`'s people standing and held, in sight, by its place in
+    /// the list asked for.
+    pub(crate) fn held_of(&self, owner: &str) -> Vec<(usize, Guid)> {
+        let Some(set) = self.by_owner.get(owner) else { return Vec::new() };
+        set.list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| match o.state {
+                State::Here { ped, held: true, .. } if !set.veiled(ped) => Some((i, ped)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// How each person every resource placed is doing, in the order it asked

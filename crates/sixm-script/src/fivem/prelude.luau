@@ -1566,6 +1566,119 @@ if SIDE_SERVER then
         local w = p and raw_type(p.weapon) == "string" and tonumber(p.weapon, 16)
         return w or 0
     end
+    -- People the server stands for every game (`npc`): FiveM's server-made
+    -- peds. Their handle is NPC + the id `npc.create` gave.
+    local sixm_npc = if raw_type(npc) == "table" then npc else nil
+    if sixm_npc then
+        local NPC = 0x20000000
+        local npc_said = {}
+        local function say_once(what, why)
+            if npc_said[what .. why] then return end
+            npc_said[what .. why] = true
+            sixm_print(`{what}: {why}`)
+        end
+        local function npc_id(e)
+            return if raw_type(e) == "number" and e > NPC and e < VEHICLE and e % 1 == 0 then e - NPC else nil
+        end
+        local function npc_of(e)
+            local id = npc_id(e)
+            return if id then sixm_npc.get(id) else nil
+        end
+        local function change(what, e, t)
+            local id = npc_id(e)
+            if not id then return false end
+            local ok, done, why = pcall(sixm_npc.set, id, t)
+            if not ok then say_once(what, tostring(done)) elseif not done and why then say_once(what, why) end
+            return true
+        end
+        -- A model as sixm names it: FiveM's number for a listed name, or text.
+        local function model_of(m)
+            if raw_type(m) == "number" then return host.ped_model(m) end
+            return if raw_type(m) == "string" then host.ped_model(m) or m else nil
+        end
+        function CreatePed(_, model, x, y, z, heading)
+            local m = model_of(model)
+            if not m then
+                say_once("CreatePed", "a model is the hex of one of this game's, or a name from the peds list")
+                return 0
+            end
+            local ok, id, why = pcall(sixm_npc.create, {
+                model = m, x = tonumber(x) or 0, y = tonumber(y) or 0, z = tonumber(z) or 0, heading = tonumber(heading) or 0,
+            })
+            if ok and id then return NPC + id end
+            say_once("CreatePed", if ok then tostring(why) else tostring(id))
+            return 0
+        end
+        local function delete(e)
+            local id = npc_id(e)
+            if id then sixm_npc.remove(id) end
+            return id ~= nil
+        end
+        function DeletePed(e) delete(e) end
+        local delete_entity = DeleteEntity
+        function DeleteEntity(e)
+            if not delete(e) then delete_entity(e) end
+        end
+        local exists, coords, kind, heading_of, all_peds = DoesEntityExist, GetEntityCoords, GetEntityType, GetEntityHeading, GetAllPeds
+        function DoesEntityExist(e) return npc_of(e) ~= nil or exists(e) end
+        function GetEntityCoords(e)
+            local n = npc_of(e)
+            return if n then vector3(n.x, n.y, n.z) else coords(e)
+        end
+        function GetEntityType(e) return if npc_of(e) then 1 else kind(e) end
+        function GetEntityHeading(e)
+            local n = npc_of(e)
+            return if n then n.heading + 0.0 else heading_of(e)
+        end
+        function GetAllPeds()
+            local out = all_peds()
+            for _, n in sixm_npc.list() do table.insert(out, NPC + n.id) end
+            return out
+        end
+        local is_ped = IsEntityAPed
+        function IsEntityAPed(e) return npc_of(e) ~= nil or (is_ped ~= nil and is_ped(e)) end
+        local function on(v) return v == true or v == 1 end
+        function SetEntityInvincible(e, yes) change("SetEntityInvincible", e, { invincible = on(yes) }) end
+        function FreezeEntityPosition(e, frozen) change("FreezeEntityPosition", e, { frozen = on(frozen) }) end
+        -- sixm's people never react to the world: nothing to change.
+        function SetBlockingOfNonTemporaryEvents() end
+        function SetPedKeepTask() end
+        function SetEntityHeading(e, h)
+            local n = tonumber(h)
+            if n then change("SetEntityHeading", e, { heading = n % 360 }) end
+        end
+        local set_coords = SetEntityCoords
+        function SetEntityCoords(e, x, y, z, ...)
+            if not change("SetEntityCoords", e, { x = tonumber(x) or 0, y = tonumber(y) or 0, z = tonumber(z) or 0 }) and set_coords then
+                set_coords(e, x, y, z, ...)
+            end
+        end
+        -- FiveM names a scenario; this game plays one by its hash: the
+        -- name's hash, which this game's scenarios may not have.
+        local function scenario_of(name)
+            if raw_type(name) == "number" then return name % 0x100000000 end
+            return joaat(tostring(name)) % 0x100000000
+        end
+        function TaskStartScenarioInPlace(e, name)
+            change("TaskStartScenarioInPlace", e, { scenario = scenario_of(name) })
+        end
+        function ClearPedTasks(e) change("ClearPedTasks", e, { scenario = false }) end
+        function ClearPedTasksImmediately(e) change("ClearPedTasksImmediately", e, { scenario = false }) end
+        local set_bucket, get_bucket = SetEntityRoutingBucket, GetEntityRoutingBucket
+        function SetEntityRoutingBucket(e, n)
+            if npc_id(e) then
+                local b = bucket(n, "SetEntityRoutingBucket")
+                change("SetEntityRoutingBucket", e, { zone = b })
+            else
+                set_bucket(e, n)
+            end
+        end
+        function GetEntityRoutingBucket(e)
+            local n = npc_of(e)
+            return if n then n.zone or 0 else get_bucket(e)
+        end
+    end
+
     -- Every resource's commands on this server, as FiveM lists them.
     if host.commands then
         function GetRegisteredCommands()
@@ -3380,6 +3493,159 @@ do
                     end
                 end
                 return remove(blip)
+            end
+        end
+    end
+end
+
+-- FiveM's peds made in the game (`CreatePed` with no network, as FiveM's own
+-- are for that screen alone): this resource's `peds.place` list, sent once a
+-- frame with all of the frame's changes. Their handle is LOCAL_PED + a number
+-- of the resource's; the game's own functions don't know it.
+do
+    local sixm_peds = if raw_type(peds) == "table" then peds else nil
+    if sixm_peds and sixm_peds.place then
+        local LOCAL_PED = 0x7F000000
+        local mine, order, last = {}, {}, 0
+        local queued, said = false, {}
+        local function say_once(what, why)
+            if said[what .. why] then return end
+            said[what .. why] = true
+            sixm_print(`{what}: {why}`)
+        end
+        local function flush()
+            queued = false
+            local list = {}
+            for _, h in order do
+                local p = mine[h]
+                list[#list + 1] = { x = p.x, y = p.y, z = p.z, heading = p.heading, model = p.model, scenario = p.scenario }
+            end
+            local ok, done, why
+            if #list == 0 then
+                ok, done = pcall(sixm_peds.clear)
+            else
+                ok, done, why = pcall(sixm_peds.place, list)
+            end
+            if not ok then
+                say_once("CreatePed", tostring(done))
+            elseif not done then
+                -- Changed too often: the list as it is then, a second later.
+                if why and tostring(why):find("second") then
+                    queued = true
+                    set_timeout(1000, flush)
+                elseif why then
+                    say_once("CreatePed", tostring(why))
+                end
+            end
+        end
+        local function changed()
+            if queued then return end
+            queued = true
+            set_timeout(0, flush)
+        end
+        local function local_ped(e) return if raw_type(e) == "number" then mine[e] else nil end
+        local function model_of(m)
+            if raw_type(m) == "number" then return host.ped_model(m) end
+            return if raw_type(m) == "string" then host.ped_model(m) else nil
+        end
+        local create = CreatePed
+        function CreatePed(kind, model, x, y, z, heading, network, ...)
+            local m = model_of(model)
+            if not m then
+                if create then return create(kind, model, x, y, z, heading, network, ...) end
+                say_once("CreatePed", "a model is the hex of one of this game's, or a name from the peds list")
+                return 0
+            end
+            if #order >= 16 then
+                say_once("CreatePed", "a resource stands at most 16 people in the game")
+                return 0
+            end
+            last += 1
+            local h = LOCAL_PED + last
+            mine[h] = { x = tonumber(x) or 0, y = tonumber(y) or 0, z = tonumber(z) or 0, heading = (tonumber(heading) or 0) % 360, model = m }
+            table.insert(order, h)
+            changed()
+            return h
+        end
+        local function remove(e)
+            if not local_ped(e) then return false end
+            mine[e] = nil
+            local i = table.find(order, e)
+            if i then table.remove(order, i) end
+            changed()
+            return true
+        end
+        local delete_ped, delete_entity = DeletePed, DeleteEntity
+        function DeletePed(e)
+            if not remove(e) and delete_ped then delete_ped(e) end
+        end
+        function DeleteEntity(e)
+            if not remove(e) and delete_entity then delete_entity(e) end
+        end
+        local exists = DoesEntityExist
+        function DoesEntityExist(e)
+            if local_ped(e) then return true end
+            return if exists then exists(e) else false
+        end
+        local coords = GetEntityCoords
+        function GetEntityCoords(e, ...)
+            local p = local_ped(e)
+            if p then return vector3(p.x, p.y, p.z) end
+            return if coords then coords(e, ...) else vector3(0, 0, 0)
+        end
+        local heading_of = GetEntityHeading
+        function GetEntityHeading(e, ...)
+            local p = local_ped(e)
+            if p then return p.heading + 0.0 end
+            return if heading_of then heading_of(e, ...) else 0.0
+        end
+        local face = SetEntityHeading
+        function SetEntityHeading(e, h, ...)
+            local p = local_ped(e)
+            if not p then
+                if face then face(e, h, ...) end
+                return
+            end
+            local n = tonumber(h)
+            if n then
+                p.heading = n % 360
+                changed()
+            end
+        end
+        -- Placed people are held still, unhurt and deaf to the world already.
+        for _, name in { "FreezeEntityPosition", "SetEntityInvincible", "SetBlockingOfNonTemporaryEvents", "SetPedKeepTask",
+                "SetEntityAsMissionEntity", "SetPedCanRagdoll", "SetPedFleeAttributes", "SetPedCombatAttributes" } do
+            local before = host.env[name]
+            host.env[name] = function(e, ...)
+                if local_ped(e) then return end
+                if before then return before(e, ...) end
+            end
+        end
+        -- FiveM names a scenario; this game plays one by its hash: the
+        -- name's hash, which this game's scenarios may not have.
+        local start = TaskStartScenarioInPlace
+        function TaskStartScenarioInPlace(e, name, ...)
+            local p = local_ped(e)
+            if not p then
+                if start then start(e, name, ...) end
+                return
+            end
+            local hash = if raw_type(name) == "number" then name % 0x100000000 else joaat(tostring(name)) % 0x100000000
+            p.scenario = string.format("%08x", hash)
+            changed()
+        end
+        for _, name in { "ClearPedTasks", "ClearPedTasksImmediately" } do
+            local before = host.env[name]
+            host.env[name] = function(e, ...)
+                local p = local_ped(e)
+                if not p then
+                    if before then return before(e, ...) end
+                    return
+                end
+                if p.scenario then
+                    p.scenario = nil
+                    changed()
+                end
             end
         end
     end
