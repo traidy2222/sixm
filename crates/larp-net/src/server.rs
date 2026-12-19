@@ -539,6 +539,9 @@ struct Peer {
     /// What their last state said besides where they were.
     said: Option<Said>,
     mod_bits: u32,
+    /// Negotiated `mod_v2` capability bits (unused until the first real `mod_v2` feature).
+    #[allow(dead_code)]
+    mod_bits_v2: u32,
     /// The FasterMP build the game said it is (none: one older than that hello field).
     build: Option<u32>,
     // At most one receipt per victim. Replaced with the connection.
@@ -711,6 +714,24 @@ impl RadioTell {
 }
 
 impl Peer {
+    /// Negotiated capability bits across all capability words.
+    #[allow(dead_code)]
+    fn caps(&self) -> crate::world::Caps {
+        crate::world::Caps::new(self.mod_bits, self.mod_bits_v2)
+    }
+
+    /// Whether this peer negotiated `bit` in `mod_v1`.
+    #[allow(dead_code)]
+    fn has_mod_v1(&self, bit: u32) -> bool {
+        self.mod_bits & bit != 0
+    }
+
+    /// Whether this peer negotiated `bit` in `mod_v2`.
+    #[allow(dead_code)]
+    fn has_mod_v2(&self, bit: u32) -> bool {
+        self.mod_bits_v2 & bit != 0
+    }
+
     /// Tells a player who takes radio voice frames ([`crate::world::RADIO_VOICE`],
     /// [`crate::world::RADIO2_VOICE`]) whether they are on a radio channel for each
     /// key now, if they are not told so yet. A game from before the second key reads
@@ -4660,7 +4681,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     };
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
-    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer, client }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
+    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, mod_v2, things, fluxer, client }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
         return Err(Error::Protocol("no hello".into()));
     };
     let key = key.to_ascii_lowercase();
@@ -4698,10 +4719,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         n
     };
     let required = hub(&shared).fluxer.clone().filter(|o| o.required);
+    let offered_caps = crate::world::Caps::from_wire(mod_v1, mod_v2);
+    let pre_caps = crate::world::accepted_caps(offered_caps);
     // Files are offered only to a game that offered to take them.
-    let streams = crate::world::accepted(mod_v1).is_some_and(|b| b & crate::world::STREAM_FILES != 0);
+    let streams = pre_caps.has_v1(crate::world::STREAM_FILES);
     // FasterMP's own sounds only to a game that said it uses them.
-    let takes = crate::streams::Takes::of(crate::world::accepted(mod_v1).unwrap_or(0));
+    let takes = crate::streams::Takes::of(pre_caps.v1);
     let store = hub(&shared).streams.clone();
     let offer = store.offer(streams, takes);
     let catalogue = offer.as_ref().map(|o| o.json.clone());
@@ -4820,10 +4843,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         let count = others.len() + 1;
         let zone_world = h.world_for_zone(zone, h.world_now());
-        let bits = welcome_bits(mod_v1, zone_world.effective_wanted(), h.compact_voice);
-        let resources = h.resources.keys().filter_map(|n| bundle_for(&h, n, bits.unwrap_or(0))).map(Bundle::reference).collect::<Vec<_>>();
+        let caps = welcome_caps(offered_caps, zone_world.effective_wanted(), h.compact_voice);
+        let bits = caps.v1_wire();
+        let resources = h.resources.keys().filter_map(|n| bundle_for(&h, n, caps.v1)).map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
-        let pack_notices = if bits.unwrap_or(0) & crate::world::LARGE_MODEL_PACKS == 0 {
+        let pack_notices = if !caps.has_v1(crate::world::LARGE_MODEL_PACKS) {
             h.needs_large_model_packs.iter().map(|name| pack_notice(name)).collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -4831,8 +4855,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
-            id: next_id, players: others, world: world_for_peer(zone_world, bits.unwrap_or(0)),
-            objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
+            id: next_id, players: others, world: world_for_peer(zone_world, caps.v1),
+            objects: Vec::new(), resources, street_session, things, mod_v1: bits, mod_v2: caps.v2_wire(), vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
             discord: h.discord,
         };
@@ -4923,7 +4947,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
             said: None,
-            mod_bits: bits.unwrap_or(0),
+            mod_bits: caps.v1,
+            mod_bits_v2: caps.v2,
             build,
             shove_due: None,
             mod_view: 1,
@@ -5987,15 +6012,20 @@ fn carries(bits: u32) -> bool {
     bits & crate::world::CARRIED_WEAPONS != 0
 }
 
+fn welcome_caps(offered: crate::world::Caps, wanted: bool, compact_voice: bool) -> crate::world::Caps {
+    let mut caps = crate::world::accepted_caps(offered);
+    if !wanted && !caps.has_v1(crate::world::WANTED) {
+        caps.v1 &= !crate::world::SHARED_WANTED;
+    }
+    if !compact_voice {
+        caps.v1 &= !crate::world::COMPACT_VOICE;
+    }
+    caps
+}
+
+#[cfg(test)]
 fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
-    let bits = crate::world::accepted(offered)?;
-    let bits = if wanted || bits & crate::world::WANTED != 0 {
-        bits
-    } else {
-        bits & !crate::world::SHARED_WANTED
-    };
-    let bits = if compact_voice { bits } else { bits & !crate::world::COMPACT_VOICE };
-    (bits != 0).then_some(bits)
+    welcome_caps(crate::world::Caps::from_wire(offered, None), wanted, compact_voice).v1_wire()
 }
 
 /// The zone a connection starts in: the one a still-held connection with the
@@ -6118,6 +6148,23 @@ fn a_server_without_compact_voice_leaves_it_out() {
 }
 
 #[test]
+fn welcome_caps_ignores_unknown_mod_v2_and_keeps_old_clients_empty() {
+    use crate::world::Caps;
+    let old_client = Caps::from_wire(crate::world::offer(), None);
+    let old_out = welcome_caps(old_client, true, true);
+    assert_eq!(old_out.v1_wire(), crate::world::offer());
+    assert_eq!(old_out.v2_wire(), None);
+
+    let zero_client = Caps::from_wire(crate::world::offer(), Some(0));
+    assert_eq!(welcome_caps(zero_client, true, true).v2_wire(), None);
+
+    let unknown_client = Caps::from_wire(crate::world::offer(), Some(u32::MAX));
+    let unknown_out = welcome_caps(unknown_client, true, true);
+    assert_eq!(unknown_out.v1_wire(), crate::world::offer());
+    assert_eq!(unknown_out.v2_wire(), None);
+}
+
+#[test]
 fn build_policy_covers_missing_old_equal_newer_and_off() {
     let policy = BuildPolicy::default();
     assert!(!policy.refuse);
@@ -6155,7 +6202,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
     let envelope = |objects| ServerMsg::Welcome {
         console: Some(crate::proto::console::ALL),
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
-        world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
+        world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), mod_v2: None, vehicle_looks: Some(true),
         same_build: None, discord: None,
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
@@ -6400,7 +6447,7 @@ mod car_looks_tests {
         assert!(!upload.parts_complete);
         let mut hello = ServerMsg::Welcome { console: None, id: 3, players: vec![], world: World::default(),
             objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
-            mod_v1: None, vehicle_looks: Some(true), same_build: None, discord: None };
+            mod_v1: None, mod_v2: None, vehicle_looks: Some(true), same_build: None, discord: None };
         project_looks(&mut hello, old);
         let ServerMsg::Welcome { objects, .. } = hello else { panic!() };
         assert_eq!(objects[0].looks.as_ref(), Some(&upload));

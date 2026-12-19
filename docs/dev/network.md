@@ -12,6 +12,15 @@ At `04cd9e74`, [proto.rs](../../crates/larp-net/src/proto.rs) defines **protocol
 4. `Challenge` carries a fresh nonce. `Proof` signs it; the server verifies against the claimed public key. Use the key for continuity, not the display name. The server can recognise a returning key within its lifetime.
 5. `Welcome` establishes the ID, visible players, world, initial objects, resource references and negotiated feature data. `fill_welcome` queues excess objects as subsequent reliable updates. Do not assume the first snapshot is the complete object set.
 
+## Capabilities
+
+Optional features are negotiated without changing the protocol version via two 32-bit bitfields in `Hello` and `Welcome`, defined in [world.rs](../../crates/larp-net/src/world.rs):
+
+- `mod_v1` is **full**: do not add new features or renumber existing constants.
+- `mod_v2` carries new optional features. It is omitted from the JSON when absent or zero, and absent is treated as zero, so peers that offer no `mod_v2` features exchange the same handshake bytes as before.
+- Write every new bit as `1 << N`, reserve bits for unmerged work in `CLAIMED_V2` (currently `1 << 0` for area population, not yet used), add the constant to `FEATURES_V2` (and `ENABLED_V2` when ready), and put any prerequisite rule—including across `mod_v1` and `mod_v2`—in `DEPS`.
+- Compile-time checks validate both fields identically: one bit per feature, no duplicates, none missing, and none overlapping the claimed set.
+
 ## Two delivery paths
 
 **Reliable:** the main stream carries JSON messages prefixed by their byte length as a little-endian unsigned 32-bit integer. Resource references identify bundles by name and hash. A cache miss triggers `Fetch`. Bundle hashing covers name, script order, paths and contents. Above the inline threshold a separate unidirectional stream carries the bundle, so ordinary messages need not wait for it.

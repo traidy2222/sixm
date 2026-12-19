@@ -142,7 +142,10 @@ pub struct View {
     /// The server's own Discord application, if it has one (`[discord]` in
     /// its server.toml).
     pub discord: Option<u64>,
+    /// Negotiated `mod_v1` capability bits.
     pub mod_bits:u32,
+    /// Negotiated `mod_v2` capability bits.
+    pub mod_bits_v2:u32,
     /// Shared car, other occupant, stars, receipt time. Expires on the client.
     pub shared_wanted: Option<(u32, u32, u8, Instant)>,
     pub shove_poses: HashMap<u32,(u32,u32)>,
@@ -228,6 +231,21 @@ pub struct View {
 }
 
 impl View {
+    /// Negotiated capability bits across all capability words.
+    pub fn caps(&self) -> crate::world::Caps {
+        crate::world::Caps::new(self.mod_bits, self.mod_bits_v2)
+    }
+
+    /// Whether `bit` was negotiated in `mod_v1`.
+    pub fn has_mod_v1(&self, bit: u32) -> bool {
+        self.mod_bits & bit != 0
+    }
+
+    /// Whether `bit` was negotiated in `mod_v2`.
+    pub fn has_mod_v2(&self, bit: u32) -> bool {
+        self.mod_bits_v2 & bit != 0
+    }
+
     /// A moving thing's newer place; older ones and other revisions are nothing.
     fn thing_moved(&mut self, m: &crate::proto::ThingMotion) {
         use crate::proto::Place::Loose;
@@ -511,6 +529,7 @@ struct HelloOffer {
     things: bool,
     share: bool,
     mod_v1: Option<u32>,
+    mod_v2: Option<u32>,
 }
 
 /// Says goodbye for a game that is ending, from whichever thread ends it, which
@@ -671,6 +690,7 @@ impl Client {
                 things: held,
                 share,
                 mod_v1: crate::world::offer_without(withheld),
+                mod_v2: crate::world::offer_v2(),
             },
             Ways::usual(),
             downloads,
@@ -692,6 +712,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::STREAM_SOUNDS),
+                mod_v2: None,
             },
             Ways::usual(),
             Some(crate::streams::Downloads::new(cache)),
@@ -713,6 +734,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer(),
+                mod_v2: crate::world::offer_v2(),
             },
             ways,
             None,
@@ -738,6 +760,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer(),
+                mod_v2: crate::world::offer_v2(),
             },
             Ways::usual(),
             None,
@@ -751,6 +774,17 @@ impl Client {
         identity: Identity,
         mod_v1: Option<u32>,
     ) -> Result<Client, Error> {
+        Self::connect_with_mod_caps(addr, name, identity, mod_v1, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_with_mod_caps(
+        addr: &str,
+        name: &str,
+        identity: Identity,
+        mod_v1: Option<u32>,
+        mod_v2: Option<u32>,
+    ) -> Result<Client, Error> {
         Self::connect_by(
             addr,
             name,
@@ -763,6 +797,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1,
+                mod_v2,
             },
             Ways::usual(),
             None,
@@ -784,6 +819,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::CAR_LOOKS),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -805,6 +841,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::BIG_BUNDLES),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -826,6 +863,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::PHONE_HELD),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -847,6 +885,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::RADIO2_VOICE),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -868,6 +907,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::VOICE_EFFECTS),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -889,6 +929,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::COMPACT_VOICE),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -909,6 +950,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::GESTURE_READY),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -929,6 +971,7 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::LOCAL_POPULATION),
+                mod_v2: None,
             },
             Ways::usual(),
             None,
@@ -955,6 +998,7 @@ impl Client {
                         | crate::world::GESTURES
                         | crate::world::GRAPPLE,
                 ),
+                mod_v2: crate::world::offer_v2(),
             },
             Ways::usual(),
             None,
@@ -1495,6 +1539,7 @@ async fn run(
         .mod_v1
         .map(|bits| if downloads.is_some() { bits } else { bits & !streams })
         .filter(|&bits| bits != 0);
+    let offered = crate::world::Caps::from_wire(offered_mod_v1, offer.mod_v2);
     write_msg(
         &mut send,
         &ClientMsg::Hello {
@@ -1505,7 +1550,8 @@ async fn run(
             outfits: offer.outfits,
             street: offer.street.then_some(true),
             things: offer.things.then_some(true),
-            mod_v1: offered_mod_v1,
+            mod_v1: offered.v1_wire(),
+            mod_v2: offered.v2_wire(),
             fluxer: None,
             client: crate::CLIENT.get().cloned(),
         },
@@ -1537,7 +1583,7 @@ async fn run(
         _ => None,
     };
     let (id, players, shove) = match crate::proto::read_msg_within::<ServerMsg>(&mut recv, crate::proto::MAX_WELCOME).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things, same_build, console, discord }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, mod_v2, things, same_build, console, discord }) => {
             let mut v = lock(&view);
             v.record_world(world, Instant::now());
             v.same_build = same_build;
@@ -1545,10 +1591,11 @@ async fn run(
             v.discord = discord;
             v.things_enabled = offer.things && things == Some(true);
             v.street_session = street_session.filter(|_| offer.street);
-            v.mod_bits = crate::world::accepted(
-                mod_v1.map(|bits| bits & offered_mod_v1.unwrap_or(0)),
-            )
-            .unwrap_or(0);
+            let accepted = crate::world::accepted_caps(
+                offered.intersect(crate::world::Caps::from_wire(mod_v1, mod_v2)),
+            );
+            v.mod_bits = accepted.v1;
+            v.mod_bits_v2 = accepted.v2;
             let shove = v.mod_bits & crate::world::SHOVE != 0;
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
@@ -2398,7 +2445,7 @@ mod old_server_tests {
                 looks: None,
             })
             .collect();
-        let welcome = ServerMsg::Welcome { console: None, id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None, discord: None };
+        let welcome = ServerMsg::Welcome { console: None, id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, mod_v2: None, same_build: None, discord: None };
         let body = serde_json::to_vec(&welcome).unwrap();
         assert!(body.len() > crate::proto::MAX_MESSAGE && body.len() < crate::proto::MAX_WELCOME);
         rt.spawn(async move {
