@@ -1959,7 +1959,9 @@ fn share(
         s.shared += 1;
         s.next_tag
     });
-    client.share_with_looks(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag, initial_looks);
+    // Which of the model's people this is, so the others see the same person.
+    let preset = crate::outfit::preset_of(g).flatten().filter(|&k| k != 0);
+    client.share_person_with_looks(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag, preset, initial_looks);
 }
 
 /// The candidate still has exactly its verified driver. Unreadable seats,

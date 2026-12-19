@@ -248,11 +248,23 @@ pub struct World {
     /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cops: Option<bool>,
+    /// `map_marks_per_resource` in server.toml: how many of the
+    /// [`MAP_MARKS_TOTAL`] marks on the map (`map.marks`) one resource may
+    /// have. `None` (and every older server): [`MAP_MARKS_EACH`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_marks_each: Option<u16>,
     /// The game's cash and bank (BuckMe) on the HUD and the map: `Some(true)`
     /// hides them on any server, empty world or not (older games still show them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_cash: Option<bool>,
 }
+
+/// The most script marks (`map.marks`) a game puts on its map, all resources
+/// together.
+pub const MAP_MARKS_TOTAL: u16 = 500;
+/// The most of them one resource may have unless the server says otherwise
+/// ([`World::map_marks_each`]).
+pub const MAP_MARKS_EACH: u16 = 100;
 
 fn is_false(value: &bool) -> bool { !value }
 
@@ -318,6 +330,7 @@ impl Default for World {
             wanted: None,
             max_wanted: None,
             cops: None,
+            map_marks_each: None,
             hide_cash: None,
         }
     }
@@ -511,6 +524,10 @@ pub struct NetObject {
     /// Versioned full vehicle appearance (kit, preset, up to 256 fitted mod items).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looks: Option<VehicleLooks>,
+    /// A shared person's preset key ([`ClientMsg::Share`]), so every copy is
+    /// the same person. None from older clients and servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,6 +920,9 @@ pub struct LookVariants {
     pub whole: bool,
 }
 
+/// The most colour pairs a look keeps: as many as the items a same-build game sends.
+pub const LOOK_VARIANT_PAIRS: usize = 48;
+
 impl LookVariants {
     pub(crate) fn checked(mut self, items: &[u32]) -> Option<Self> {
         if !matches!(self.knocked_off.as_slice(), [i] if *i != 0 && !items.contains(i)) {
@@ -910,13 +930,16 @@ impl LookVariants {
         }
         self.preset = self.preset.filter(|&key| key != 0);
         if self.model == 0 || (self.pairs.is_empty() && self.preset.is_none() && self.knocked_off.is_empty() && !self.whole)
-            || self.pairs.len() > 32
             || self.pairs.iter().any(|&(item, variant)| item == 0 || variant == 0 || !items.contains(&item))
         {
             return None;
         }
         self.pairs.sort_unstable();
         if self.pairs.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
+        // A same-build sender puts up to 48 colours on the wire (a street model's own
+        // outfit is often over 32). Past the cap only colours are lost: the spawn
+        // preset still comes, so the copy is made in the right look.
+        self.pairs.truncate(LOOK_VARIANT_PAIRS);
         Some(self)
     }
 }
@@ -1055,6 +1078,11 @@ pub enum ClientMsg {
         pos: [f32; 3],
         heading: f32,
         tag: u32,
+        /// A person's preset key: which of the model's people it is (face,
+        /// body, the clothes it came in). Without it a copy is whoever the
+        /// game picks from the model. Older servers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         looks: Option<VehicleLooks>,
     },
@@ -2124,6 +2152,23 @@ async fn read_sized<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, 
 
 #[cfg(test)]
 mod tests {
+    /// A street model's own outfit (45 pieces) keeps its preset and colours;
+    /// past the cap only colours go.
+    #[test]
+    fn a_long_look_keeps_its_preset() {
+        let items: Vec<u32> = (1..=60).collect();
+        let look = |n: u32| super::LookVariants {
+            model: 77, pairs: (1..=n).map(|i| (i, 5)).collect(), preset: Some(0xc3cf_4581), knocked_off: vec![], whole: false,
+        };
+        let kept = look(45).checked(&items).expect("45 pairs");
+        assert_eq!((kept.pairs.len(), kept.preset), (45, Some(0xc3cf_4581)));
+        let cut = look(60).checked(&items).expect("over the cap");
+        assert_eq!((cut.pairs.len(), cut.preset), (super::LOOK_VARIANT_PAIRS, Some(0xc3cf_4581)));
+        let mut bad = look(3);
+        bad.pairs.push((99, 5)); // not one of the items
+        assert!(bad.checked(&items).is_none());
+    }
+
     use super::*;
 
     #[test]
@@ -3013,7 +3058,7 @@ mod vehicle_paint_tests {
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
         let mut o = NetObject { auto_place: true, id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
-            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None };
+            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, preset: None, looks: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 78, paint));
@@ -3165,6 +3210,29 @@ mod vehicle_paint_tests {
     }
 
     #[test]
+    fn a_shared_persons_preset_is_optional_both_ways() {
+        let plain = ClientMsg::Share { kind: ObjectKind::Ped, model: 7, pos: [1.0, 2.0, 3.0], heading: 4.0, tag: 5, preset: None, looks: None };
+        let wire = serde_json::to_string(&plain).unwrap();
+        assert!(!wire.contains("preset"), "nothing new is sent without one: {wire}");
+        assert_eq!(serde_json::from_str::<ClientMsg>(&wire).unwrap(), plain);
+        let with = ClientMsg::Share { kind: ObjectKind::Ped, model: 7, pos: [1.0, 2.0, 3.0], heading: 4.0, tag: 5, preset: Some(0xdc7e_739b), looks: None };
+        let wire = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMsg>(&wire).unwrap(), with);
+        // An older server's Share, without the field, still takes it.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum OldMsg { Share { model: u64, tag: u32 } }
+        let OldMsg::Share { model, tag } = serde_json::from_str(&wire).unwrap();
+        assert_eq!((model, tag), (7, 5));
+        // And an object: an older client's copy of it ignores the preset.
+        let object = NetObject { auto_place: false, id: 1, owner: 2, kind: ObjectKind::Ped, model: 7, pos: [0.0; 3], heading: 0.0, tag: 5, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: Some(9), looks: None };
+        let wire = serde_json::to_string(&object).unwrap();
+        assert_eq!(serde_json::from_str::<NetObject>(&wire).unwrap(), object);
+        let none = NetObject { preset: None, ..object };
+        assert!(!serde_json::to_string(&none).unwrap().contains("preset"));
+    }
+
+    #[test]
     fn a_culled_remove_reads_as_a_plain_one_for_old_servers_and_back() {
         // Old clients send no flag; new ones only add it for a cull.
         let old: ClientMsg = serde_json::from_str(r#"{"t":"remove","object":7}"#).unwrap();
@@ -3307,7 +3375,7 @@ mod vehicle_paint_tests {
     fn a_spawn_preset_stays_through_the_owners_looks_and_only_the_server_sets_it() {
         let mut car = NetObject { auto_place: false, id: 3, owner: 2, kind: ObjectKind::Vehicle, model: 77, pos: [0.0; 3],
             heading: 0.0, tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0,
-            looks: VehicleLooks { version: 1, model: 77, preset: 0x99, spawn_preset: Some(0x99), ..Default::default() }.checked() };
+            preset: None, looks: VehicleLooks { version: 1, model: 77, preset: 0x99, spawn_preset: Some(0x99), ..Default::default() }.checked() };
         let full = VehicleLooks { version: 2, model: 77, kit: 0x900, preset: 0x99, parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xC1)], ..Default::default() };
         assert_eq!(car.cache_looks(2, full), LooksCacheResult::Updated);
         assert_eq!(car.looks.as_ref().and_then(|l| l.spawn_preset), Some(0x99));
@@ -3349,7 +3417,7 @@ mod vehicle_paint_tests {
             paint_epoch: None,
             paint: None,
             owner_epoch: 0,
-            looks: None,
+            preset: None, looks: None,
         };
         let v1 = VehicleLooks {
             version: 1,
@@ -3403,7 +3471,7 @@ mod vehicle_paint_tests {
             paint_epoch: None,
             paint: None,
             owner_epoch: 0,
-            looks: None,
+            preset: None, looks: None,
         };
         let cop_car_looks = VehicleLooks {
             version: 1,
@@ -3440,6 +3508,7 @@ mod vehicle_paint_tests {
             pos: [1.0, 2.0, 3.0],
             heading: 45.0,
             tag: 2,
+            preset: None,
             looks: Some(v1.clone()),
         };
         let wire = serde_json::to_string(&with_looks).unwrap();
@@ -3494,6 +3563,7 @@ mod vehicle_paint_tests {
             pos: [0.0; 3],
             heading: 0.0,
             tag: 3,
+            preset: None,
             looks: Some(VehicleLooks {
                 version: 1,
                 model: 77,
@@ -3800,5 +3870,22 @@ mod wanted_compat {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod map_marks_compat {
+    use super::*;
+
+    /// A server that keeps the default sends nothing new; one that raises it
+    /// says so, and a game from before reads the world as ever.
+    #[test]
+    fn map_marks_each_is_sent_only_when_set() {
+        let plain = serde_json::to_string(&World::default()).unwrap();
+        assert!(!plain.contains("map_marks_each"));
+        assert_eq!(serde_json::from_str::<World>(&plain).unwrap().map_marks_each, None);
+        let raised = World { map_marks_each: Some(250), ..World::default() };
+        let wire = serde_json::to_string(&raised).unwrap();
+        assert_eq!(serde_json::from_str::<World>(&wire).unwrap(), raised);
     }
 }

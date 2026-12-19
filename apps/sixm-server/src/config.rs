@@ -155,6 +155,14 @@ fn deserialize_max_wanted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Opti
     }
 }
 
+fn deserialize_map_marks_per_resource<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let most = larp_net::proto::MAP_MARKS_TOTAL;
+    match u16::try_from(i64::deserialize(d)?) {
+        Ok(n) if (1..=most).contains(&n) => Ok(Some(n)),
+        _ => Err(serde::de::Error::custom(format!("map_marks_per_resource: expected an integer from 1 to {most}"))),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Anticheat {
     #[default]
@@ -201,6 +209,9 @@ impl<'de> serde::Deserialize<'de> for Anticheat {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)] pub database: crate::database::Settings,
+    /// `[network]`: the hosts server scripts may reach. Without it, none.
+    #[serde(default)]
+    network: Option<crate::network::Settings>,
     who: Option<Who>,
     open_port: Option<bool>,
     introduce: Option<bool>,
@@ -227,6 +238,8 @@ pub struct Config {
     people: Option<larp_net::proto::Density>,
     #[serde(default, deserialize_with = "deserialize_max_wanted")]
     max_wanted: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_map_marks_per_resource")]
+    map_marks_per_resource: Option<u16>,
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
@@ -463,6 +476,14 @@ impl Config {
     }
 
     /// `[discord] app` checked: a Discord application ID (digits) or none.
+    /// `[network]`, its entries and limits checked: an error stops the start.
+    pub fn network(&self) -> Result<Option<crate::network::Settings>, String> {
+        if let Some(n) = &self.network {
+            n.policy()?;
+        }
+        Ok(self.network.clone())
+    }
+
     pub fn discord(&self) -> Result<Option<u64>, String> {
         let Some(app) = self.discord.app.as_deref().map(str::trim) else {
             return Ok(None);
@@ -641,6 +662,7 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     take!(introduce);
     take!(key);
     take!(max_wanted);
+    take!(map_marks_per_resource);
     if let Some(w) = c.weather
         && !flag("weather")
     {
@@ -1232,6 +1254,29 @@ mod tests {
                 .try_get_matches_from(["sixm-server", "--max-wanted", "7"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn map_marks_per_resource_defaults_to_100_and_server_toml_raises_it() {
+        let each = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.map_marks_per_resource
+        };
+        let server = ["sixm-server"];
+        assert_eq!(each(&server, ""), 100);
+        assert_eq!(each(&server, TEMPLATE), 100, "the template keeps the default");
+        assert_eq!(each(&server, "map_marks_per_resource = 250"), 250);
+        assert_eq!(each(&server, "map_marks_per_resource = 500"), 500);
+        // The command line wins over the file.
+        assert_eq!(each(&["sixm-server", "--map-marks-per-resource", "50"], "map_marks_per_resource = 250"), 50);
+        for bad in ["0", "501", "-1", "70000", "2.5", "true"] {
+            let e = toml::from_str::<Config>(&format!("map_marks_per_resource = {bad}")).err();
+            assert!(e.is_some_and(|e| bad.contains(['.', 't']) || e.to_string().contains("1 to 500")), "{bad}");
+        }
+        for bad in ["0", "501"] {
+            assert!(Args::command().try_get_matches_from(["sixm-server", "--map-marks-per-resource", bad]).is_err(), "{bad}");
+        }
     }
 
     #[test]
