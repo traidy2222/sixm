@@ -62,7 +62,7 @@ pub const KEYED_MODELS: u32 = 1 << 28;
 /// [`crate::proto::TRAFFIC_TAG`] (paired with [`crate::proto::PARKED_TAG`]).
 /// Without it, peers never receive `TRAFFIC_TAG` objects (until a player takes
 /// one, clearing the ambient tags) and never emit `TRAFFIC_TAG` shares.
-// Provisional bit: main took 1 << 28 for KEYED_MODELS and 1 << 29 for LARGE_MODEL_PACKS; maintainer to confirm before merge.
+// Bit 17 in mod_v1 (1 << 28 is KEYED_MODELS, 1 << 29 is LARGE_MODEL_PACKS; mod_v1 is now full).
 pub const SHARED_TRAFFIC_VEHICLES: u32 = 1 << 17;
 /// The model declaration reader accepts city-sized packs, not just a larger wire bundle.
 pub const LARGE_MODEL_PACKS: u32 = 1 << 29;
