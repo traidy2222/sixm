@@ -19,12 +19,24 @@ const MOST_PLAYERS: usize = 1024;
 const MOST_KEYS: usize = 64;
 const LONGEST_KEY: usize = 64;
 
+/// What the server sent, by number: players here, and shared objects for
+/// entity data ([`ENTITY_EVENT`]), which come in the same shape.
+/// `MOST` bounds how many numbers are kept.
 #[derive(Default)]
-pub struct Known {
+pub struct Known<const MOST: usize = MOST_PLAYERS> {
     players: HashMap<u32, BTreeMap<String, Json>>,
 }
 
-impl Known {
+/// Known entity data, by shared object.
+pub type Objects = Known<MOST_OBJECTS>;
+
+/// The server's event for entity data (`entity_data.set` there): the same
+/// `("set", obj, key, value)` and `("gone", obj)`, by shared object.
+pub const ENTITY_EVENT: &str = "sixm:edata";
+/// Most objects kept: the server keeps no more.
+pub const MOST_OBJECTS: usize = 4096;
+
+impl<const MOST: usize> Known<MOST> {
     /// Takes one [`EVENT`] from the server: the changes it made, as
     /// (player, key, value) with null for a removal.
     pub fn apply(&mut self, args: &[Json]) -> Vec<(u32, String, Json)> {
@@ -42,7 +54,7 @@ impl Known {
                         self.players.remove(&id);
                     }
                 } else {
-                    if !self.players.contains_key(&id) && self.players.len() >= MOST_PLAYERS {
+                    if !self.players.contains_key(&id) && self.players.len() >= MOST {
                         return Vec::new();
                     }
                     let bag = self.players.entry(id).or_default();
@@ -82,7 +94,7 @@ mod tests {
 
     #[test]
     fn sets_removals_and_leavers() {
-        let mut k = Known::default();
+        let mut k = Known::<MOST_PLAYERS>::default();
         assert_eq!(k.apply(&[json!("set"), json!(4), json!("job"), json!("taxi")]), [(4, "job".into(), json!("taxi"))]);
         assert!(k.apply(&[json!("set"), json!(4), json!("job"), json!("taxi")]).is_empty(), "the same again is no change");
         assert_eq!(k.get(4, "job"), Some(&json!("taxi")));
@@ -98,8 +110,18 @@ mod tests {
     }
 
     #[test]
+    fn entity_data_keeps_more_objects_than_players() {
+        let mut k = Objects::default();
+        for id in 0..MOST_PLAYERS as u32 + 5 {
+            k.apply(&[json!("set"), json!(id), json!("owner"), json!(1)]);
+        }
+        assert_eq!(k.players.len(), MOST_PLAYERS + 5);
+        assert_eq!(k.get(3, "owner"), Some(&json!(1)));
+    }
+
+    #[test]
     fn what_is_not_player_data_is_ignored_and_memory_is_bounded() {
-        let mut k = Known::default();
+        let mut k = Known::<MOST_PLAYERS>::default();
         for bad in [
             vec![],
             vec![json!("set"), json!(-1), json!("k"), json!(1)],

@@ -308,6 +308,8 @@ struct Shared {
     commands: Vec<(sixm_script::CommandInfo, String)>,
     /// What the server's scripts keep on players, as far as this game may see.
     player_data: crate::player_data::Known,
+    /// What the server's scripts keep on shared objects (`entity_data`).
+    entity_data: crate::player_data::Objects,
 }
 
 impl Shared {
@@ -2995,6 +2997,7 @@ impl Runtime {
         // next server's resources must never read it. The old receiver's
         // disconnect event is dropped on a switch, so it can't do this.
         s.player_data.clear();
+        s.entity_data.clear();
     }
 
     fn event(&mut self, m: &Mod, client: Option<&Client>, e: Event) {
@@ -3004,6 +3007,7 @@ impl Runtime {
                 self.check_intent(None);
                 self.server = None;
                 self.shared.borrow_mut().player_data.clear();
+                self.shared.borrow_mut().entity_data.clear();
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
@@ -3053,6 +3057,13 @@ impl Runtime {
                 let changes = self.shared.borrow_mut().player_data.apply(&args);
                 for (id, key, value) in changes {
                     self.fire_all(m, "player_data", &[Json::from(id), Json::from(key), value]);
+                }
+            }
+            // The same for shared objects: `entity_data.get`.
+            Event::Script { name, args } if name == crate::player_data::ENTITY_EVENT => {
+                let changes = self.shared.borrow_mut().entity_data.apply(&args);
+                for (obj, key, value) in changes {
+                    self.fire_all(m, "entity_data", &[Json::from(obj), Json::from(key), value]);
                 }
             }
             Event::Script { name, args } if name == "moderation:move" => {
@@ -4268,6 +4279,13 @@ impl Runtime {
         let data = self.shared.clone();
         vm.function("player_data", "get", move |lua, (id, key): (u32, String)| {
             match data.borrow().player_data.get(id, &key) {
+                Some(v) => to_lua(lua, v),
+                None => Ok(Value::Nil),
+            }
+        })?;
+        let data = self.shared.clone();
+        vm.function("entity_data", "get", move |lua, (obj, key): (u32, String)| {
+            match data.borrow().entity_data.get(obj, &key) {
                 Some(v) => to_lua(lua, v),
                 None => Ok(Value::Nil),
             }
@@ -5764,12 +5782,14 @@ mod input_tests {
         let mut rt = Runtime::default();
         let set = [json!("set"), json!(4), json!("salary"), json!(4200)];
         rt.shared.borrow_mut().player_data.apply(&set);
+        rt.shared.borrow_mut().entity_data.apply(&[json!("set"), json!(70), json!("owner"), json!(4)]);
         assert!(rt.shared.borrow().player_data.get(4, "salary").is_some());
         // Switching servers: the old receiver's disconnect never arrives.
         rt.change_server();
         rt.finish_change(|_, _| {});
         assert!(rt.shared.borrow().player_data.get(4, "salary").is_none(),
             "the next server's resources must not read the previous server's values");
+        assert!(rt.shared.borrow().entity_data.get(70, "owner").is_none(), "nor its objects' data");
         // What the new server sends after the switch is kept.
         rt.shared.borrow_mut().player_data.apply(&[json!("set"), json!(4), json!("job"), json!("taxi")]);
         rt.finish_change(|_, _| unreachable!());

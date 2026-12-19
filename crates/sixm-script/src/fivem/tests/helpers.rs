@@ -146,6 +146,18 @@ player_data = {
     end,
     get = function(id, k) return store[id .. "/" .. k] end,
 }
+local objects = {}
+entity_data = {
+    set = function(obj, k, v)
+        if obj == 99 then return false, "no such object" end
+        __log("entity_data.set", obj, k, v)
+        objects[obj .. "/" .. k] = v
+        return true
+    end,
+    get = function(obj, k) return objects[obj .. "/" .. k] end,
+}
+VehToNet = function(v) return if v == 22 then 70 else 0 end
+NetToVeh = function(n) return if n == 70 then 22 else 0 end
 "#;
 
 pub(super) fn data_vm(server: bool) -> (Vm, Said) {

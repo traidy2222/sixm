@@ -3723,6 +3723,120 @@ fn player_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
     (sets, gone)
 }
 
+/// The entity data in `events`: (object, key, value) of each `set`, and
+/// the objects of each `gone`.
+fn entity_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
+    let (mut sets, mut gone) = (Vec::new(), Vec::new());
+    for e in events {
+        if let Event::Script { name, args } = e
+            && name == entity_data::EVENT
+        {
+            match args.first().and_then(Json::as_str) {
+                Some("set") => sets.push((args[1].as_u64().unwrap(), args[2].as_str().unwrap().to_owned(), args[3].clone())),
+                Some("gone") => gone.push(args[1].as_u64().unwrap()),
+                other => panic!("unknown entity data message {other:?}"),
+            }
+        }
+    }
+    (sets, gone)
+}
+
+/// What server scripts keep on a shared car reaches every game, one that
+/// joins later too, and goes when the car does. Only a car that is there
+/// takes data, and no script can forge the server's event.
+#[test]
+fn entity_data_reaches_every_game_and_goes_with_its_car() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-edata-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let dir = own.0.join("garage");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        register_command("ed", function(_, a)
+            local obj = tonumber(a[2])
+            if a[1] == "set" then print("set", entity_data.set(obj, a[3], tonumber(a[4]) or a[4]))
+            elseif a[1] == "get" then print("get", entity_data.get(obj, a[3]), json.encode(entity_data.get(obj)))
+            end
+        end, {restricted = true})
+        print("forged", pcall(net.emit, -1, "sixm:edata", "set", 1, "owner", 1))
+        print("bad key", pcall(entity_data.set, 1, "", 1))
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    wait(&b, 10);
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [1., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id as u64;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = |what: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all = lines.lock().unwrap().join("\n");
+            if all.contains(what) || Instant::now() > until {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let all = said("entity_data.set: a key");
+    assert!(all.contains("forged false") && all.contains("entity_data.set: a key"), "{all}");
+
+    r.console(&format!("ed set {car} owner 7"));
+    r.console(&format!("ed set {car} plate CHIEV42"));
+    r.console("ed set 999999 owner 7");
+    for cl in [&a, &b] {
+        let mut got = entity_data_in(&wait(cl, 400)).0;
+        got.sort_by(|x, y| x.1.cmp(&y.1));
+        assert_eq!(got, [(car, "owner".into(), json!(7)), (car, "plate".into(), json!("CHIEV42"))]);
+    }
+    let all = said("no such object");
+    assert!(all.contains("set false no such object"), "{all}");
+    r.console(&format!("ed get {car} owner"));
+    let all = said("get 7");
+    assert!(all.contains(r#"get 7 {"owner":7,"plate":"CHIEV42"}"#), "{all}");
+
+    // A late joiner gets what is there.
+    let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+    let mut on_c = entity_data_in(&wait(&c, 500)).0;
+    on_c.sort_by(|x, y| x.1.cmp(&y.1));
+    assert_eq!(on_c, [(car, "owner".into(), json!(7)), (car, "plate".into(), json!("CHIEV42"))]);
+
+    // The car goes: its data goes with it, and every game is told.
+    assert!(server.handle().remove_object(car as u32));
+    for cl in [&a, &b, &c] {
+        assert_eq!(entity_data_in(&wait(cl, 400)).1, [car]);
+    }
+    r.console(&format!("ed get {car} owner"));
+    let all = said("get nil {}");
+    assert!(all.contains("get nil {}"), "{all}");
+}
+
 /// Player 0's data is the server's own: every game gets it, a game that
 /// joins later too, and it can't be made private.
 #[test]

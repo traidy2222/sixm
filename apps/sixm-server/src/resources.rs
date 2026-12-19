@@ -30,6 +30,9 @@
 //! - `player_data.set(id, key, value)`, `player_data.get(id, key)`,
 //!   `player_data.private(id, key, on)`: values on a player that every
 //!   game gets, or only the player's own for a private key ([`player_data`]);
+//! - `entity_data.set(obj, key, value)`, `entity_data.get(obj, key)`:
+//!   values on a shared object (a car's owner, keys, fuel) that every game
+//!   gets, gone with the object ([`entity_data`]);
 //! - `set_zone(id, n)`: moves a player to zone `n`, a separate copy of the
 //!   world (players and cars are seen only within one); `player(id).zone`;
 //! - `set_join_zone(n, own)`: new players start in zone `n` (`n` + their
@@ -90,6 +93,7 @@ mod areas;
 mod projection;
 mod doors;
 mod player_data;
+mod entity_data;
 mod event_limits;
 mod connecting;
 
@@ -707,6 +711,8 @@ struct Host {
     refusal_log: std::cell::RefCell<RefusalLog>,
     /// Shared player data (`player_data`), sent once a turn.
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
+    /// Shared entity data (`entity_data`), sent once a turn.
+    entity_data: std::rc::Rc<std::cell::RefCell<entity_data::EntityData>>,
     /// The scripts' limits on players' events (`net.limit`).
     limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
     /// Players joining, until the resources let them in or refuse them.
@@ -1272,6 +1278,7 @@ impl Host {
             commands: Default::default(),
             refusal_log: Default::default(),
             player_data: Default::default(),
+            entity_data: Default::default(),
             limits: Default::default(),
             joins: Default::default(),
             last_owner: 0,
@@ -1401,6 +1408,8 @@ impl Host {
                 self.send_player_data();
                 let snapshot = self.player_data.borrow_mut().joined(p.id, &p.key);
                 self.send(snapshot);
+                let snapshot = self.entity_data.borrow_mut().joined(p.id, &p.key);
+                self.send_entity(snapshot);
                 let mut player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
                 // The join `player_connecting` was asked about, as `p.join` there.
                 let attempt = attempt.filter(|&n| self.joins.borrow_mut().ended(n));
@@ -1431,6 +1440,7 @@ impl Host {
                 self.send_player_data();
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
+                self.entity_data.borrow_mut().left(p.id, &p.key);
                 self.limits.borrow_mut().left(p.id);
                 self.seats.left(p.id);
             }
@@ -1610,6 +1620,21 @@ impl Host {
     fn send_player_data(&self) {
         let out = self.player_data.borrow_mut().flush();
         self.send(out);
+        // Entity data: an object gone since takes its data with it.
+        let mut data = self.entity_data.borrow_mut();
+        if !data.is_empty() {
+            let alive: std::collections::HashSet<u32> = self.handle.object_kinds().into_iter().map(|(id, _)| id).collect();
+            data.keep_only(|o| alive.contains(&o));
+        }
+        let out = data.flush();
+        drop(data);
+        self.send_entity(out);
+    }
+
+    fn send_entity(&self, out: Vec<entity_data::Out>) {
+        for o in out {
+            self.handle.emit_to_key(o.id, &o.who, entity_data::EVENT, o.args);
+        }
     }
 
     fn send(&self, out: Vec<player_data::Out>) {
@@ -2056,6 +2081,9 @@ impl Host {
             if name == player_data::EVENT {
                 return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use player_data.set)", player_data::EVENT)));
             }
+            if name == entity_data::EVENT {
+                return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use entity_data.set)", entity_data::EVENT)));
+            }
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
             h.emit(to, &name, to_json(lua, args)?);
             Ok(())
@@ -2089,6 +2117,28 @@ impl Host {
                 Err(why) if why == "no such player" => (false, Some(why)),
                 Err(why) => return Err(mlua::Error::runtime(format!("player_data.private: {why}"))),
             })
+        })?;
+        let (data, h) = (self.entity_data.clone(), self.handle.clone());
+        vm.function("entity_data", "set", move |lua, (obj, key, value): (u32, String, Value)| {
+            let value = to_json(lua, Variadic::from_iter([value]))?.pop().unwrap_or(Json::Null);
+            if let Some(why) = entity_data::bad_key(&key) {
+                return Err(mlua::Error::runtime(format!("entity_data.set: {why}")));
+            }
+            if !value.is_null() && h.object(obj).is_none() {
+                return Ok((false, Some("no such object".to_owned())));
+            }
+            Ok(match data.borrow_mut().set(obj, &key, value) {
+                Ok(()) => (true, None),
+                Err(why) => return Err(mlua::Error::runtime(format!("entity_data.set: {why}"))),
+            })
+        })?;
+        let data = self.entity_data.clone();
+        vm.function("entity_data", "get", move |lua, (obj, key): (u32, Option<String>)| {
+            let data = data.borrow();
+            match key {
+                Some(key) => data.get(obj, &key).map_or(Ok(Value::Nil), |v| sixm_script::to_lua(lua, v)),
+                None => sixm_script::to_lua(lua, &Json::Object(data.all(obj).map(|m| m.clone().into_iter().collect()).unwrap_or_default())),
+            }
         })?;
         let data = self.player_data.clone();
         vm.function("player_data", "is_private", move |_, (id, key): (u32, String)| Ok(data.borrow().is_private(id, &key)))?;
