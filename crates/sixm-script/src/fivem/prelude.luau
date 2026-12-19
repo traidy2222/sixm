@@ -2373,6 +2373,9 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
         end
     end
 end
+if game.GetVehiclePedIsEntering then
+    function GetVehiclePedIsTryingToEnter(ped) return game.GetVehiclePedIsEntering(ped) end
+end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.
     function IsPlayerPlaying(player)

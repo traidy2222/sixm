@@ -2753,3 +2753,14 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn get_vehicle_ped_is_trying_to_enter_delegates_to_entering() {
+    let (vm, _) = vm_with("enter", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { GetVehiclePedIsEntering = function(p) return if p == 1 then 42 else 0 end }")
+            .unwrap();
+    });
+    vm.load_fivem("enter.lua", "GOT = { GetVehiclePedIsTryingToEnter(1), GetVehiclePedIsTryingToEnter(2) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([42, 0]));
+}
