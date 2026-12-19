@@ -2657,6 +2657,9 @@ fn is_entity_position_frozen_tracks_freeze_entity_position() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
