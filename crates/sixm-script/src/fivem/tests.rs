@@ -2661,6 +2661,9 @@ fn vehicle_engine_health_set_and_get() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([1000, 250.5, -4000, 1000, 1000]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
