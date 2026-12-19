@@ -2658,6 +2658,9 @@ fn relationship_groups_add_set_get_and_remove_round_trip() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, true, 255, 5, 255]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
