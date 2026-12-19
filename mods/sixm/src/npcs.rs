@@ -2087,16 +2087,18 @@ pub fn delete_car(m: &Mod, car: Guid) {
     puppets::retire_car(m, car);
 }
 
-/// The game's own driver of `car`, if it is traffic nothing of ours claims
-/// and our player is not in it.
-fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
-    if puppets::is_puppet(car)
+fn traffic_car_claimed(car: Guid) -> bool {
+    puppets::is_puppet(car)
         || puppets::verifying_car(car)
         || crate::objects::is_bound_or_verifying(car)
         || crate::is_ours(car)
         || crate::traffic_vehicles::pending_car(car)
-        || world::vehicle_of(m, player) == Some(car)
-    {
+}
+
+/// The game's own driver of `car`, if it is traffic nothing of ours claims
+/// and our player is not in it.
+fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
+    if traffic_car_claimed(car) || world::vehicle_of(m, player) == Some(car) {
         return None;
     }
     let driver = world::ped_in_seat(m, car, -1)?;
@@ -2111,7 +2113,7 @@ fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
 /// A car of the game's own that nothing of ours claims, our player hasn't
 /// used and nobody is in (every seat read as empty), moving.
 fn empty_moving(m: &Mod, car: Guid, player: Guid) -> bool {
-    if puppets::is_puppet(car) || crate::objects::is_object(car) || crate::is_ours(car)
+    if traffic_car_claimed(car)
         || world::vehicle_of(m, player) == Some(car) || crate::parked::protected_car(car)
         || !world::exists(m, car)
     {
