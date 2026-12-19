@@ -97,6 +97,105 @@ fn registry() -> Result<(usize, usize, usize, Vec<u8>), String> {
     Ok((base, physics, table, bytes))
 }
 
+/// One loaded door: the game makes another, with another handle, when it
+/// streams in again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Handle {
+    pub id: u64,
+    door: usize,
+    handle: u32,
+}
+
+/// What [`unlock`] changed: the script layer's lock before it, and whether the
+/// movement block was lifted.
+pub(crate) struct Undo {
+    pub door: Handle,
+    lock: Option<Option<bool>>,
+    lifted: bool,
+}
+
+/// The loaded doors `wanted` says yes to.
+pub(crate) fn find(wanted: impl Fn(u64, Vector3) -> bool) -> Result<Vec<(Handle, Vector3)>, String> {
+    let (base, physics, _, bytes) = registry()?;
+    Ok(entries(&bytes)
+        .filter_map(|(id, door)| {
+            // Most are not loaded: one read tells.
+            let handle = word(door + 0x2c).filter(|h| h & 0x1ffff != 0x1ffff)?;
+            let at = position(base, physics, door, id)?;
+            wanted(id, at).then_some((Handle { id, door, handle }, at))
+        })
+        .collect())
+}
+
+impl Handle {
+    /// Whether the door read there is still this one.
+    fn holds(self) -> bool {
+        let Some(base) = pool::title() else { return false };
+        pointer(self.door) == Some(base + 0x633f2b0)
+            && read(self.door + 16) == Some(self.id.to_le_bytes())
+            && word(self.door + 0x2c) == Some(self.handle)
+    }
+
+    fn layer(self) -> Option<Option<bool>> {
+        let (mask, bits) = (word(self.door + 0x78)?, word(self.door + 0x7c)?);
+        Some((mask & 1 != 0).then_some(bits & 1 != 0))
+    }
+}
+
+pub(crate) fn reading(m: &Mod, door: Handle) -> Option<crate::forced_doors::Reading> {
+    if !door.holds() {
+        return None;
+    }
+    let flags = word(door.door + 0x34)?;
+    let locked = state_bit(flags);
+    let closed = object::is_door_closed(m, door.id);
+    Some(crate::forced_doors::Reading { locked, flags, closed })
+}
+
+fn overrides_supported(m: &Mod) -> bool {
+    m.native_exists(OVERRIDE)
+        && pool::matches_code(0x3cd5ff0, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0])
+}
+
+/// Takes the lock and the movement block off a door, and says what it read.
+pub(crate) fn unlock(m: &Mod, door: Handle) -> (Option<Undo>, String) {
+    let nothing = Undo { door, lock: None, lifted: false };
+    if !door.holds() || !overrides_supported(m) {
+        return (None, "not on this game build, or gone".into());
+    }
+    let (Some(before), Some(layer)) = (word(door.door + 0x34), door.layer()) else {
+        return (None, "unreadable".into());
+    };
+    let mut undo = nothing;
+    if state_bit(before) && change(m, door.id, Some(false)) {
+        undo.lock = Some(layer);
+    }
+    if before & OPEN_BLOCK != 0 && open_block_unclaimed(door.door) {
+        undo.lifted = open_block_override(m, door.id, true);
+    }
+    let after = word(door.door + 0x34).unwrap_or(0);
+    (Some(undo), format!("flags {before:08x} -> {after:08x}, script layer had {layer:?}"))
+}
+
+pub(crate) fn swing(m: &Mod, door: Handle, way: f32) -> bool {
+    door.holds() && open_natives_supported(m) && set_door_ratio(m, door.id, way)
+}
+
+/// Puts back what [`unlock`] changed, where it still stands.
+pub(crate) fn undo(m: &Mod, undo: Undo) -> bool {
+    let door = undo.door;
+    if !door.holds() {
+        return false;
+    }
+    if undo.lifted && owns_open_block_override(door.door, door.handle) {
+        open_block_override(m, door.id, false);
+    }
+    match undo.lock {
+        Some(before) if door.layer() == Some(Some(false)) => change(m, door.id, before),
+        _ => true,
+    }
+}
+
 fn radius(arg: Option<&str>) -> Result<u16, String> {
     match arg {
         None => Ok(50),

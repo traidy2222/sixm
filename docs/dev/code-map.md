@@ -85,6 +85,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `larp-net/src/ping.rs`: The F8 browser's ping: a QUIC handshake, closed before any hello.
 - `larp-net/src/proto.rs`: Message schema and datagram codecs.
 - `larp-net/src/server.rs`: Admission, zones, authority and relaying.
+- `larp-net/src/doors.rs`, `larp-net/src/server/doors.rs`: Building doors a player forced open: the messages, and which are open.
 - `larp-net/tests/`: Network simulations and timing tests.
 - `larp-net/tests/support/`: Test relay.
 - `larp-pe/src/`: Image and import library analysis.
@@ -139,6 +140,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `native_guards.rs`: Build-specific native guards.
 - `net.rs`: Network tick, joining and local state sampling.
 - `npcs.rs`: Shared ambient population.
+- `forced_doors.rs`: Doors a player forced open, opened in the others' games too.
 - `nui.rs`: Browser resource lifetimes and focus.
 - `objects.rs`: Shared object lifecycle.
 - `outfit.rs`: Clothing synchronisation.

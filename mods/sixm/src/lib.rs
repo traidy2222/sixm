@@ -246,6 +246,7 @@ mod god;
 mod heat;
 mod ped_flags;
 mod ped_hide;
+mod forced_doors;
 mod hide_nudity;
 mod ragdoll;
 mod script_map;
