@@ -1,4 +1,4 @@
-//! Driverless moving traffic shared as first-class vehicle objects (`TRAFFIC_TAG`).
+//! Moving traffic shared as first-class vehicle objects (`TRAFFIC_TAG`).
 //!
 //! Distant ambient traffic moves without a driver ped until it comes within
 //! roughly 70-100 m of a player. When both client and server negotiate
@@ -12,6 +12,14 @@
 //! representations never exist at once). Followers steer the driverless copies
 //! through `objects::steer_copy` and retire matching local ambient driverless
 //! duplicates under narrow, fail-closed checks.
+//!
+//! With seat links (the same switch and capability; the server checks every
+//! link, see `larp_net::SeatLink`), cars an NPC drives are shared the same way
+//! and their driver and passengers are shared by [`crate::npcs`] as separate
+//! people seated in the car's object. The car then keeps its one object id
+//! for life: when a driver appears in a driverless car, when the driver gets
+//! out or dies, when the car stops or parks, and when it drives off again.
+//! Nothing is removed and shared anew in those cases.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -26,9 +34,11 @@ use larp_net::{
 
 use crate::{objects, parked, puppets, world};
 
-/// Most driverless moving traffic vehicles this client shares at once
-/// (bounded below the server's `MAX_TRAFFIC_EACH = 64`).
-pub(crate) const MAX_SHARED_TRAFFIC: usize = 32;
+/// Most moving traffic vehicles this client shares at once, driverless and
+/// NPC-driven together (they were 32 driverless plus up to 40 legacy NPC
+/// drivers' cars before seat links). Kept below the server's
+/// `MAX_TRAFFIC_EACH = 64` with room for grants still in flight.
+pub(crate) const MAX_SHARED_TRAFFIC: usize = 56;
 /// Most local duplicate driverless moving cars removed in one scan.
 const CLEAR_MOST: usize = 10;
 /// Minimum speed (m/s) across two consecutive scans before a driverless car
@@ -629,6 +639,14 @@ pub(crate) struct CandidateReads {
     pub driver_free: Option<bool>,
     /// Each seat (`-1..count`): `Some(true)` empty, `Some(false)` occupied, `None` unread.
     pub seats: Option<Vec<Option<bool>>>,
+    /// Seat links are on: a car NPCs sit in may be shared too, still or moving.
+    pub seated_mode: bool,
+    /// Seated mode only: `Some(true)` when every occupied seat holds one of the
+    /// game's own people nothing of ours claims (no player, puppet, mission
+    /// ped or person already shared on the old driver path), `Some(false)`
+    /// when one does not, `None` when a read failed. `Some(true)` for an
+    /// empty car.
+    pub npc_aboard: Option<bool>,
 }
 
 impl CandidateReads {
@@ -640,7 +658,9 @@ impl CandidateReads {
 
 /// Pure fail-closed check: only a confirmed non-mission, ambient (pop 4/6),
 /// unattached, non-towing, non-player, unentered, unbound, moving road car
-/// with every seat empty qualifies.
+/// with every seat empty qualifies. In seated mode a car the game's own
+/// people sit in qualifies as well (see [`CandidateReads::npc_aboard`]),
+/// moving or not: its occupants are shared seated in it.
 pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), RefusalReason> {
     if r.claimed_or_tracked || r.binding_copy {
         return Err(RefusalReason::Binding);
@@ -662,8 +682,12 @@ pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), Refu
     // Speed first: a still car belongs to parked.rs and is not a refusal, so
     // the counters below only ever count moving cars (a parked bike or a
     // parked mission car is not counted again every scan).
+    // In seated mode a still car with a driver is traffic waiting (at a
+    // light, in a jam); a still car with a free driver seat is parked.rs'.
+    let driven = r.seated_mode && r.driver_free == Some(false);
     match r.speed {
         Some(v) if v.is_finite() && v > MOVING_MIN_SPEED => {}
+        Some(v) if v.is_finite() && driven => {}
         Some(v) if v.is_finite() => return Err(RefusalReason::NotMoving),
         _ => return Err(RefusalReason::Unreadable(UnreadableKind::Speed)),
     }
@@ -698,11 +722,16 @@ pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), Refu
     // and every empty moving one with type 6 (3990 of 3990).
     match r.driver_free {
         Some(true) => {}
+        Some(false) if r.seated_mode => {}
         Some(false) => return Err(RefusalReason::Occupied),
         None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
     }
     match r.population_type {
         Some(4 | 6) => {}
+        // A driven car (the census saw type 5 on them) is shared as the old
+        // driver path shared its driver: anything but a player's (7) or a
+        // script's (8 and up); the mission check above already ran.
+        Some(t) if driven && (0..7).contains(&t) => {}
         Some(_) => return Err(RefusalReason::Excluded(ExcludedKind::Population)),
         None => return Err(RefusalReason::Unreadable(UnreadableKind::PopulationType)),
     }
@@ -719,6 +748,14 @@ pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), Refu
     };
     for &empty in seats {
         match empty {
+            Some(true) => {}
+            Some(false) if r.seated_mode => {}
+            Some(false) => return Err(RefusalReason::Occupied),
+            None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
+        }
+    }
+    if r.seated_mode {
+        match r.npc_aboard {
             Some(true) => {}
             Some(false) => return Err(RefusalReason::Occupied),
             None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
@@ -778,6 +815,9 @@ pub(crate) struct OwnedDriverReads {
     /// `Some(true)` if any seat holds a player or puppet, `Some(false)` if none,
     /// `None` if any seat or passenger count could not be read.
     pub any_player_aboard: Option<bool>,
+    /// Seat links are on: an NPC driver is shared seated in this car, so the
+    /// car keeps its object (and id) instead of handing off to `npcs.rs`.
+    pub seat_links: bool,
 }
 
 /// Pure decision for what happens when an owned driverless traffic vehicle gains
@@ -794,6 +834,9 @@ pub(crate) fn driver_appeared_action(r: &OwnedDriverReads) -> DriverTransition {
         return DriverTransition::Keep;
     }
     match r.driver_seat {
+        // The same rule as an empty car's: kept while watched, whoever drives.
+        SeatRead::Npc if r.seat_links && (!r.active || r.quiet || !r.seen) => DriverTransition::DropUnwatched,
+        SeatRead::Npc if r.seat_links => DriverTransition::Keep,
         SeatRead::Npc => DriverTransition::HandOffToNpcDriver,
         SeatRead::Empty if !r.active || r.quiet || !r.seen => DriverTransition::DropUnwatched,
         SeatRead::Empty => DriverTransition::Keep,
