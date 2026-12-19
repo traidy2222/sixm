@@ -2478,6 +2478,15 @@ if game.GetVehicleMaxNumberOfPassengers and game.GetPedInVehicleSeat then
             if p and p ~= 0 then count += 1 end
         end
         return count
+if game.GetVehiclePedIsIn and game.GetVehicleMaxNumberOfPassengers and game.GetPedInVehicleSeat then
+    function GetSeatPedIsUsing(ped)
+        local veh = game.GetVehiclePedIsIn(ped, false)
+        if not veh or veh == 0 then return -2 end
+        local max = tonumber(game.GetVehicleMaxNumberOfPassengers(veh)) or 0
+        for seat = -1, math.min(math.floor(max), 32) - 1 do
+            if game.GetPedInVehicleSeat(veh, seat) == ped then return seat end
+        end
+        return -2
     end
 end
 if game.GetPlayerPed and game.IsEntityDead then
