@@ -2666,6 +2666,9 @@ fn get_player_max_health_reads_host_entity_max_health() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([200, 200, 200, 200]));
 
+}
+
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
