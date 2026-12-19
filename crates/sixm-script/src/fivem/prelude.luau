@@ -2409,6 +2409,19 @@ do
         function ResetEntityAlpha(e)
             note_once()
             if e ~= nil then alphas[e] = nil end
+    local hidden, noted = {}, false
+    if not game.SetEntityVisible and not game.IsEntityVisible then
+        function SetEntityVisible(e, toggle)
+            if not noted then
+                noted = true
+                sixm_print("SetEntityVisible: sixm remembers visibility per resource only; nothing changes in the game")
+            end
+            if e ~= nil and e ~= 0 then
+                hidden[e] = if (toggle == false or toggle == 0) then true else nil
+            end
+        end
+        function IsEntityVisible(e)
+            return not hidden[e]
         end
     end
 end
