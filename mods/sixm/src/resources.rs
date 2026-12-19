@@ -3790,6 +3790,8 @@ impl Runtime {
                 crate::voice::set_muted(id, mute);
                 Ok(true)
             })?;
+            let shared = self.shared.clone();
+            volume_api(vm, move |id| shared.borrow().view.as_ref().is_some_and(|v| v.players.contains_key(&id)), voice_running)?;
         }
         // Dropping the VM drops the pending poll, never the player's existing inventory.
         if name == "weapons" {
@@ -5407,6 +5409,35 @@ const INDICATORS: &str = "car.lights: indicators is \"off\", \"left\", \"right\"
 fn radio_api(vm: &Vm) -> Result<(), String> {
     vm.function("voice", "radio_held", |_, ()| {
         Ok(radio_read(voice_running(), crate::voice::radio_key()))
+    })
+}
+
+/// `voice.volume(id, level?)`, `roster` only, like `voice.mute`: how loud
+/// this player hears player `id`, theirs alone. Nobody else hears the
+/// change and the talker is not told; a mute still wins. With a level (0 to
+/// 2, 1 as sent) it is set until the session ends: true, or false where they
+/// are not here or there is no voice. Without, it is read: nil in those cases.
+#[cfg(windows)]
+fn volume_api(vm: &Vm, here: impl Fn(u32) -> bool + 'static, running: impl Fn() -> bool + 'static) -> Result<(), String> {
+    vm.function("voice", "volume", move |_, (id, level): (u32, mlua::Value)| {
+        // A number only: Lua would turn "1" into one.
+        let level = match level {
+            mlua::Value::Nil => None,
+            mlua::Value::Number(l) => Some(crate::voice::volume_level(l)),
+            mlua::Value::Integer(l) => Some(crate::voice::volume_level(l as f64)),
+            _ => Some(None),
+        }
+        .map(|l| l.ok_or_else(|| mlua::Error::runtime("voice.volume: a level from 0 to 2")))
+        .transpose()?;
+        let reachable = running() && here(id);
+        Ok(match level {
+            None if reachable => mlua::Value::Number(crate::voice::volume(id)),
+            None => mlua::Value::Nil,
+            Some(level) => {
+                if reachable { crate::voice::set_volume(id, level); }
+                mlua::Value::Boolean(reachable)
+            }
+        })
     })
 }
 
@@ -7603,6 +7634,37 @@ mod input_tests {
             assert(not pcall(sound.play, "a.opus", { at = { x = 1 } }), "at needs x, y and z")
             assert(sound.stop(5) == false and sound.playing(5) == false)
             assert(sound.move(5, { x = 0, y = 0, z = 0 }) == false)
+        "#).unwrap();
+    }
+
+    /// `voice.volume` sets and reads one talker's level for this player, and
+    /// raises on a level outside 0 to 2 before anything else.
+    #[cfg(windows)]
+    #[test]
+    fn a_talker_volume_is_checked_set_and_read() {
+        let _serial = crate::voice::SESSION_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = Vm::new("roster", Limits::CLIENT, |_| {}).unwrap();
+        super::volume_api(&vm, |id| id == 4100, || true).unwrap();
+        vm.load("volume", r#"
+            assert(voice.volume(4100) == 1, "as sent until turned")
+            assert(voice.volume(4100, 0.3) == true)
+            assert(voice.volume(4100) == 0.3)
+            assert(voice.volume(4100, 2) == true and voice.volume(4100) == 2)
+            assert(voice.volume(4100, 1) == true and voice.volume(4100) == 1)
+            assert(voice.volume(4101, 0.5) == false, "nobody by that ID here")
+            assert(voice.volume(4101) == nil)
+            for _, bad in {-0.1, 2.5, 0/0, math.huge, "1", true} do
+                assert(not pcall(voice.volume, 4100, bad), tostring(bad))
+            end
+            assert(not pcall(voice.volume, 1.5, 1), "an ID is a whole number")
+            assert(not pcall(voice.volume), "an ID is needed")
+        "#).unwrap();
+        let off = Vm::new("roster", Limits::CLIENT, |_| {}).unwrap();
+        super::volume_api(&off, |_| true, || false).unwrap();
+        off.load("off", r#"
+            assert(voice.volume(4100) == nil, "no voice: nothing to read")
+            assert(voice.volume(4100, 0.5) == false)
+            assert(not pcall(voice.volume, 4100, 3), "still checked")
         "#).unwrap();
     }
 

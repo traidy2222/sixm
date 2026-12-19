@@ -210,7 +210,7 @@ mod voice {
     pub fn start(_: &larp_mod_api::Mod) {}
     pub fn stop() {}
     pub fn tick(_: &larp_mod_api::Mod, _: Option<&larp_net::Client>) {}
-    pub fn command(_: &larp_mod_api::Mod, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
+    pub fn command(_: &larp_mod_api::Mod, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
         Err("FasterMP voice currently needs Windows.".into())
     }
     pub fn set_radio_armed(_: bool) {}
@@ -937,7 +937,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "players" => Ok(net::players()),
         "serverradio" => server_radio::command(m, w.next()),
         "sounds" => stream_sounds::command(m, &w.collect::<Vec<_>>()),
-        "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
+        "voice" if resources::voice_running() => voice::command(m, w.next(), w.next(), w.next()),
         "voice" => Err("This server isn't running the voice resource.".into()),
         "tp" => {
             let who = w.collect::<Vec<_>>().join(" ");

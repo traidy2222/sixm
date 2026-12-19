@@ -87,7 +87,9 @@ To talk through another microphone than Windows' default, choose it under
 Settings, Voice chat, **Input device**. It's kept for every server.
 
 Use the roster's mute control or type `voice mute 12` in F9. Undo with
-`voice unmute 12`. Mutes are for this session. `voice off` in F9 saves
+`voice unmute 12`. To turn one loud player down for yourself only, type
+`voice volume 12 0.3` (0 to 2, 1 as they are). Mutes and volumes are for
+this session. `voice off` in F9 saves
 a preference to stop voice altogether; `voice on` restores it.
 
 ## Cars, passengers and clothes

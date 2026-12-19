@@ -413,6 +413,51 @@ pub fn set_muted(id: u32, mute: bool) {
     if mute { muted.insert(id); } else { muted.remove(&id); }
 }
 
+/// How loud this player hears others, by ID, in this session: only those
+/// turned away from 1. Nobody else hears it, and the talker does not know.
+static VOLUMES: Mutex<Option<HashMap<u32, f64>>> = Mutex::new(None);
+/// The loudest one talker can be turned up to: twice as sent. Above 1 the
+/// output's soft clip still rolls off the peaks.
+pub const MAX_VOLUME: f64 = 2.0;
+
+/// A level one talker may be heard at: 0 (silent) to [`MAX_VOLUME`], 1 as
+/// sent. `None` for anything else.
+pub fn volume_level(level: f64) -> Option<f64> {
+    (level.is_finite() && (0.0..=MAX_VOLUME).contains(&level)).then_some(level)
+}
+
+/// How loud this one hears player `id`: 1 unless turned, in this session.
+pub fn volume(id: u32) -> f64 {
+    VOLUMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|v| v.get(&id).copied())
+        .unwrap_or(1.0)
+}
+
+/// Hears player `id` at `level` (from [`volume_level`]) until this session
+/// ends. A mute still wins: a muted talker stays silent at any level.
+pub fn set_volume(id: u32, level: f64) {
+    let mut volumes = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
+    let volumes = volumes.get_or_insert_with(HashMap::new);
+    if level == 1.0 { volumes.remove(&id); } else { volumes.insert(id, level); }
+}
+
+/// Held by tests that read or clear the session's mutes and levels.
+#[cfg(test)]
+pub(crate) static SESSION_SERIAL: Mutex<()> = Mutex::new(());
+
+/// One talker's frame at `to`, sliding from `from` across it so a change
+/// does not click.
+fn turned(pcm: &mut [f32], from: f32, to: f32) {
+    if from == 1.0 && to == 1.0 { return; }
+    let n = pcm.len() as f32;
+    for (i, x) in pcm.iter_mut().enumerate() {
+        *x *= from + (to - from) * ((i + 1) as f32 / n);
+    }
+}
+
 /// When each player was last heard, and this one last sent its voice: who
 /// is talking, for the Players list.
 static HEARD: Mutex<Option<HashMap<u32, Instant>>> = Mutex::new(None);
@@ -436,6 +481,7 @@ pub fn talking(id: Option<u32>) -> bool {
 
 pub(crate) fn new_session() {
     *MUTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *VOLUMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *HEARD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // The next game's decoder and wideband negotiation also start clean.
@@ -712,6 +758,8 @@ struct Talker {
     playing: bool,
     level: VoiceLevel,
     fx: crate::voice_fx::VoiceFx,
+    /// The level this listener gave them, as last mixed ([`volume`]).
+    volume: f32,
 }
 
 #[derive(Default)]
@@ -720,17 +768,20 @@ struct Mixer(HashMap<u32, Talker>);
 impl Mixer {
     #[cfg(test)]
     fn push(&mut self, id: u32, seq: u32, arrived: Instant, frame: &[u8], now: Instant) {
-        if frame.len() == WIRE && frame[0] == MARKER { self.push_pcm(id,seq,arrived,legacy_pcm(frame),now,None); }
+        if frame.len() == WIRE && frame[0] == MARKER { self.push_pcm(id,seq,arrived,legacy_pcm(frame),now,None,1.0); }
     }
 
     /// `effect`: how the frame is heard ([`crate::voice_fx`]), put on after leveling.
-    fn push_pcm(&mut self, id: u32, seq: u32, arrived: Instant, mut pcm: Pcm, now: Instant, effect: Option<VoiceEffect>) {
+    /// `volume`: how loud this listener hears them ([`volume`]), put on last,
+    /// so the leveling does not undo it and the effect sounds the same.
+    #[allow(clippy::too_many_arguments)]
+    fn push_pcm(&mut self, id: u32, seq: u32, arrived: Instant, mut pcm: Pcm, now: Instant, effect: Option<VoiceEffect>, volume: f32) {
         if now.saturating_duration_since(arrived) > STALE { return; }
         self.0.retain(|_, t| now.saturating_duration_since(t.last) < Duration::from_millis(320));
         if !self.0.contains_key(&id) && self.0.len() >= MAX_SPEAKERS { return; }
         let t = self.0.entry(id).or_insert_with(|| Talker {
             seq: seq.wrapping_sub(1), last: arrived, samples: VecDeque::with_capacity(4*SAMPLES), playing: false, level: VoiceLevel::default(),
-            fx: Default::default(),
+            fx: Default::default(), volume,
         });
         let delta = seq.wrapping_sub(t.seq);
         if delta == 0 || delta >= 1 << 31 { return; }
@@ -740,6 +791,8 @@ impl Mixer {
         while t.samples.len() > 3*SAMPLES { t.samples.pop_front(); }
         t.level.frame(&mut pcm);
         t.fx.frame(effect, &mut pcm);
+        turned(&mut pcm, t.volume, volume);
+        t.volume = volume;
         t.samples.extend(pcm);
         MIXED.fetch_add(1, Ordering::Relaxed);
     }
@@ -938,7 +991,7 @@ impl Audio {
                         let effect = effect.filter(|_| EFFECTS.load(Ordering::Relaxed));
                         // A panic elsewhere leaves this lock poisoned for good: after
                         // it, every player would be silent until a restart.
-                        mixer.lock().unwrap_or_else(|e| e.into_inner()).push_pcm(id,seq,at,pcm,now,effect);
+                        mixer.lock().unwrap_or_else(|e| e.into_inner()).push_pcm(id,seq,at,pcm,now,effect,volume(id) as f32);
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -1187,7 +1240,7 @@ fn how(m: &Mod) -> String {
     crate::keys::talk_name(m).map_or_else(|| "Choose a talk key in Settings, under Controls.".into(), |k| format!("Hold {k} to talk."))
 }
 
-pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, String> {
+pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>, level: Option<&str>) -> Result<String, String> {
     match arg {
         Some("hotmic") => switch(m, id),
         Some("diag") => {
@@ -1211,6 +1264,18 @@ pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, S
                 Err(err) => Err(format!("Voice off for this session, but could not save the preference: {err}")),
             }
         }
+        Some("volume") => {
+            const USAGE: &str = "voice volume <player ID> [0 to 2, 1 as sent]";
+            let id: u32 = id.and_then(|s| s.trim_start_matches('#').parse().ok()).ok_or(USAGE)?;
+            match level {
+                None => Ok(format!("Player #{id} voice at {}", volume(id))),
+                Some(level) => {
+                    let level = level.parse().ok().and_then(volume_level).ok_or(USAGE)?;
+                    set_volume(id, level);
+                    Ok(format!("Player #{id} voice at {level} for you, until you leave"))
+                }
+            }
+        }
         Some(op @ ("mute" | "unmute")) => {
             let id: u32 = id.and_then(|s| s.trim_start_matches('#').parse().ok()).ok_or("voice mute/unmute <player ID>")?;
             set_muted(id, op == "mute");
@@ -1224,7 +1289,7 @@ pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, S
                 "Voice on (nearby). Mic: {}; output: {}. {}",
                 device(a.input.load(Ordering::Acquire)), device(a.output.load(Ordering::Acquire)), how(m))))
         }
-        _ => Err("voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>]".into()),
+        _ => Err("voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>|volume <id> [level]]".into()),
     }
 }
 
@@ -1681,13 +1746,65 @@ mod tests {
 
     #[test]
     fn new_connection_does_not_mute_previous_sessions_number() {
+        let _serial = SESSION_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         set_muted(7, true);
         set_muted(3, true);
         assert_eq!(mutes(), [3, 7]);
         set_muted(3, false);
         assert_eq!(mutes(), [7]);
+        // Levels given to talkers go with the session as well.
+        set_volume(7, 0.3);
+        set_volume(8, 1.5);
+        set_volume(8, 1.0);
+        assert_eq!((volume(7), volume(8), volume(9)), (0.3, 1.0, 1.0));
+        assert_eq!(VOLUMES.lock().unwrap().as_ref().map(HashMap::len), Some(1), "1 is not kept");
         new_session();
         assert!(mutes().is_empty());
+        assert_eq!(volume(7), 1.0);
+    }
+
+    #[test]
+    fn a_talker_can_be_heard_from_silent_to_twice_as_loud() {
+        for ok in [0.0, 0.3, 1.0, 2.0] {
+            assert_eq!(volume_level(ok), Some(ok));
+        }
+        for bad in [-0.1, 2.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(volume_level(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn turning_a_talker_slides_across_one_frame() {
+        let mut pcm = [0.5_f32; 4];
+        turned(&mut pcm, 1.0, 1.0);
+        assert_eq!(pcm, [0.5; 4]);
+        turned(&mut pcm, 0.5, 0.5);
+        assert_eq!(pcm, [0.25; 4]);
+        let mut pcm = [1.0_f32; 4];
+        turned(&mut pcm, 1.0, 0.0);
+        assert_eq!(pcm, [0.75, 0.5, 0.25, 0.0]);
+    }
+
+    #[test]
+    fn a_turned_talker_keeps_their_radio_sound_at_their_level() {
+        let now = Instant::now();
+        let voice: Pcm = std::array::from_fn(|i| 0.2 * (i as f32 * 0.05).sin());
+        let samples = |m: &Mixer| m.0[&1].samples.iter().copied().collect::<Vec<f32>>();
+        for effect in [None, Some(VoiceEffect::Radio), Some(VoiceEffect::Phone)] {
+            let (mut as_sent, mut quiet) = (Mixer::default(), Mixer::default());
+            as_sent.push_pcm(1, 1, now, voice, now, effect, 1.0);
+            quiet.push_pcm(1, 1, now, voice, now, effect, 0.3);
+            let scaled: Vec<f32> = samples(&as_sent).iter().map(|x| x * 0.3).collect();
+            for (a, b) in samples(&quiet).iter().zip(&scaled) {
+                assert!((a - b).abs() < 1e-6, "{effect:?}: {a} vs {b}");
+            }
+            // Turned back up, the next frame slides to 1 and ends there.
+            quiet.push_pcm(1, 2, now, voice, now, effect, 1.0);
+            as_sent.push_pcm(1, 2, now, voice, now, effect, 1.0);
+            let (q, s) = (samples(&quiet), samples(&as_sent));
+            assert!((q[q.len() - 1] - s[s.len() - 1]).abs() < 1e-6);
+            assert!(q[SAMPLES..].iter().zip(&s[SAMPLES..]).all(|(a, b)| a.abs() <= b.abs() + 1e-6));
+        }
     }
 
     #[test]
@@ -1712,12 +1829,12 @@ mod tests {
         let now = Instant::now();
         let voice: Pcm = std::array::from_fn(|i| 0.2 * (i as f32 * 0.05).sin());
         let (mut plain, mut radio) = (Mixer::default(), Mixer::default());
-        plain.push_pcm(1, 1, now, voice, now, None);
-        radio.push_pcm(1, 1, now, voice, now, Some(VoiceEffect::Radio));
+        plain.push_pcm(1, 1, now, voice, now, None, 1.0);
+        radio.push_pcm(1, 1, now, voice, now, Some(VoiceEffect::Radio), 1.0);
         let samples = |m: &Mixer| m.0[&1].samples.iter().copied().collect::<Vec<f32>>();
         assert_ne!(samples(&plain), samples(&radio));
         // Plain is only leveled; the same talker going plain again starts clean.
-        radio.push_pcm(1, 2, now, voice, now, None);
+        radio.push_pcm(1, 2, now, voice, now, None, 1.0);
         assert_eq!(samples(&radio)[SAMPLES..], samples(&plain)[..]);
     }
 

@@ -84,6 +84,11 @@ mic -> WASAPI capture (48 kHz mono, 20 ms frames)
   device, its own stream: the title's sound is untouched.
 - A per-player mute and volume (from the F9 console and a resource API), and a
   master voice volume.
+- Built: the per-player volume (#677) is the listener's own, for the session:
+  `voice volume <id> <0 to 2>` in F9 and `roster`'s `voice.volume(id, level)`.
+  It is put on each talker's frame after leveling and the radio or phone
+  sound, sliding across one frame when it changes; above 1 the same soft clip
+  rolls off the peaks. A mute still wins.
 
 ### Showing it
 - A small HUD list of who is talking (the nearest few), and a marker over a
