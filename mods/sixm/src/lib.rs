@@ -40,6 +40,7 @@ mod map_numbers;
 mod map_zoom;
 mod bc7;
 mod map_icons;
+mod mark_quota;
 mod game_text;
 mod browse;
 mod combat;
@@ -458,7 +459,7 @@ fn main(m: Mod, provider: *const ()) {
         free_save::tick(&ticker);
         protect_story(&ticker);
         #[cfg(windows)]
-        own_models::tick(&ticker);
+        timed(&ticker, "own_models", || own_models::tick(&ticker));
         if modeswitch::tick(&ticker) {
             protection::tick(&ticker);
             #[cfg(windows)]

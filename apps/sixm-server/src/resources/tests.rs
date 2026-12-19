@@ -297,7 +297,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.8: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.9: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -330,6 +330,46 @@ fn voice_resource_controls_range_and_live_start_stop() {
     a.send_voice(4, vec![0x61, 128]);
     let _ = wait(&b, 350);
     assert_eq!(b.take_voice().len(), 1);
+}
+
+#[test]
+fn voice_resource_reports_mutes_to_target_and_voicemutes() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
+    let server = rt.block_on(start(opts, |_| {})).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let host = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let join = |name| {
+        let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
+        until("joined", || c.view().id.is_some());
+        let _ = wait(&c, 250);
+        c
+    };
+    let (a, b) = (join("alice"), join("bob"));
+    let (a_id, b_id) = (a.view().id.unwrap(), b.view().id.unwrap());
+    a.emit("voice:mutes", vec![json!([b_id, a_id, 999999, 1_000_000_000_000.0])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
+    b.command(&format!("voicemutes {b_id}"));
+    let b_list = wait(&b, 350);
+    assert!(b_list.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("Only admins can use /voicemutes."))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
+    a.emit("voice:mutes", vec![json!([])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("unmuted you"))));
+    let _ = host.console("voicemutes");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("No active voice mutes.")));
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    a.emit("voice:mutes", vec![json!([])]);
+    a.emit("voice:mutes", vec![json!([b_id])]);
+    let b_events = wait(&b, 350);
+    assert!(b_events.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("alice") && t.contains("muted you"))));
+    let _ = host.console(&format!("voicemutes {b_id}"));
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("is muted by: alice")));
+    let _ = host.console("voicemutes 1000000000000");
+    assert!(log.lock().unwrap().iter().any(|t| t.contains("Usage: /voicemutes [id]")));
 }
 
 /// Another resource puts players on a voice channel by event; a player's
@@ -1388,6 +1428,7 @@ fn a_server_setting_never_reaches_a_players_game_unless_the_host_lists_it_for_pl
     let l = lines.clone();
     let _r = Resources::configured(
         crate::database::Engine::new(root.join("data"), Default::default()),
+        Default::default(),
         &server,
         root.clone(),
         Admins::default(),
@@ -2114,6 +2155,7 @@ fn admins_lines_carry_their_tag_and_each_admin_sets_their_own() {
         let db = crate::database::Engine::new(root.join("data"), Default::default());
         let resources = Resources::configured(
             db,
+            Default::default(),
             &server,
             dir.clone(),
             admins.clone(),
@@ -4071,6 +4113,23 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     d.close();
     drop(r);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_round_starts_after_the_resource_served_last() {
+    let running: BTreeMap<String, ()> = ["a", "b", "c"].map(|n| (n.to_owned(), ())).into();
+    let names = |after: Option<&str>| {
+        round(&running, after)
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(None), ["a", "b", "c"]);
+    // `a` used up the time: `b` and `c` go first next tick.
+    assert_eq!(names(Some("a")), ["b", "c", "a"]);
+    assert_eq!(names(Some("c")), ["a", "b", "c"]);
+    // The last one served has stopped since: the round goes on after its name.
+    assert_eq!(names(Some("bb")), ["c", "a", "b"]);
+    assert_eq!(round(&BTreeMap::<String, ()>::new(), Some("a")).count(), 0);
 }
 
 /// Which way a player faces and how fast they move, by their last state,

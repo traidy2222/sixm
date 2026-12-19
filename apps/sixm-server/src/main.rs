@@ -73,6 +73,7 @@ mod restart;
 mod store;
 mod station;
 mod database;
+mod network;
 mod weather;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -167,6 +168,13 @@ struct Args {
         value_parser = clap::value_parser!(u8).range(0..=6),
     )]
     max_wanted: u8,
+    /// How many of the 500 map marks (`map.marks`) one resource may have, from 1 to 500.
+    #[arg(
+        long,
+        default_value_t = larp_net::proto::MAP_MARKS_EACH,
+        value_parser = clap::value_parser!(u16).range(1..=i64::from(larp_net::proto::MAP_MARKS_TOTAL)),
+    )]
+    map_marks_per_resource: u16,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -400,6 +408,7 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
             if let Err(e) = c.admin_tag() { problems.push(e); }
             if let Err(e) = c.discord() { problems.push(e); }
             if let Err(e) = c.convars() { problems.push(e); }
+            if let Err(e) = c.network() { problems.push(e); }
             config::apply(args, given, c);
         }
         Ok(None) => problems.push("missing server settings".into()),
@@ -549,6 +558,9 @@ fn main() {
                     Ok(v) => v,
                     Err(e) => return stop(e),
                 };
+                if let Err(e) = c.network() {
+                    return stop(e);
+                }
                 console = c.console();
                 discord = match c.discord() {
                     Ok(d) => d,
@@ -619,6 +631,9 @@ fn main() {
                 wanted: Some(!args.no_wanted),
                 max_wanted: Some(args.max_wanted),
                 cops: args.no_cops.then_some(false),
+                // The default sends nothing: games take 100 without being told.
+                map_marks_each: (args.map_marks_per_resource != larp_net::proto::MAP_MARKS_EACH)
+                    .then_some(args.map_marks_per_resource),
                 hide_cash: args.hide_cash.then_some(true),
                 ..World::default()
             };
@@ -1415,8 +1430,10 @@ fn serve(
         println!("{} anticheat: {}", stamp(), server.anticheat().as_str());
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
-        let settings = config::read(&config_path, config_explicit)
-            .map(|config| config.unwrap_or_default().database)
+        let file_settings = config::read(&config_path, config_explicit);
+        let settings = file_settings
+            .as_ref()
+            .map(|config| config.as_ref().map(|c| c.database.clone()).unwrap_or_default())
             .unwrap_or_else(|_| {
                 eprintln!("database disabled: cannot read server.toml");
                 let mut settings = database::Settings::default();
@@ -1424,10 +1441,26 @@ fn serve(
                 settings
             });
         let engine = database::Engine::new(config_path.with_file_name("data"), settings);
+        // Read and checked at the start already: an error here leaves the network off.
+        let net = file_settings
+            .ok()
+            .flatten()
+            .and_then(|c| c.network().ok().flatten())
+            .map(|n| network::Engine::new(Some(n)))
+            .transpose()
+            .unwrap_or_else(|e| {
+                eprintln!("network off: {e}");
+                None
+            })
+            .unwrap_or_default();
+        if net.on() {
+            println!("{} network: on for server scripts, to the hosts [network] in server.toml allows", stamp());
+        }
         let db_owner = engine.owner_console();
         let outstanding = engine.pending_writes.clone();
         let resources = resources::Resources::configured(
             engine,
+            net,
             &server,
             resource_dir.clone(),
             admins.keys.clone(),
