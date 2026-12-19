@@ -2640,6 +2640,31 @@ do
             function GetVehicleWheelType(veh)
                 return wheel_types[veh] or 0
             end
+    do
+        local kits, mods = {}, {}
+        if not game.SetVehicleModKit then
+            function SetVehicleModKit(veh, kit)
+                if veh ~= nil and veh ~= 0 then kits[veh] = math.floor(tonumber(kit) or 0) end
+            end
+        end
+        if not game.SetVehicleMod then
+            function SetVehicleMod(veh, mod_type, mod_index)
+                if veh ~= nil and veh ~= 0 then
+                    local slot = math.floor(tonumber(mod_type) or 0)
+                    mods[veh] = mods[veh] or {}
+                    mods[veh][slot] = math.floor(tonumber(mod_index) or -1)
+                end
+            end
+        end
+        if not game.GetVehicleMod then
+            function GetVehicleMod(veh, mod_type)
+                local m = mods[veh]
+                local slot = math.floor(tonumber(mod_type) or 0)
+                return if m and m[slot] ~= nil then m[slot] else -1
+            end
+        end
+        if not game.GetNumVehicleMods then
+            function GetNumVehicleMods() return 0 end
         end
     end
 

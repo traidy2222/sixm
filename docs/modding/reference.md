@@ -952,6 +952,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleWindowTint` | `v` | Client. Returns window tint stored by this resource (`0` if unset). | `GetVehicleWindowTint(v)` |
 | `SetVehicleWheelType` | `v, wheelType` | Client. Stores per-resource wheel type (`0..12`); does not change game rendering or sync. | `SetVehicleWheelType(v, 7)` |
 | `GetVehicleWheelType` | `v` | Client. Returns wheel type stored by this resource (`0` if unset). | `GetVehicleWheelType(v)` |
+| `SetVehicleModKit` | `v, kit` | Client. Stores per-resource mod kit index; does not change game rendering or sync. | `SetVehicleModKit(v, 0)` |
+| `SetVehicleMod` | `v, modType, modIndex, customTires?` | Client. Stores per-resource mod index for `modType`; does not change game rendering or sync. | `SetVehicleMod(v, 11, 2, false)` |
+| `GetVehicleMod` | `v, modType` | Client. Returns mod index stored by this resource (`-1` if unset). | `GetVehicleMod(v, 11)` |
+| `GetNumVehicleMods` | `v, modType` | Client. Returns `0` (mod counts unavailable without game native). | `GetNumVehicleMods(v, 11)` |
 | `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
 | `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
 | `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |
