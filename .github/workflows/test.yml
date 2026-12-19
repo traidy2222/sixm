@@ -20,13 +20,15 @@ jobs:
   # scripts keep looking for `test`. Half the wait of one runner doing it all in a row.
   test:
     if: always()
-    needs: [changes, build, unit]
+    needs: [changes, linux, build, unit]
     runs-on: ubuntu-latest
     steps:
       - name: Every blocking job passed
         run: |
           echo 'rust=${{ needs.changes.outputs.rust }} build=${{ needs.build.result }} unit=${{ needs.unit.result }}'
           [ '${{ needs.changes.result }}' = success ] || exit 1
+          # The docs check runs in linux; a docs-only change leans on it.
+          [ '${{ needs.linux.result }}' = success ] || exit 1
           # A draft is never green untested: marking it ready for review starts the full run.
           if [ '${{ github.event.pull_request.draft }}' = true ]; then echo 'Draft: not tested yet.'; exit 1; fi
           # A docs-only change has nothing for the Rust jobs to test; the linux job still checks the docs.
@@ -58,8 +60,10 @@ jobs:
           fi
           files=$(git diff --name-only "$BASE...$HEAD")
           echo "$files"
-          # Anything outside docs/ and Markdown files needs the full run.
-          if echo "$files" | grep -qvE '^docs/|\.md$'; then echo rust=true; else echo rust=false; fi >> "$GITHUB_OUTPUT"
+          # Docs-only means docs/ and Markdown outside apps/: Markdown under apps/ (the server's bundled
+          # resources/README.md, for one) is compiled in and checked by unit tests, so it needs the full run.
+          code=$(echo "$files" | grep -vE '^docs/' | grep -E '^apps/|[^d]$|[^m]d$|[^.]md$' || true)
+          if [ -n "$code" ]; then echo rust=true; else echo rust=false; fi >> "$GITHUB_OUTPUT"
 
   build:
     needs: changes
