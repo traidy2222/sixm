@@ -1187,7 +1187,7 @@ end
 -- sets don't reach it. Values, handlers' included, are copies, and a
 -- player's are forgotten when they leave.
 -- `GlobalState` is the same, on player 0: the server's own data, which no
--- player has. Entities' bags are not here yet.
+-- player has. A shared car's bag is its entity data (below).
 do
     local sixm_data, own = player_data, me
     local handlers, cookie, kept, said = {}, 0, {}, false
@@ -1298,6 +1298,85 @@ do
         local id = raw_type(p) == "table" and tonumber(p.id)
         if id then kept[id], players[id] = nil, nil end
     end)
+
+    -- An entity's state bag (`Entity(veh).state`) is sixm's entity data, for
+    -- a shared car: its bag is `entity:<network id>`, the network id being
+    -- the object id. The same rules as players' bags: a server script's
+    -- replicated set is `entity_data.set`, a set not replicated stays in the
+    -- resource, a game's own sets stay in that game. Any other entity (a
+    -- street car, a ped) has a bag of its own in this resource only.
+    local sixm_edata = entity_data
+    local ekept = {}
+    -- The object id of an entity handle, or nil for one that is no shared car.
+    local function object_of(e)
+        e = tonumber(e)
+        if not e or e == 0 then return nil end
+        if SIDE_SERVER then
+            return if e >= 0x40000000 then e - 0x40000000 else nil
+        end
+        local net = if VehToNet then VehToNet(e) else 0
+        return if net and net ~= 0 then net else nil
+    end
+    local function eread(key_of, key)
+        local here = ekept[key_of] and ekept[key_of][key]
+        if here ~= nil then return copy(here) end
+        if raw_type(key_of) == "number" and sixm_edata then return revive(sixm_edata.get(key_of, key)) end
+        return nil
+    end
+    local function ewrite(key_of, key, value, replicated)
+        key = tostring(key)
+        replicated = replicated == true
+        value = copy(value)
+        if replicated and SIDE_SERVER and sixm_edata and raw_type(key_of) == "number" then
+            -- Refused (no such object): nothing changes, and nobody is told.
+            if not sixm_edata.set(key_of, key, if value == nil then nil else clean(value)) then return end
+            if ekept[key_of] then ekept[key_of][key] = nil end
+        else
+            if replicated and not SIDE_SERVER and not said then
+                said = true
+                sixm_print("state bags: a game's own changes stay in that game here")
+            end
+            replicated = false
+            ekept[key_of] = ekept[key_of] or {}
+            ekept[key_of][key] = value
+        end
+        if raw_type(key_of) == "number" then changed(`entity:{key_of}`, key, value, replicated) end
+    end
+    local function ebag(key_of)
+        return setmetatable({}, {
+            __index = function(_, key)
+                if key == "set" then
+                    return function(_, k, v, replicated) ewrite(key_of, k, v, replicated) end
+                end
+                return eread(key_of, key)
+            end,
+            __newindex = function(_, key, value) ewrite(key_of, key, value, SIDE_SERVER) end,
+        })
+    end
+    function Entity(e)
+        -- A shared car's bag is its object's; another entity's, its handle's
+        -- (as a string, so it never meets an object id).
+        local obj = object_of(e)
+        return { state = ebag(obj or `handle:{tonumber(e) or 0}`) }
+    end
+    function GetEntityFromStateBagName(name)
+        local n = raw_type(name) == "string" and tonumber(name:match("^entity:(%d+)$"))
+        if not n then return 0 end
+        if SIDE_SERVER then return 0x40000000 + n end
+        return if NetToVeh then NetToVeh(n) else 0
+    end
+    local get_value = GetStateBagValue
+    function GetStateBagValue(name, key)
+        local n = raw_type(name) == "string" and tonumber(name:match("^entity:(%d+)$"))
+        if n then return eread(n, key) end
+        return get_value(name, key)
+    end
+    if not SIDE_SERVER and sixm_edata then
+        sixm_on("entity_data", function(obj, key, value)
+            if ekept[obj] then ekept[obj][key] = nil end
+            changed(`entity:{obj}`, key, revive(value), true)
+        end)
+    end
 end
 
 if SIDE_SERVER then

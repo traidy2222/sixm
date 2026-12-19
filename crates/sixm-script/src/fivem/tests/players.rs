@@ -145,6 +145,66 @@ fn global_state_is_the_servers_own_data() {
     assert_eq!(game.eval("return heard").unwrap(), json!([["global", "weather", "sun"]]));
 }
 
+/// A shared car's state bag is its entity data: replicated sets go out,
+/// the rest stay in the resource, and its bag is `entity:<network id>`.
+#[test]
+fn a_shared_cars_state_bag_is_its_entity_data() {
+    let (vm, said) = data_vm(true);
+    vm.load_fivem(
+        "s.lua",
+        r#"
+        heard = {}
+        AddStateBagChangeHandler("", "", function(bag, key, value, _, replicated)
+            heard[#heard + 1] = { bag, key, value, replicated, GetEntityFromStateBagName(bag) }
+        end)
+        local car = 0x40000000 + 70
+        Entity(car).state.owner = 7
+        Entity(car).state:set("note", "mine", false)
+        Entity(0x40000000 + 99).state.owner = 1
+        Entity(5).state.owner = 2
+        got = { Entity(car).state.owner, Entity(car).state.note, Entity(0x40000000 + 99).state.owner == nil, Entity(5).state.owner,
+            GetStateBagValue("entity:70", "owner"), GetEntityFromStateBagName("entity:x"), GetEntityFromStateBagName("player:3") }
+        "#,
+    )
+    .unwrap();
+    assert!(run_for(&vm, 3).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([7, "mine", true, 2, 7, 0, 0]));
+    assert_eq!(
+        vm.eval("return heard").unwrap(),
+        json!([["entity:70", "owner", 7, true, 0x40000046], ["entity:70", "note", "mine", false, 0x40000046]]),
+        "a refused set and another entity's own bag are heard by nobody"
+    );
+    assert_eq!(said.borrow().iter().filter(|(x, _)| x == "entity_data.set").cloned().collect::<Vec<_>>(), [("entity_data.set".to_owned(), vec![json!(70), json!("owner"), json!(7)])]);
+}
+
+/// A game reads a shared car's bag by its vehicle, and hears the server's
+/// changes to it; its own sets stay in it.
+#[test]
+fn a_game_reads_and_hears_a_shared_cars_state_bag() {
+    let (vm, said) = data_vm(false);
+    vm.load("t", "entity_data.set(70, 'owner', 7)").unwrap();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        heard = {}
+        AddStateBagChangeHandler("fuel", nil, function(bag, key, value, _, replicated)
+            heard[#heard + 1] = { bag, key, value, replicated, GetEntityFromStateBagName(bag) }
+        end)
+        Entity(22).state:set("fuel", 90, true)
+        got = { Entity(22).state.owner, Entity(22).state.fuel, Entity(33).state.owner == nil }
+        "#,
+    )
+    .unwrap();
+    // As the game takes it: kept first, then heard.
+    vm.load("t", "entity_data.set(70, 'fuel', 40)").unwrap();
+    assert!(vm.fire("entity_data", &[json!(70), json!("fuel"), json!(40)]).is_empty());
+    assert!(run_for(&vm, 3).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([7, 90, true]));
+    assert_eq!(vm.eval("return Entity(22).state.fuel").unwrap(), json!(40), "the server's change replaces the game's own");
+    assert_eq!(vm.eval("return heard").unwrap(), json!([["entity:70", "fuel", 90, false, 22], ["entity:70", "fuel", 40, true, 22]]));
+    assert_eq!(said.borrow().iter().filter(|(x, _)| x == "entity_data.set").count(), 2, "only the test's own sets");
+}
+
 /// A game reads its own bag and the others' as the server set them, and
 /// hears the server's changes; its own sets stay in it.
 #[test]
