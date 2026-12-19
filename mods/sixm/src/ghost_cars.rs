@@ -1,14 +1,12 @@
-//! Ghost cars: the game's traffic that moves with nobody in it.
+//! Diagnostics for moving, unoccupied cars. Never claim or dispose of an ambient entity.
 //!
-//! Far from the player most of the game's moving traffic is empty: it gets
-//! drivers as it comes within about 70-100 m. A car that is still empty and
-//! moving within [`NEAR`] for [`FOR`] never got one, and shows as a car
-//! driving itself. It is taken away in the game that has it. It is never
-//! shared either: only traffic with a driver is (see `npcs`).
+//! A seat can be empty while the game still has work referring to its car.
+//! Neither an occupancy snapshot nor a delay gives us ownership of that lifetime.
+//! The population system continues to manage the car; this observer only reports it.
 //!
-//! Ideas and numbers from SixMP's research notes (sixmp.online, "driverless
-//! cars", CC BY 4.0, title 1.0.2.1); no code from there.
-use std::collections::HashMap;
+//! Timing from SixMP research notes (sixmp.online, "driverless cars", CC BY 4.0;
+//! title 1.0.2.1). No code from there.
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use larp_mod_api::Guid;
@@ -23,6 +21,9 @@ pub(crate) const MOVING: f32 = 2.0;
 /// Looks further apart than this (a pause, a load, ghosts off) start every
 /// car again: one look after a gap says nothing about the time between.
 pub(crate) const GAP: Duration = Duration::from_secs(2);
+
+/// At most one new observation per look. This limits log traffic, not entity work.
+const REPORTS_PER_LOOK: usize = 1;
 
 /// A speed read (m/s) that counts as moving; NaN never does.
 pub(crate) fn moving(speed: f32) -> bool {
@@ -52,35 +53,38 @@ pub(crate) fn eligible(r: &Reads) -> bool {
         && r.driver_free == Some(true)
 }
 
-/// Since when each car near us has been empty and moving.
+/// Cars read as empty and moving, and which have already been reported this visit.
 #[derive(Default)]
 pub(crate) struct Watch {
     since: HashMap<Guid, Instant>,
+    reported: HashSet<Guid>,
     last: Option<Instant>,
 }
 
 impl Watch {
-    /// One look at the cars near the player: those empty and moving, and
-    /// nothing else. Returns the ones that have been so for [`FOR`]; a car
-    /// that stopped, got someone in or left the area starts again.
-    pub(crate) fn look(&mut self, empty_moving: impl IntoIterator<Item = Guid>, now: Instant) -> Vec<Guid> {
-        let seen: Vec<Guid> = empty_moving.into_iter().collect();
+    /// Return recently qualified handles for diagnostics. A result is not authority
+    /// to claim, move, hide, release or delete a vehicle.
+    pub(crate) fn observe(&mut self, candidates: impl IntoIterator<Item = Guid>, now: Instant) -> Vec<Guid> {
+        let seen: HashSet<Guid> = candidates.into_iter().collect();
         if self.last.is_none_or(|last| now.saturating_duration_since(last) > GAP) {
             self.since.clear();
+            self.reported.clear();
         }
         self.last = Some(now);
         self.since.retain(|g, _| seen.contains(g));
-        let mut ghosts = Vec::new();
+        self.reported.retain(|g| seen.contains(g));
+        let mut due = Vec::new();
         for g in seen {
             let since = *self.since.entry(g).or_insert(now);
-            if now.saturating_duration_since(since) >= FOR {
-                ghosts.push(g);
+            if !self.reported.contains(&g) && now.saturating_duration_since(since) >= FOR {
+                due.push((since, g));
             }
         }
-        for g in &ghosts {
-            self.since.remove(g);
-        }
-        ghosts
+        due.sort_unstable_by_key(|&(since, g)| (since, g.high, g.low));
+        due.into_iter().take(REPORTS_PER_LOOK).map(|(_,g)| {
+            self.reported.insert(g);
+            g
+        }).collect()
     }
 }
 
@@ -89,9 +93,8 @@ mod tests {
     use super::*;
     fn g(n: u64) -> Guid { Guid { low: n, high: 1 } }
 
-    /// Looks every second from `from` to `to` (s) with `cars`; what came out.
     fn looks(w: &mut Watch, t: Instant, from: u64, to: u64, cars: &[Guid]) -> Vec<Guid> {
-        (from..=to).flat_map(|s| w.look(cars.iter().copied(), t + Duration::from_secs(s))).collect()
+        (from..=to).flat_map(|s| w.observe(cars.iter().copied(), t + Duration::from_secs(s))).collect()
     }
 
     #[test]
@@ -155,5 +158,18 @@ mod tests {
     #[test]
     fn a_failed_speed_read_is_not_moving() {
         assert!(!moving(f32::NAN) && !moving(f32::INFINITY) && !moving(MOVING) && moving(MOVING + 0.1));
+    }
+
+    #[test]
+    fn a_report_is_bounded_and_never_repeated_while_the_car_stays() {
+        let mut w = Watch::default();
+        let t = Instant::now();
+        let both = [g(2), g(1), g(1)];
+        assert!(looks(&mut w, t, 0, 5, &both).is_empty());
+        assert_eq!(w.observe(both, t + Duration::from_secs(6)), [g(1)]);
+        assert_eq!(w.observe(both, t + Duration::from_secs(7)), [g(2)]);
+        assert!(looks(&mut w, t, 8, 18, &both).is_empty());
+        assert!(looks(&mut w, t, 19, 19, &[g(2)]).is_empty());
+        assert_eq!(looks(&mut w, t, 20, 26, &both), [g(1)]);
     }
 }

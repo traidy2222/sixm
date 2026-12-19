@@ -318,10 +318,6 @@ impl Refusals {
             .collect::<Vec<_>>()
             .join(" ")
     }
-
-    pub(crate) fn summary(&self) -> String {
-        self.summary_with("", false)
-    }
 }
 
 /// What the receiving side refused or is waiting on.
@@ -925,7 +921,7 @@ fn is_player_or_puppet(m: &Mod, ped: Guid, player: Option<Guid>) -> bool {
     player == Some(ped)
         || puppets::is_puppet(ped)
         || crate::is_ours(ped)
-        || m.call(n::IS_PED_A_PLAYER, &Args::new().guid(ped)).map_or(true, |r| r.bool())
+        || m.call(n::IS_PED_A_PLAYER, &Args::new().guid(ped)).is_none_or(|r| r.bool())
 }
 
 /// Pure helper: when the local player is already seated in a vehicle
@@ -2073,7 +2069,7 @@ mod tests {
         }
         r.trailer_unread += 2;
         assert_eq!((r.unreadable, r.excluded), (10, 6));
-        let line = r.summary();
+        let line = r.summary_with("", false);
         for needle in [
             "refused_unreadable=10",
             "unread_attach=1",
@@ -2209,7 +2205,7 @@ mod tests {
     #[test]
     fn active_requires_both_switch_and_negotiated_capability_and_defaults_off() {
         let bit = larp_net::world::SHARED_TRAFFIC_VEHICLES;
-        assert!(!DEFAULT_ENABLED, "trafficcars must default to off until two-game verified");
+        const { assert!(!DEFAULT_ENABLED, "trafficcars must default to off until two-game verified") };
         assert!(!active_with(DEFAULT_ENABLED, bit));
         assert!(!active_with(true, 0), "unnegotiated server must never activate driverless traffic sharing");
         assert!(!active_with(false, bit), "console switch off must disable feature even when negotiated");

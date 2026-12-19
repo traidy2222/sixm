@@ -3355,6 +3355,8 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         p.dressed.mark_hat(model, view.look_variants.get(id)
             .filter(|v| v.model == model && p.look.is_some())
             .and_then(|v| v.knocked_off.first().copied()));
+        p.dressed.mark_whole(view.look_variants.get(id)
+            .is_some_and(|v| v.whole && v.model == model && p.look.is_some()));
         let declared=unbound.get(id).is_some_and(|cars|cars.iter().any(|(model,at)|*model==s.vehicle && at.distance(v3(s.pos))<RIDE_NEAR));
         p.owner = Some(*id);
         p.distant = here.is_none_or(|h| v3(newest.pos).distance(h) > 40.0);
@@ -3935,6 +3937,8 @@ pub fn tick_npcs(m: &Mod, view: &View, shared: &[(u32, Guid, u64)]) -> Vec<Impac
         let Some(s) = sample_body(view, true, *id, history, now, ahead, 0.0) else { continue };
         let model = if world::model_valid(m, o.model) { o.model } else { continue };
         let mut p = puppets().by_object.remove(id).unwrap_or_else(Puppet::new);
+        // The person the owner shared, made with the same preset (drive_npc_ped).
+        p.look_preset = o.preset.filter(|&k| k != 0);
         let _damage = crate::damage::observe(p.vehicle.guid(), view, EntityRef::Object(*id), history);
         // Observe the previous body before step can replace it. No seating or motion calls.
         if let Some(car) = p.vehicle.guid().filter(|_| s.vehicle != 0)
@@ -4639,7 +4643,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             let Some(all) = crate::pool::ped_snapshot() else { return };
             p.npc_spawn.before = all.into_iter().collect();
             p.npc_spawn.checked = None;
-            let asked = world::request_ped(m, model, at, heading);
+            let asked = world::request_ped_with_preset(m, model, at, heading, p.look_preset).0;
             ped_admission::returned(asked, model, at, true);
             if asked {
                 crate::create_line::asked(turn == crate::create_line::Turn::Trickle);

@@ -1,0 +1,5 @@
+name = "FasterMP"
+description = "Multiplayer for the free-roam world: join FasterMP servers from PengVIn."
+author = "FasterMP"
+library = "libsixm.so"
+abi = "1.1"

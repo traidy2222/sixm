@@ -33,9 +33,10 @@ without a file asks for visibility and name, then writes the setup.
 | `weather` | string | cycle | Blank or `"cycle"` for shared changes; `"none"` for local weather. Otherwise a name or `0x` hex value up to FFFFFFFF. Names are hashed, not checked against a list. | `"rain"` |
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. With `false`, parked cars already there are cleared too, and in free roam the games share none of their own people, traffic and parked cars. | `false` |
 | `empty_world` | boolean | false | Free Roam for a custom gamemode. Skips installing default resources and hides built-in map icons for clients that support it. `[empty_world_parts]` turns single parts off. See [Empty world](#empty-world-for-custom-gamemodes). | `true` |
-| `empty_world_parts` | table | every part on | With `empty_world`: each part (`hide_cash`, `hide_map_icons`, `hide_map_tabs`, `hide_story_feeds`, `block_weapon_wheel`, `block_phone`, `block_shops`, `unlimited_stamina`, `disable_focus`, `unlock_doors`) is on unless set to `false`. See [Turning parts off](#turning-parts-off). | `{ block_weapon_wheel = false }` |
+| `empty_world_parts` | table | every part on | With `empty_world`: each part (`hide_cash`, `hide_map_icons`, `hide_map_tabs`, `hide_story_feeds`, `block_weapon_wheel`, `block_phone`, `block_shops`, `unlimited_stamina`, `disable_focus`, `unlock_doors`, `block_atms`, `block_rentals`, `block_car_storage`) is on unless set to `false`. See [Turning parts off](#turning-parts-off). | `{ block_weapon_wheel = false }` |
+| `hide_cash` | boolean | false | true/false: hide the game's own cash and bank (BuckMe) on the HUD and the map on any server, empty world or not (`--hide-cash`), so an economy of your own shows one money number. An older game still shows them. Inside an empty world the `hide_cash` part does the same. | `true` |
 | `nameplates` | boolean | true | true/false: other players' names, with their health and armour bars, over their heads (`--no-nameplates`). With `false` no game that knows the setting draws them, admins' too; an older game still shows them. Tags in chat lines and a resource's own labels stay. A player's own setting in Settings still hides them where the server shows them. Cosmetic only, not a privacy setting: names still reach every game (player list, chat), and positions too. | `false` |
-| `cops` | boolean | true | true/false: the game's own police cars and officers on the streets in free roam (`--no-cops`). With `false` every game that knows the setting stops the game making them, and takes away the game's police near it, with any car only they sit in (the `COP` group, the game's scripts' police and any a resource places included; players are never touched, and people shared from another player's game are left to that game). An older game keeps them. For servers whose police are players. Wanted levels are separate (`wanted`). | `false` |
+| `cops` | boolean | true | true/false: the game's own police cars and officers on the streets in free roam (`--no-cops`). With `false` every game that knows the setting stops the game making them, and takes away the game's police near it, with any car only they sit in (the `COP` group, the game's scripts' police and any a resource places included; players are never touched, and people shared from another player's game are left to that game). Where the game puts a guard straight back (a prison's guard posts), the guard is calmed instead: he stays at his post but leaves players alone, so the post isn't refilled. At most 40 police go a minute, nearest first; past that, police within 100 m of the player are calmed the same way; one already fighting within 100 m is calmed at once, whatever the budget (at most 64 calmed at once, 8 a sweep; calming never counts as a removal). Calmed guards are not put back as they were: when police are allowed again, or the game leaves the server, they are swapped for fresh ones the game makes (at the same 40 a minute). An older game keeps them. For servers whose police are players. Wanted levels are separate (`wanted`). | `false` |
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. Runtime changes (`wanted on`/`off`, `max_wanted` and per-zone overrides) apply only to updated games; older games ignore them and keep police on or off as negotiated at join (with up to 6 stars when on). | `false` |
 | `compact_voice` | boolean | true | true/false: send games that decode Opus and agree to it only the Opus part of each voice frame, about a quarter of the voice bytes (`--no-compact-voice` turns it off). With `false`, or with games and servers from before it, wideband games get each frame whole (8 kHz and Opus), as before. Games without Opus get the 8 kHz part either way. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
@@ -43,6 +44,7 @@ without a file asks for visibility and name, then writes the setup.
 | `anticheat` | boolean or string | false | `false`/`"off"`, `"log"`, or `true`/`"on"`/`"kick"` (`--anticheat [off\|log\|kick]`). `"log"` records one structured `ev=anticheat` line per trigger (`action=would_kick`) and near-miss (`action=near_miss`, over half the threshold) using player IDs only (no names or IPs), with damage, hits, HP/armour lost, ping, and state gap, without kicking or announcing. `true`/`"kick"` also kicks detected non-admins and announces in chat when the `chat` resource is loaded. Admins and hits cancelled by server-side `on("impact")` (passive mode, safe zones) bypass the check; custom resources using client `ped.set({invincible = true})` or combat `health.set` should call server-side `anticheat.exempt` / `anticheat.note_heal`. | `"log"` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
 | `max_wanted` | integer | 6 | 0–6: highest wanted level allowed when `wanted` is true (`--max-wanted`). Applies only to updated games; older games ignore it and keep up to 6 stars whenever wanted is on. | `3` |
+| `map_marks_per_resource` | integer | 100 | 1–500: how many map marks (`map.marks`) one resource may have (`--map-marks-per-resource`). Each game's map takes 500 script marks, all resources together; a resource asking for more than its share, or more than are left, gets an error from `map.marks` and the game logs it once. Raise it for one resource that marks many places (cameras, shops); games from before this setting keep 100 for the whole map. | `250` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
 | `update_resources` | boolean | true | true/false: a newer build updates the default resources it ships, except files you changed ([Updating a server](updates.md#the-default-resources)). false: it only adds missing files, as before. | `false` |
 | `optional` | list of strings | `[]` | Optional resources the build carries but no server gets by default. The only one is `"online"`, FasterMP's own game mode (jobs, wallet, garage, levels): listed, it is written to `resources/online/` and kept up to date; not listed, it never starts ([Optional game mode](#optional-game-mode)). Any other name stops the server with an error. | `["online"]` |
@@ -82,6 +84,10 @@ to choose which IPLs to remove.
 Older clients
 can still join under the server's build policy and use their usual map.
 
+The game's own ATMs and scooter rentals are switched off, and the stock items
+in car trunks are emptied, so players can't get the game's money or items
+outside your resources. A trunk's prompt and lid still work.
+
 ### Turning parts off
 
 Each part of an empty world is on unless you set it to `false` in an
@@ -111,6 +117,9 @@ hide_map_tabs = false
 | `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own and that setting does nothing. |
 | `disable_focus` | Turns off focus (the player's special ability) and hides its HUD bar. |
 | `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` or `SixM.SetDoorOpen` change. |
+| `block_atms` | Switches off the game's own ATMs (its world system `ATMs`). Back on when the part is off or the player leaves. |
+| `block_rentals` | Switches off the game's scooter rentals (world system `Rentals`), which spend the game's cash. |
+| `block_car_storage` | Empties the stock trunk loot (weapons, bags) of each car in the player's game. The trunk prompt and lid stay. The game keeps an emptied car empty when the part is turned off. |
 
 Games from before these parts treat every part as on. The server log's
 world line names the parts that are off.
@@ -316,6 +325,127 @@ are already here are not affected.
 
 ### Resource database
 Optional [database] settings and limits: [database guide](../modding/database.md).
+
+## Web requests from scripts ([network])
+
+Without `[network]`, your server's scripts reach nothing on the network:
+`http.request` and `PerformHttpRequest` fail with status 0, and `ws.connect`
+with an error. With it, they reach only the hosts you list, for web requests
+and WebSockets alike. Scripts in a player's game and resource pages
+never get any network. For modders, the [network guide](../modding/network.md)
+shows how scripts use it.
+
+```toml
+[network]
+allow = ["discord.com"]
+
+[network.resources]
+panel = ["api.example.com"]
+bridge = ["127.0.0.1:4000"]
+```
+
+- `allow` is for every resource.
+- A host under `[network.resources]` is only for the resources that list it.
+- A resource may reach both: all of `allow` plus its own. Nothing needs to be
+  written twice. Here `panel` reaches `discord.com` and `api.example.com`,
+  `bridge` reaches `discord.com` and `127.0.0.1:4000`, and every other
+  resource only `discord.com`.
+- The same host and port in `allow` and under `[network.resources]` stops
+  startup, and the message names it.
+- The name under `[network.resources]` is the resource's folder name. A name
+  no resource has is not an error: check the spelling if a resource is
+  refused.
+
+**An entry is a host and a port.** Write the port, or a scheme that gives it:
+
+| Entry | Frees |
+| --- | --- |
+| `discord.com` | `discord.com`, port 443 |
+| `api.example.com:8443` | that port only |
+| `https://api.example.com` or `wss://api.example.com` | port 443 (for both https and wss) |
+| `http://192.168.1.5` or `ws://192.168.1.5` | port 80 (for both http and ws) |
+| `127.0.0.1:4000`, `localhost:4000`, `[::1]:4000` | that address and port |
+
+The scheme only gives the port: `https://api.example.com` also lets a script
+open `wss://api.example.com`. Only `http`, `https`, `ws` and `wss` are taken;
+another scheme stops startup. Names are compared in lowercase.
+
+**Public hosts are always encrypted.** A script reaches a host on the internet
+only with `https://` or `wss://`, and its certificate must be valid. An
+unencrypted entry for a public host, such as `http://example.com`, stops
+startup. Each `https://` request and `wss://` socket does a full TLS
+handshake: the server keeps no session tickets, because a host chooses their
+size and they would stay in memory outside `queued_bytes`. Unencrypted `http://` and `ws://` work only to your own machine and
+local network, and only to addresses you list word for word.
+
+**Your own machine and network need their address.** `localhost`, `127.0.0.1`
+and private addresses (`192.168.x.x`, `10.x.x.x`, `fd00::...`) are reached only
+when an entry names that address and its port. A public name that leads to a
+private address is refused: a script can't reach into your network through a
+name. A name is looked up once per request, and only the addresses checked are
+connected to. `localhost` and `127.0.0.1` are different entries.
+
+**No paths, no wildcards.** An entry such as `https://example.com/panel/` stops
+startup, and `*.example.com` is not taken. To let different resources reach
+different services, give each service its own port or host name. For example,
+behind a reverse proxy on this machine, with services on 3001, 3002 and 3003:
+
+```toml
+[network]
+allow = ["127.0.0.1:3003"]          # every resource
+
+[network.resources]
+panel = ["127.0.0.1:3001"]          # only panel
+bridge = ["127.0.0.1:3002"]         # only bridge
+```
+
+Redirects to the same origin (scheme, host and port) are followed, at most 5,
+and each one is checked like the first request. A script only follows a
+redirect to another origin when it asks for that (`redirect = "follow"`), and
+then the `Authorization` and `Cookie` headers stay behind. A redirect from a
+public host to a local or private address is always refused, so a host you
+allow can't steer a request to the services you listed for direct use. A WebSocket never follows a redirect: it fails instead.
+
+**WebSockets** (`ws.connect`) take only text messages. A binary message
+closes the socket (code 1003), and so does one larger than `message_bytes`
+(1009). The server pings a socket after 20 seconds of quiet and gives it up
+after 60 seconds without any answer. A script that is slow to read doesn't
+lose messages: the server stops reading from that socket until the script
+catches up. Stopping or restarting a resource closes its sockets.
+
+The server window says once when a resource first connects to a host, and
+once when a host is refused for a resource, with the reason. Once means once
+while the server runs: restarting the resource doesn't say it again.
+
+Limits, each for one resource unless it says otherwise. A request over one
+fails with status 0, a socket with an error. The whole server has at most 128
+requests and 64 WebSockets open at once.
+
+Local and private addresses have rates of their own (`local_per_second`,
+`local_messages_per_second`). They are your own services, such as a game core
+next to the server, and may be asked far more often than a host on the
+internet, which a script that runs away must not flood. The
+[network guide](../modding/network.md#your-own-service) has measured numbers.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `network.allow` | list | empty | Entries every resource may reach, as above. | `["discord.com"]` |
+| `network.resources` | table | empty | `[network.resources]`: a resource name to the entries only it may reach. | `bridge = ["127.0.0.1:4000"]` |
+| `network.open` | number | 16 | 1 to 128. Requests one resource may have open at once: requests a second × the seconds one takes. Each counts 1112 KiB of `queued_bytes` while it is open. More than that wait in line for a free connection, in call order, within `timeout_ms` from the call; at most 256 of a resource are under way or waiting. All resources together have 128 open, given in the order they are asked for. | `8` |
+| `network.per_second` | number | 10 | 1 to 5000. Requests one resource may start in a second to hosts that are not local or private. | `5` |
+| `network.local_per_second` | number | 1000 | 1 to 5000. Requests one resource may start in a second to local and private addresses. | `2000` |
+| `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. For a WebSocket, its opening: address and headers. The headers alone are at most 64 KiB, whatever this is. | `65536` |
+| `network.response_bytes` | number | 4194304 (4 MiB) | 1024 to 67108864. The most of a reply's body taken; a larger one fails. | `1048576` |
+| `network.timeout_ms` | number | 30000 | 1000 to 300000. The longest one request may take, all of it: finding the host, connecting, redirects and the reply. For a WebSocket, the longest opening it may take. | `10000` |
+| `network.sockets` | number | 4 | 1 to 16. WebSockets one resource may have open at once. | `2` |
+| `network.message_bytes` | number | 65536 (64 KiB) | 1024 to 16777216. The most one WebSocket message may hold, sent or received. A larger one to send is refused; a larger one received closes the socket. | `1048576` |
+| `network.messages_per_second` | number | 50 | 1 to 20000. WebSocket messages one resource may send in a second to hosts that are not local or private, all those sockets together. | `20` |
+| `network.local_messages_per_second` | number | 10000 | 1 to 20000. WebSocket messages one resource may send in a second to local and private addresses, all those sockets together. | `20000` |
+| `network.send_queue` | number | 1024 | 1 to 1024. Messages waiting to go out on one WebSocket: what a script sends in one go has to fit. When it is full, `send` returns `false`. | `256` |
+| `network.queued_bytes` | number | 33554432 (32 MiB) | 65536 to 1073741824. The bytes one resource may have in memory for the network, each counted for as long as it is in use. An open request: 1112 KiB for its connection (what the HTTP and TLS code may buffer at the limits the server sets) until the connection is gone, and its headers and body until the reply's head is in. A WebSocket, from `ws.connect` until it has closed: 384 KiB + the larger of 448 KiB and 7 × `message_bytes` + 202 KiB (1034 KiB by default), for its connection and the messages being read and written. Replies (headers and body) and messages not yet handed to its scripts, and messages not yet sent, at their size and 64 bytes each. A request that waits in line for a free connection: its headers, body and 8 KiB; all that wait may take what `queued_bytes` has beyond the least below (about 6 MiB with the defaults; with exactly the least, no request can wait and one over `open` is refused), and on the whole server what `server_queued_bytes` has beyond its least. When it is full, replies and messages wait to be read (the other side waits), and a new request, WebSocket or `send` is refused. Must be at least `open` × 1112 KiB + `sockets` × the WebSocket's count + `response_bytes` + 200 KiB, so a reply always fits in the end: about 25.6 MiB with the defaults. These counts are upper limits: a test measures them against the allocator, and an idle WebSocket really takes about 20 KiB. The start says the number when it is too small. | `67108864` |
+| `network.server_queued_bytes` | number | 268435456 (256 MiB) | 65536 to 4294967296. The same for all resources together. Must be at least `response_bytes` more than `queued_bytes`, and than the same sum for the server's 128 requests and 64 WebSockets: about 211.8 MiB with the defaults. The `response_bytes` are set aside for the one reply that may be copied at a time while it is read. | `536870912` |
+
+The settings are read at start: change them, then restart.
 
 ## Optional game mode
 

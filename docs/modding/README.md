@@ -61,7 +61,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Commands | `register_command`, admins only with `restricted = true` | `register_command` |
 | Cars | `spawn_car`, `remove_object` | |
 | Places | `set_zone` (a separate copy of the world) | `teleport.to`, `ped.face`, `ped.set` (hold still, hurt-proof, walking pace) |
-| Looks | | `skin.set`, `skin.reset`, `skin.preset` |
+| Looks | | `skin.set`, `skin.make`, `skin.reset`, `skin.preset` |
 | Ammo | | `ammo.count`, `ammo.fill`: weapons arrive as the game gives them; the server decides when ammo comes |
 | Map parts | | `map.load`, `map.unload`, `map.loaded` |
 | Screen and keys | | `ui.show`, `ui.notify`, `input`, `screen.fade`, `screen.effect`, `screen.filter` |
@@ -69,6 +69,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Web pages | | an HTML page over the game: [NUI](../../NUI.md) |
 | The game's phone | | apps of your own in it: [phone](game-phone.md) |
 | Saved data | `store.get`, `store.set` | |
+| Web services | `http.request`, `ws.connect`, only to hosts the owner allows: [network](network.md) | |
 | Fights | the `impact` event; return `false` to cancel a hit | |
 
 Not there yet: setting health, changing clothes, markers on

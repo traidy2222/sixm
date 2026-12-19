@@ -33,7 +33,7 @@ struct Provider {
     methods: *const [usize; 4],
     text: *const std::ffi::c_char,
 }
-extern "system" fn provided(this: *const Provider, _: u64) -> *const std::ffi::c_char {
+extern "win64" fn provided(this: *const Provider, _: u64) -> *const std::ffi::c_char {
     // SAFETY: the title calls it with the provider `label` gave it.
     unsafe { (*this).text }
 }
@@ -187,6 +187,10 @@ impl PlayerBlips {
             self.names_failed,
             crate::map_visibility::report()
         )
+    }
+    /// The markers in the game: each in the Personal list's companion style.
+    pub(crate) fn shown(&self) -> usize {
+        self.live.len()
     }
     /// Removes them all, the map up or not: for when no later tick would.
     pub(crate) fn clear(&mut self, m: &Mod) {
