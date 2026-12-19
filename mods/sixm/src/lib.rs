@@ -210,7 +210,7 @@ mod voice {
     pub fn start(_: &larp_mod_api::Mod) {}
     pub fn stop() {}
     pub fn tick(_: &larp_mod_api::Mod, _: Option<&larp_net::Client>) {}
-    pub fn command(_: &larp_mod_api::Mod, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
+    pub fn command(_: &larp_mod_api::Mod, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
         Err("FasterMP voice currently needs Windows.".into())
     }
     pub fn set_radio_armed(_: bool) {}
