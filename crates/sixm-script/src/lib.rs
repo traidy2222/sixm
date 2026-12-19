@@ -221,7 +221,7 @@ impl Vm {
             let passed = PASSED.with(|p| p.get() == Some(at)) || {
                 let n = asks.get().wrapping_add(1);
                 asks.set(n);
-                n % CLOCK_EVERY == 0 && Instant::now() > at
+                n.is_multiple_of(CLOCK_EVERY) && Instant::now() > at
             };
             if passed {
                 PASSED.with(|p| p.set(Some(at)));
