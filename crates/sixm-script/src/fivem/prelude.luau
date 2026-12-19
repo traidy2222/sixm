@@ -2588,6 +2588,8 @@ do
         end
     if not game.SetVehicleNumberPlateTextIndex then
         function SetVehicleNumberPlateTextIndex() end
+    if not game.SetVehicleHasBeenOwnedByPlayer then
+        function SetVehicleHasBeenOwnedByPlayer() end
     end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
