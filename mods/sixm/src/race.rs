@@ -1072,6 +1072,9 @@ pub(crate) struct RaceCar {
     grounded: Option<larp_mod_api::Guid>,
     ground_since: Option<(larp_mod_api::Guid, Instant)>,
     ghost: bool,
+    /// `car.ghost`: another resource wants every shared car here to pass
+    /// through ours too (`race.ghost_only` doesn't narrow it). Set each tick.
+    asked: bool,
     /// `race.ghost_only`: the race's cars (shared object ids), the only ones
     /// made ghosts. None (a script from before it): every shared car here.
     only: Option<std::collections::HashSet<u32>>,
@@ -1140,10 +1143,19 @@ impl RaceCar {
     }
 
     pub(crate) fn ghost(&mut self, on: bool) {
-        if self.ghost && !on {
+        if self.ghost && !on && !self.asked {
             self.closest = None;
         }
         self.ghost = on;
+    }
+
+    /// `car.ghost`: whether any resource (other than the race's own
+    /// `race.ghost`) wants the other shared cars to pass through ours.
+    pub(crate) fn ghost_asked(&mut self, on: bool) {
+        if self.asked && !on && !self.ghost {
+            self.closest = None;
+        }
+        self.asked = on;
     }
 
     /// `race.ghost_only(ids)`: only these cars are ghosts to ours; nil, any
@@ -1159,6 +1171,7 @@ impl RaceCar {
         }
         self.unhold(m);
         // A car still held (its thaw failed) is kept, to be let go later.
+        // `car.ghost` is another resource's: the next tick sets it again.
         let (swept, resets, wrecks, kept, held) = (self.swept, self.resets, self.wrecks, self.kept, self.held);
         *self = Self::default();
         (self.swept, self.resets, self.wrecks, self.kept, self.held) = (swept, resets, wrecks, kept, held);
@@ -1184,12 +1197,13 @@ impl RaceCar {
 
     pub(crate) fn report(&self) -> String {
         format!(
-            "Race car: {} | seating {} | seated {} | held {} | ghost {} | ghosts {} | closest since let go {} | traffic cleared {} | refused {} | alpha {} | reset point {} | resets {} ({} wrecked)",
+            "Race car: {} | seating {} | seated {} | held {} | ghost {} (car.ghost {}) | ghosts {} | closest since let go {} | traffic cleared {} | refused {} | alpha {} | reset point {} | resets {} ({} wrecked)",
             self.car.map_or("none".into(), |c| format!("object {c}")),
             self.seat_until.is_some(),
             self.seated,
             self.held.is_some(),
             self.ghost,
+            self.asked,
             self.ghosted.len(),
             self.closest.map_or("-".into(), |d| format!("{d:.1} m")),
             self.swept,
@@ -1218,7 +1232,8 @@ impl RaceCar {
         if sweeps(lock.map(|l| l.traffic), ambient, free_roam) {
             self.sweep_traffic(m);
         }
-        if self.car.is_none() && self.ghosted.is_empty() && !self.ghost && self.held.is_none() {
+        let ghost = self.ghost || self.asked;
+        if self.car.is_none() && self.ghosted.is_empty() && !ghost && self.held.is_none() {
             return;
         }
         let Some(view) = view else {
@@ -1239,13 +1254,16 @@ impl RaceCar {
         let mut now_ghosted = Vec::new();
         if let Some(ours) = ours {
             for (id, other) in crate::objects::vehicle_ids(view) {
-                if other == ours || !may_ghost(self.only.as_ref(), id) {
+                // `car.ghost` makes every shared car a ghost; the race's
+                // list narrows only its own.
+                let only = if self.asked { None } else { self.only.as_ref() };
+                if other == ours || !may_ghost(only, id) {
                     continue;
                 }
                 let gap = at.zip(larp_mod_api::game::coords(m, other)).map(|(a, b)| {
                     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
                 });
-                if !self.ghost
+                if !ghost
                     && let Some(d) = gap
                     && self.closest.is_none_or(|c| d < c)
                 {
@@ -1254,7 +1272,7 @@ impl RaceCar {
                     }
                     self.closest = Some(d);
                 }
-                if !stays_ghost(self.ghost, self.ghosted.contains(&(ours, other)), gap) {
+                if !stays_ghost(ghost, self.ghosted.contains(&(ours, other)), gap) {
                     continue;
                 }
                 // Asked again every frame. The last argument must be false:
@@ -1946,6 +1964,22 @@ mod tests {
         // Let go of once: cars that come close hit each other.
         assert!(!stays_ghost(false, false, Some(2.0)));
         assert!(!stays_ghost(false, false, None));
+    }
+
+    #[test]
+    fn car_ghost_ghosts_every_shared_car_and_outlives_the_race_stopping() {
+        let mut car = RaceCar::default();
+        car.ghost_only(Some(vec![7]));
+        car.ghost_asked(true);
+        // The race's list doesn't narrow another resource's ghosting.
+        let only = if car.asked { None } else { car.only.as_ref() };
+        assert!(may_ghost(only, 9));
+        // The race letting go of its own leaves it on.
+        car.ghost(true);
+        car.ghost(false);
+        assert!(car.ghost || car.asked);
+        car.ghost_asked(false);
+        assert!(!(car.ghost || car.asked));
         // A car seated, then forgotten, makes nothing solid it did not ghost.
         let mut c = RaceCar::default();
         c.seat(Some(7));

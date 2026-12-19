@@ -211,6 +211,9 @@ struct Shared {
     block_claims: BTreeMap<String, BTreeMap<u32, std::collections::BTreeSet<String>>>,
     /// `screen.fade`: each resource's fade of the screen.
     fades: crate::ui::fade::Fades,
+    /// `car.ghost`: the resources that want the other shared cars to pass
+    /// through the car our player is in.
+    ghosts: std::collections::BTreeSet<String>,
     /// `screen.effect` and `screen.filter`: each resource's effects and filter.
     fx: crate::screen_fx::Claims,
     text_order: Vec<String>,
@@ -1337,6 +1340,32 @@ fn screen_fade(
         s.fades.ask(&owner, to, ms, now(), epoch);
         Ok(true)
     })
+}
+
+/// `car.ghost(on)`: while any resource asks, every other shared car passes
+/// through the car our player is in, and is drawn see-through, in this game
+/// (each player's game does its own, so a script asks it of every player).
+/// Off, each turns solid again once it is apart from ours, so two cars inside
+/// each other aren't thrown apart. The same ghosting a race's start uses
+/// (`race.ghost`), for any resource. It goes when the resource stops.
+/// `car.ghosted()`: whether this resource asks it.
+fn car_ghost(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
+    let (sh, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("car", "ghost", move |_, on: Value| {
+        // Only true or false: Luau's truthiness would make `car.ghost("no")` on.
+        let Value::Boolean(on) = on else {
+            return Err(mlua::Error::runtime("car.ghost: on is true or false"));
+        };
+        let mut s = sh.borrow_mut();
+        if on {
+            s.ghosts.insert(owner.clone());
+        } else {
+            s.ghosts.remove(&owner);
+        }
+        Ok(true)
+    })?;
+    let (sh, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("car", "ghosted", move |_, ()| Ok(sh.borrow().ghosts.contains(&owner)))
 }
 
 /// The hash `screen.effect` was given: a name, hashed the way the game does,
@@ -2599,6 +2628,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             }
             s.race_seated = rt.race_car.has_car();
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
+            rt.race_car.ghost_asked(!s.ghosts.is_empty());
             if let Some(cars) = s.race_ghost_only.take() { rt.race_car.ghost_only(cars); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
             let focus = rt.race_organizers.focused(m);
@@ -3243,6 +3273,8 @@ impl Runtime {
         // And its fade of the screen: after `resource_stopping`, so one asked
         // for there goes too.
         s.fades.release(name);
+        // And its `car.ghost`.
+        s.ghosts.remove(name);
         // And its car tune: the next tick puts the car's own values back.
         crate::car_tune::release(name);
         // As are its screen effects and filter.
@@ -4134,6 +4166,7 @@ impl Runtime {
 
         let clock = m.clone();
         screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade, crate::ui::fade_shown)?;
+        car_ghost(vm, &self.shared)?;
         screen_effects(vm, &self.shared, crate::screen_fx::supported(m))?;
 
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
@@ -7131,6 +7164,42 @@ mod input_tests {
         assert!(rt.shared.borrow().seat.pending());
         rt.stop(&m, "seat-stop-taxi");
         assert!(!rt.shared.borrow().seat.pending());
+    }
+
+    #[test]
+    fn car_ghost_holds_while_any_resource_asks_and_goes_with_its_resource() {
+        let m = larp_mod_api::Mod::new(&bare_host::API, "car-ghost-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        let vm = |name: &str, rt: &Runtime| {
+            let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+            super::car_ghost(&vm, &rt.shared).unwrap();
+            vm
+        };
+        let ask = |vm: &Vm, lua: &str| vm.eval(lua).unwrap().as_bool().unwrap();
+        let arena = vm("ghost-arena", &rt);
+        let derby = vm("ghost-derby", &rt);
+        assert!(!ask(&arena, "return car.ghosted()"));
+        assert!(ask(&arena, "return car.ghost(true)"));
+        assert!(ask(&derby, "return car.ghost(true)"));
+        assert!(ask(&arena, "return car.ghosted()"));
+        // One letting go leaves the other's.
+        ask(&arena, "return car.ghost(false)");
+        assert!(!ask(&arena, "return car.ghosted()"));
+        assert_eq!(rt.shared.borrow().ghosts.len(), 1);
+        // A wrong kind of value raises and changes nothing.
+        assert!(arena.eval("return car.ghost('yes')").is_err());
+        assert_eq!(rt.shared.borrow().ghosts.len(), 1);
+        // A stop takes only that resource's away.
+        ask(&arena, "return car.ghost(true)");
+        for (name, vm) in [("ghost-arena", arena), ("ghost-derby", derby)] {
+            rt.running.insert(name.into(), Running { vm: vm.into(), hash: "same".into() });
+        }
+        rt.stop(&m, "ghost-derby");
+        assert!(rt.shared.borrow().ghosts.contains("ghost-arena"));
+        assert!(!rt.shared.borrow().ghosts.contains("ghost-derby"));
+        rt.stop(&m, "ghost-arena");
+        assert!(rt.shared.borrow().ghosts.is_empty());
     }
 
     /// A resource's VM with `screen.fade`, a clock the test sets and egui
