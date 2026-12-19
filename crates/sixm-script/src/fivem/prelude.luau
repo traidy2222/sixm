@@ -2373,6 +2373,11 @@ if game.GetVehiclePedIsIn and game.GetEntityModel then
         end
     end
 end
+if game.GetEntitySpeed and game.DoesEntityExist then
+    function IsPedStopped(ped)
+        return game.DoesEntityExist(ped) == true and (tonumber(game.GetEntitySpeed(ped)) or 0) < 0.05
+    end
+end
 if game.GetPlayerPed and game.IsEntityDead then
     -- Playing: the player has a character, and it is alive.
     function IsPlayerPlaying(player)

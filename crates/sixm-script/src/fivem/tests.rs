@@ -2753,3 +2753,17 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn is_ped_stopped_checks_existence_and_speed() {
+    let (vm, _) = vm_with("stopped", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { DoesEntityExist = function(e) return e == 1 or e == 2 end, GetEntitySpeed = function(e) return if e == 1 then 0.01 else 3.5 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("stopped.lua", "GOT = { IsPedStopped(1), IsPedStopped(2), IsPedStopped(99) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, false]));
+}
