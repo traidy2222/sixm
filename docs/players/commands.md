@@ -82,6 +82,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/rebinds` | none | Open the controls page. |
 | `/voice` | none | Open voice settings. |
 | `/voicerange` | `whisper`, `normal` or `shout` | Change speaking range. |
+| `/voicemutes` | `id?` | **Admin:** list active local voice mutes, or mutes involving one player ID. |
 | `/bug` | `description` | Save a report on the server (first 300 bytes, one per 20 seconds; admins don't wait); see [privacy](privacy.md). |
 | `/bugs` | none | **Admin:** print up to ten latest reports in the server console, not in chat. |
 
@@ -157,8 +158,8 @@ commands you don't understand.
 | `vehicles` | none | Inspect parked vehicle handling. |
 | `paint` | `[#player]` or `@object` | Read vehicle paint slots if supported. Defaults to your current vehicle. |
 | `npcs` | none | Report shared population state. |
-| `traffic` | none | The game's vehicles by distance (under 100 m, 100-250 m, beyond), how many are empty and moving, the drivers' population types, and ghost cars taken away. |
-| `ghosts` | `[off]` | Take away empty cars that keep moving near you (ghost cars); `off` stops it. On by default. |
+| `traffic` | none | The game's vehicles by distance (under 100 m, 100-250 m, beyond), how many are empty and moving, the drivers' population types, and ghost-car observations. |
+| `ghosts` | `[off]` | Observe empty cars that keep moving near you. The game keeps ownership; this never removes a car. `off` stops observations. On by default. |
 | `handover` | `[off]` | People your game drops while another player still sees them go on in that player's game; `off` removes them for everyone instead. On by default. |
 | `trafficcars` | `[on/off]` | Share distant driverless moving traffic cars as vehicle objects when the server supports it; `on` enables it, `off` stops sharing and duplicate cleanup, no argument shows status and counters. Off by default until verified in a two-game test. |
 | `peds` | none | Inspect pedestrian handling. |

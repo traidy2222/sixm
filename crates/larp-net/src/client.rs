@@ -587,6 +587,11 @@ pub static OFFER_STATION_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomi
 /// then offers them none to download.
 pub static OFFER_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Whether the next connection offers gestures ([`crate::world::GESTURES`] and
+/// [`crate::world::GESTURE_READY`]). A client that can't play them clears it, so
+/// other players' invites to it are not left waiting.
+pub static OFFER_GESTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Client {
     /// Starts connecting to `addr` as `name` with `identity`; returns at
     /// once (see [`Client::view`] and [`Client::events`]).
@@ -616,6 +621,11 @@ impl Client {
         Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE | crate::world::KEYED_MODELS)
     }
 
+    /// M15b75: as [`Client::connect_build`], and takes the server's sounds (no textures), at most `most` bytes, kept in `cache`.
+    pub fn connect_sounds(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, cache: std::path::PathBuf, most: u64) -> Result<Client, Error> {
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, false, Some(crate::streams::Downloads::sounds(cache, most)), crate::world::GRAPPLE | crate::world::KEYED_MODELS)
+    }
+
     /// As [`Client::connect_streaming`], for the game that captures and plays
     /// the held player's pose. Other callers, including the bridge, leave it off.
     pub fn connect_game(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
@@ -642,6 +652,12 @@ impl Client {
                 0
             } else {
                 crate::world::STREAM_SOUNDS
+            };
+        let withheld = withheld
+            | if OFFER_GESTURES.load(std::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                crate::world::GESTURES | crate::world::GESTURE_READY
             };
         Self::connect_by(
             addr,
@@ -1235,12 +1251,24 @@ impl Client {
     /// Shares an entity our game has (an NPC): it comes back as
     /// [`Event::Object`], ours, with this `tag`.
     pub fn share(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32) {
-        self.share_seated(kind, model, pos, heading, tag, None);
+        self.share_person_seated(kind, model, pos, heading, tag, None, None);
     }
 
     /// Shares an entity our game has with an optional initial [`crate::SeatLink`].
     pub fn share_seated(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32, seat: Option<crate::SeatLink>) {
-        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Share { kind, model, pos, heading, tag, seat }));
+        self.share_person_seated(kind, model, pos, heading, tag, None, seat);
+    }
+
+    /// [`Client::share`] with the person's preset key, so the others' copies
+    /// are the same person and not whoever their game picks from the model.
+    pub fn share_person(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32, preset: Option<u32>) {
+        self.share_person_seated(kind, model, pos, heading, tag, preset, None);
+    }
+
+    /// [`Client::share_person`] with an optional initial [`crate::SeatLink`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn share_person_seated(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32, preset: Option<u32>, seat: Option<crate::SeatLink>) {
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Share { kind, model, pos, heading, tag, preset, seat }));
     }
 
     /// Asks for object `object` to be ours.
@@ -1990,7 +2018,7 @@ mod order_tests {
         assert!(v.states.is_empty() && v.poses.is_empty());
 
         let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, seat: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: None, looks: None, seat: None };
         v.objects.insert(id, object);
         v.heard_motion(id, high, true);
         assert_eq!(v.object_history[&id].len(), 1);
@@ -2007,7 +2035,7 @@ mod order_tests {
         v.id = Some(3);
         let officer = NetObject { auto_place: false, id: 7, owner: 2, kind: ObjectKind::Ped, model: 0xe0d227a44387b3e9,
             pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
-            owner_epoch: 0, looks: None, seat: None };
+            owner_epoch: 0, preset: None, looks: None, seat: None };
         let car = NetObject { id: 8, kind: ObjectKind::Vehicle, model: 77, tag: crate::PARKED_TAG | 1,
             parked_source: Some((2, 1)), ..officer.clone() };
         v.objects.insert(7, officer);
@@ -2047,7 +2075,7 @@ mod order_tests {
         v.id = Some(3);
         let officer = NetObject { auto_place: false, id: 7, owner: 2, kind: ObjectKind::Ped, model: 0xe0d227a44387b3e9,
             pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
-            owner_epoch: 0, looks: None, seat: None };
+            owner_epoch: 0, preset: None, looks: None, seat: None };
         let car = NetObject { id: 8, owner: 3, owner_epoch: 1, kind: ObjectKind::Vehicle, model: 77,
             tag: crate::PARKED_TAG | 1, parked_source: Some((2, 1)), ..officer.clone() };
         v.objects.insert(7, officer);
@@ -2078,7 +2106,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, seat: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: None, looks: None, seat: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         v.heard_motion(id, PlayerState { seq: 10, lights: lit, ..Default::default() }, true);
@@ -2106,7 +2134,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, seat: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: None, looks: None, seat: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         let off = Some(VehicleLights::default());
@@ -2213,7 +2241,7 @@ mod order_tests {
 
         let (id, old, new) = (40, 2, 3);
         let car = |owner| NetObject { auto_place: false, id, owner, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, seat: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: None, looks: None, seat: None };
         // As the server hands it on and the receive loop takes `ServerMsg::Object`.
         let hand_over = |v: &mut View, owner| {
             let mut o = v.objects[&id].clone();
@@ -2267,7 +2295,7 @@ mod order_tests {
 
         let (id, a_id, b_id) = (41, 2, 3);
         let mut car = NetObject { auto_place: false, id, owner: a_id, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, seat: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, preset: None, looks: None, seat: None };
         let station = |hash| VehicleRadio { flags: RADIO_ENABLED, station_hash: hash, ..Default::default() };
         let (first, second, theirs) = (station(0xA1), station(0xA2), station(0xB));
         let mut v = View::default();
@@ -2384,8 +2412,7 @@ mod old_server_tests {
                 paint_epoch: None,
                 paint: None,
                 owner_epoch: 0,
-                looks: None,
-                seat: None,
+                preset: None, looks: None, seat: None,
             })
             .collect();
         let welcome = ServerMsg::Welcome { console: None, id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None, discord: None };

@@ -261,6 +261,21 @@ export const server = [
     ],
   },
   {
+    id: "random",
+    title: "Secure random codes",
+    intro:
+      "math.random is fine for effects and NPC choices, but its numbers can be predicted. For anything nobody may guess, use random.token. Server only: a player's game can't keep a secret.",
+    items: [
+      {
+        n: "random.token",
+        a: "bytes?",
+        r: "string",
+        d: "Lower-case hex of that many random bytes (bytes: 1 to 64, default 16, so 32 characters) from the system's secure random source. For one-time codes, link and invite codes, and OAuth state. Any other bytes, or a system that can't give random numbers, raises an error that starts with random.token:. Absent on older servers: check if random then.",
+        e: `local code = random.token(4)`,
+      },
+    ],
+  },
+  {
     id: "cars",
     title: "Cars and objects",
     intro:
@@ -694,7 +709,7 @@ export const client = [
         n: "map.marks",
         a: "list or nil",
         r: "boolean",
-        d: "This resource's marks on the map, seen only by this player: up to 20 {x, y, z, kind, label?}. Kinds next and finish get a checkpoint beam as well as a map icon; after, grid, start and organizer are icons only. Labels up to 32 characters. nil or an empty list clears them, and they go when the resource stops. All resources share the 20. False where unsupported.",
+        d: "This resource's marks on the map, seen only by this player: up to 100 {x, y, z, kind, label?}, or what the server's map_marks_per_resource allows. Kinds next and finish get a checkpoint beam as well as a map icon; after, grid, start and organizer are icons only. Labels up to 32 characters. nil or an empty list clears them, and they go when the resource stops. All resources share 500; a list over the resource's share or over what is left raises. False where unsupported.",
         e: `map.marks({ { x = 1, y = 2, z = 3, kind = "next", label = "Pickup" } })`,
       },
     ],

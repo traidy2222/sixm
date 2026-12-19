@@ -62,8 +62,10 @@ pub const KEYED_MODELS: u32 = 1 << 28;
 /// [`crate::proto::TRAFFIC_TAG`] (paired with [`crate::proto::PARKED_TAG`]).
 /// Without it, peers never receive `TRAFFIC_TAG` objects (until a player takes
 /// one, clearing the ambient tags) and never emit `TRAFFIC_TAG` shares.
-// Provisional bit: main took 1 << 28 for KEYED_MODELS; maintainer to confirm before merge.
+// Bit 17 in mod_v1 (1 << 28 is KEYED_MODELS, 1 << 29 is LARGE_MODEL_PACKS; mod_v1 is now full).
 pub const SHARED_TRAFFIC_VEHICLES: u32 = 1 << 17;
+/// The model declaration reader accepts city-sized packs, not just a larger wire bundle.
+pub const LARGE_MODEL_PACKS: u32 = 1 << 29;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -114,13 +116,14 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | SHARED_TRAFFIC_VEHICLES; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | SHARED_TRAFFIC_VEHICLES; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 28] = [
+const FEATURES: [u32; 29] = [
     CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
     SHARED_TRAFFIC_VEHICLES,
+    LARGE_MODEL_PACKS,
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -215,6 +218,7 @@ const _: () = {
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
+    if bits & BIG_BUNDLES == 0 { bits &= !LARGE_MODEL_PACKS; }
     if bits & GESTURES == 0 { bits &= !GESTURE_READY; }
     if bits & GRAPPLE == 0 { bits &= !GRAPPLE_RENEW; }
     (bits != 0).then_some(bits)
@@ -309,7 +313,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | SHARED_TRAFFIC_VEHICLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | SHARED_TRAFFIC_VEHICLES
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -392,7 +396,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | SHARED_TRAFFIC_VEHICLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | SHARED_TRAFFIC_VEHICLES
             )
         );
     }

@@ -184,6 +184,12 @@ fn checks(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the game's picture store is built and as expected, so a picture
+/// put now goes in (and isn't refused for being too early).
+pub(crate) fn store_built() -> bool {
+    crate::pool::title().is_some_and(|base| checks(base).is_ok())
+}
+
 /// The texture description the game reads (14 of its 16 bytes).
 #[repr(C)]
 struct Desc {
@@ -216,17 +222,17 @@ fn insert(base: usize, key: u64, hash: u32, width: u32, height: u32, pixels: &[u
     // SAFETY: the title's functions (compared) with VISE's signatures, on the
     // script's thread with the UI lock held.
     unsafe {
-        let key_exists: extern "system" fn(usize, u64) -> u8 = std::mem::transmute(base + KEY_EXISTS.0);
+        let key_exists: extern "win64" fn(usize, u64) -> u8 = std::mem::transmute(base + KEY_EXISTS.0);
         if key_exists(store, key) & 1 != 0 {
             return Ok(false);
         }
-        type Create = extern "system" fn(u64, *const Desc, u32, u32, *const Source, u32, u8, *mut u8, u64, usize) -> usize;
+        type Create = extern "win64" fn(u64, *const Desc, u32, u32, *const Source, u32, u8, *mut u8, u64, usize) -> usize;
         let create: Create = std::mem::transmute(base + CREATE_TEXTURE.0);
-        let allocate: extern "system" fn(u64) -> usize = std::mem::transmute(base + ALLOCATE.0);
-        let make: extern "system" fn(usize) -> usize = std::mem::transmute(base + MAKE_DICTIONARY.0);
-        let add: extern "system" fn(usize, u32, usize) -> u8 = std::mem::transmute(base + ADD_TEXTURE.0);
-        let register: extern "system" fn(*mut usize, *mut u32, u64, usize) = std::mem::transmute(base + REGISTER.0);
-        let release: extern "system" fn(usize) = std::mem::transmute(base + RELEASE_TEXTURE.0);
+        let allocate: extern "win64" fn(u64) -> usize = std::mem::transmute(base + ALLOCATE.0);
+        let make: extern "win64" fn(usize) -> usize = std::mem::transmute(base + MAKE_DICTIONARY.0);
+        let add: extern "win64" fn(usize, u32, usize) -> u8 = std::mem::transmute(base + ADD_TEXTURE.0);
+        let register: extern "win64" fn(*mut usize, *mut u32, u64, usize) = std::mem::transmute(base + REGISTER.0);
+        let release: extern "win64" fn(usize) = std::mem::transmute(base + RELEASE_TEXTURE.0);
 
         let desc = Desc {
             width: width as u16,
@@ -267,6 +273,22 @@ fn insert(base: usize, key: u64, hash: u32, width: u32, height: u32, pixels: &[u
         }
     }
     Ok(true)
+}
+
+/// A picture drawn here, not a resource's, into the store now: its key and its
+/// texture's hash. For the map's icons, which need none of the detours below.
+/// On the script's thread.
+pub(crate) fn put(name: &str, width: u32, height: u32, pixels: &[u8]) -> Result<(u64, u32), String> {
+    if width == 0 || height == 0 || width > MOST_SIDE || height > MOST_SIDE || pixels.len() != (width * height * 4) as usize {
+        return Err("a picture's pixels and size do not agree".into());
+    }
+    let base = crate::pool::title().ok_or("no title")?;
+    checks(base)?;
+    let (key, hash) = (key_for(name), crate::game_text::joaat(name));
+    match crate::game_home::ui_locked(|base| insert(base, key, hash, width, height, pixels)) {
+        Some(made) => made.map(|_| (key, hash)),
+        None => Err("the UI lock faulted".into()),
+    }
 }
 
 /// Each frame: queued pictures into the store.
@@ -421,7 +443,7 @@ fn show(key: u64, hash: u32, w: u32, h: u32) {
     }
 }
 
-extern "system" fn asset(context: usize, data: usize, key: u64, place: usize) -> usize {
+extern "win64" fn asset(context: usize, data: usize, key: u64, place: usize) -> usize {
     asked(key);
     let asked_for = key;
     let key = swapped(key);
@@ -444,7 +466,7 @@ extern "system" fn asset(context: usize, data: usize, key: u64, place: usize) ->
             struct Rect([f32; 4]);
             let rect = Rect(rect);
             // SAFETY: the store's lookup (compared), VISE's signature.
-            let lookup: extern "system" fn(usize, u32, u64, u32, *const f32) -> usize =
+            let lookup: extern "win64" fn(usize, u32, u64, u32, *const f32) -> usize =
                 unsafe { std::mem::transmute(BASE.load(Ordering::Acquire) + STORE_LOOKUP.0) };
             let got = lookup(renderer, flags, key, hash, rect.0.as_ptr());
             if got != 0 {
@@ -453,12 +475,12 @@ extern "system" fn asset(context: usize, data: usize, key: u64, place: usize) ->
         }
     }
     // SAFETY: the trampoline runs the title's lookup.
-    let original: extern "system" fn(usize, usize, u64, usize) -> usize =
+    let original: extern "win64" fn(usize, usize, u64, usize) -> usize =
         unsafe { std::mem::transmute(TRAMPOLINES[0].load(Ordering::Acquire)) };
     original(context, data, asked_for, place)
 }
 
-extern "system" fn ready_test(reference: usize) -> u8 {
+extern "win64" fn ready_test(reference: usize) -> u8 {
     if reference >= 0x10000 {
         // SAFETY: the UI's image reference; its key sits at +8.
         let key = unsafe { ((reference + 8) as *const u64).read_unaligned() };
@@ -468,11 +490,11 @@ extern "system" fn ready_test(reference: usize) -> u8 {
         }
     }
     // SAFETY: the trampoline runs the title's test.
-    let original: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(TRAMPOLINES[1].load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(TRAMPOLINES[1].load(Ordering::Acquire)) };
     original(reference)
 }
 
-extern "system" fn size(out: *mut f32, key: u64) {
+extern "win64" fn size(out: *mut f32, key: u64) {
     if !out.is_null()
         && let Some((_, w, h)) = shown(swapped(key))
     {
@@ -484,7 +506,7 @@ extern "system" fn size(out: *mut f32, key: u64) {
         return;
     }
     // SAFETY: the trampoline runs the title's size.
-    let original: extern "system" fn(*mut f32, u64) = unsafe { std::mem::transmute(TRAMPOLINES[2].load(Ordering::Acquire)) };
+    let original: extern "win64" fn(*mut f32, u64) = unsafe { std::mem::transmute(TRAMPOLINES[2].load(Ordering::Acquire)) };
     original(out, key)
 }
 
@@ -757,7 +779,7 @@ pub fn put_back(name: &str, hash: u32, place: Place, ours: usize, old: usize) ->
                 // while it still holds ours.
                 unsafe {
                     if (*(at as *const AtomicUsize)).compare_exchange(ours, old, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                        let release: extern "system" fn(usize) = std::mem::transmute(base + RELEASE_TEXTURE.0);
+                        let release: extern "win64" fn(usize) = std::mem::transmute(base + RELEASE_TEXTURE.0);
                         release(ours);
                         Restore::Done
                     } else {
@@ -787,8 +809,8 @@ fn place_in(base: usize, key: u64, name: &str, hash: u32) -> Result<Place, Strin
 }
 
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
+#[cfg_attr(windows, link(name = "kernel32"))]
+unsafe extern "win64" {
     fn VirtualQuery(at: *const u8, info: *mut [usize; 6], size: usize) -> usize;
 }
 
@@ -808,7 +830,7 @@ fn writable(at: usize) -> bool {
 /// `data` laid out in it, with the description's byte after the format
 /// (0xFF for ours; the game's map icons have 5).
 unsafe fn make_texture_as(base: usize, width: u32, height: u32, format: u8, unk8: u8, pixels: &[u8]) -> Result<usize, String> {
-    type Create = extern "system" fn(u64, *const Desc, u32, u32, *const Source, u32, u8, *mut u8, u64, usize) -> usize;
+    type Create = extern "win64" fn(u64, *const Desc, u32, u32, *const Source, u32, u8, *mut u8, u64, usize) -> usize;
     // SAFETY: the title's function (compared by `checks`).
     let create: Create = unsafe { std::mem::transmute(base + CREATE_TEXTURE.0) };
     let desc = Desc {
