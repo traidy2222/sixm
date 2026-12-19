@@ -2753,3 +2753,25 @@ fn flush_resource_kvp_is_callable_after_nosync_writes() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
+
+#[test]
+fn is_ped_in_any_car_checks_car_model() {
+    let (vm, _) = vm_with("carcheck", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            local vehs = { [1] = 10, [2] = 20 }
+            local models = { [10] = 100, [20] = 200 }
+            __fivem.game = {
+                GetVehiclePedIsIn = function(ped) return vehs[ped] or 0 end,
+                GetEntityModel = function(e) return models[e] or 0 end,
+                IsThisModelACar = function(m) return m == 100 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem("carcheck.lua", "GOT = { IsPedInAnyCar(1), IsPedInAnyCar(2), IsPedInAnyCar(3) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, false]));
+}

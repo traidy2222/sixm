@@ -907,6 +907,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedInAnyHeli` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a helicopter, as the game reads the model. False on foot. | `IsPedInAnyHeli(PlayerPedId())` |
 | `IsPedInAnyPlane` | `ped` | Client. The same for a plane. | `IsPedInAnyPlane(PlayerPedId())` |
 | `IsPedInAnyBoat` | `ped` | Client. The same for a boat; a jet ski counts. | `IsPedInAnyBoat(PlayerPedId())` |
+| `IsPedInAnyCar` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a car, via `IsThisModelACar`. False on foot. | `IsPedInAnyCar(PlayerPedId())` |
 | `IsPedOnAnyBike` | `ped` | Client. Boolean: the ped's vehicle is of class 8 (motorcycles) or 13 (bicycles), as `GetVehicleClass` gives it. A model `GetVehicleClass` doesn't know is class 1, so not a bike. | `IsPedOnAnyBike(PlayerPedId())` |
 | `IsPlayerPlaying` | `player` | Client. Boolean: `GetPlayerPed(player)` gives a character and it isn't dead. | `IsPlayerPlaying(PlayerId())` |
 | `SetVehicleEngineOn` | `veh, on, instantly?, noAutoStart?` | Client. For the car you drive, `car.engine(on)`: off is held, so the driver can't start it again until `true` (or the resource stops). Another car is left as it is, said once in the console. | `SetVehicleEngineOn(veh, false, true, true)` |
