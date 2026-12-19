@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from functools import lru_cache
+import json
 from pathlib import Path
 import re
 import sys
@@ -240,6 +241,14 @@ def main():
         if path.is_file():
             guides.append(path)
     problems.extend(relative_links(guides))
+    # The known textures page is written from its list (tools/textures.py).
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT / "tools"))
+    import textures
+    listed = json.loads(textures.DATA.read_text(encoding="utf-8"))["textures"]
+    problems.extend(f"docs/modding/textures.json: {p}" for p in textures.problems(listed))
+    if not textures.PAGE.is_file() or textures.PAGE.read_text(encoding="utf-8") != textures.page(listed):
+        problems.append("docs/modding/textures.md: out of date, run python tools/textures.py")
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:

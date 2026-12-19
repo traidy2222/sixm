@@ -68,6 +68,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Camera | | `camera.set` (a still camera), `camera.clear` |
 | Web pages | | an HTML page over the game: [NUI](../../NUI.md) |
 | The game's phone | | apps of your own in it: [phone](game-phone.md) |
+| World textures | | `texture.replace`, `texture.clear`: your picture on a sign, for one player; [known textures](textures.md) |
 | Saved data | `store.get`, `store.set` | |
 | Fights | the `impact` event; return `false` to cancel a hit | |
 
