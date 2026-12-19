@@ -2682,6 +2682,18 @@ do
                 local t = toggles[veh]
                 local slot = math.floor(tonumber(mod_type) or 0)
                 return t ~= nil and t[slot] == true
+    do
+        local liveries = {}
+        if not game.SetVehicleLivery then
+            function SetVehicleLivery(veh, livery)
+                if veh ~= nil and veh ~= 0 then
+                    liveries[veh] = math.floor(tonumber(livery) or -1)
+                end
+            end
+        end
+        if not game.GetVehicleLivery then
+            function GetVehicleLivery(veh)
+                return liveries[veh] or -1
             end
         end
     end
