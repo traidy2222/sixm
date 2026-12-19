@@ -2468,6 +2468,16 @@ if game.GetEntityModel and game.DoesEntityExist then
         if game.DoesEntityExist(veh) ~= true then return false end
         local h = if raw_type(model) == "number" then model else GetHashKey(model)
         return game.GetEntityModel(veh) == h
+if game.GetVehicleMaxNumberOfPassengers and game.GetPedInVehicleSeat then
+    function GetVehicleNumberOfPassengers(veh)
+        if game.DoesEntityExist and game.DoesEntityExist(veh) ~= true then return 0 end
+        local max = tonumber(game.GetVehicleMaxNumberOfPassengers(veh)) or 0
+        local count = 0
+        for seat = 0, math.min(math.floor(max), 32) - 1 do
+            local p = game.GetPedInVehicleSeat(veh, seat)
+            if p and p ~= 0 then count += 1 end
+        end
+        return count
     end
 end
 if game.GetPlayerPed and game.IsEntityDead then
