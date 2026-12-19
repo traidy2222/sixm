@@ -2409,7 +2409,7 @@ mod spawn_tests {
         let make = |tag| NetObject {
             auto_place: false, id: 1, kind: ObjectKind::Vehicle, tag, owner: 2, model: 123,
             pos: [0.0; 3], heading: 0.0, parked_source: None, street: None, paint_epoch: None,
-            paint: None, owner_epoch: 0, looks: None,
+            paint: None, owner_epoch: 0, preset: None, looks: None,
         };
         let parked = make(PARKED_TAG | 1);
         let traffic = make(PARKED_TAG | larp_net::TRAFFIC_TAG | 1);
