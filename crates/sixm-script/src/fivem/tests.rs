@@ -2652,7 +2652,9 @@ fn set_vehicle_body_health_is_a_noop_leaving_car_health_unchanged() {
     )
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!(500));
+}
 
+#[test]
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
