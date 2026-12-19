@@ -1428,6 +1428,8 @@ if SIDE_SERVER then
     function DeleteEntity(e)
         if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
+    DeleteVehicle = DeleteEntity
+    function DeletePed() end
     -- FiveM's entityCreated and entityRemoved, for the shared cars the
     -- server's entities are: sixm follows its objects only once a handler
     -- for either is added.
@@ -2424,6 +2426,9 @@ do
             return not hidden[e]
         end
     end
+if game.DeleteEntity then
+    if not game.DeleteVehicle then DeleteVehicle = game.DeleteEntity end
+    if not game.DeletePed then DeletePed = game.DeleteEntity end
 end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
